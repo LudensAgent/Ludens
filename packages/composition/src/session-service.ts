@@ -103,7 +103,15 @@ import {
   AffectSessionController,
   classifySignalForAffect,
   loadStoppedSessionAffect,
+  summarizeAnchorsForAudit,
+  summarizeConstraintsForAudit,
+  summarizeCurrentMethodForAudit,
+  summarizeFindingsForAudit,
   type AffectStatusSnapshot,
+  type AnchorAuditItem,
+  type ConstraintAuditItem,
+  type FindingAuditItem,
+  type StageMethodAuditItem,
 } from "@ludensagent/composition/affect-controller";
 import { createCompositionPrompts } from "@ludensagent/composition/prompts";
 import {
@@ -115,6 +123,7 @@ import {
 } from "@ludensagent/composition/learning-signals";
 import {
   createGenericLearningDetectorRegistrations,
+  type ExecutionFactData,
   type ReflexPreemptionFactData,
   type SetbackDeclaration,
 } from "@ludensagent/composition/learning-detectors";
@@ -159,9 +168,15 @@ import {
   createReflexEngine,
   createReflexStore,
   createReflexTools,
+  standingOrderSkillLabel,
   type ReflexEngine,
   type ReflexStore,
 } from "@ludensagent/composition/reflex";
+import {
+  createFileReflexDesignJobStore,
+  createReflexDesignSubagent,
+  type ReflexDesignSubagentHandle,
+} from "@ludensagent/composition/reflex-design";
 import type { ToolPackageInput } from "@ludensagent/core/tool-packages";
 import {
   createSessionRuntime,
@@ -200,6 +215,7 @@ import {
   isMindRuntimeError,
   type MindRuntimeRunInput,
 } from "@ludensagent/core/runtime";
+import type { MindTrigger } from "@ludensagent/core/session";
 import {
   createDefaultModePolicy,
   type DefaultModePolicyOptions,
@@ -217,12 +233,14 @@ import {
   type AssetDurabilityReading,
   type WorkingContext,
   type WorkingContextStore,
+  type WorkspaceSpaceFrontierEnvelope,
 } from "@ludensagent/core/context-state";
 import type { ModelProvider } from "@ludensagent/core/providers";
 import {
   buildReasoningProfiles,
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
   DEFAULT_FAST_REASONING_TEMPLATE,
+  type ReasoningProfile,
   type ReasoningProfileTemplate,
 } from "@ludensagent/core/reasoning";
 import type { ExecutionBindingRef } from "@ludensagent/execution";
@@ -417,6 +435,69 @@ export interface SessionService {
   withMacroRetrospectiveGate<T>(sessionKey: string, fn: () => Promise<T>): Promise<T>;
   peekMacroRetrospective?(sessionKey: string): ReturnType<GoalProgressTracker["peekMacroRetrospective"]>;
   consumeMacroRetrospective?(sessionKey: string): ReturnType<GoalProgressTracker["consumeMacroRetrospective"]>;
+  /**
+   * Registers a per-Session predicate consulted by the event policy. While it
+   * returns true, non-urgent (low/normal) event wakeups stay queued so a
+   * pending scheduled strategic turn keeps the next thinking opportunity.
+   * Returns an unsubscribe function.
+   */
+  registerMacroRetrospectiveDeferral?(
+    sessionKey: string,
+    predicate: () => boolean | Promise<boolean>
+  ): () => void;
+  /**
+   * Read-only quiescent-safety check for scheduling action-paused
+   * `macro_retrospective` turns. Returns false while awaiting recovery from a
+   * severe setback or within the acute hazard settle window.
+   */
+  isRetrospectiveSafeToRun?(sessionKey: string, now?: number): boolean;
+  /**
+   * Read-only bounded context for a `macro_retrospective` turn: previously
+   * dropped agenda alternatives, unaddressed recurring learning opportunities,
+   * and the count of currently active standing orders (reflexes).
+   */
+  retrospectiveContext?(
+    sessionKey: string,
+    now?: number
+  ): Promise<{
+    readonly droppedAgendaAlternatives?: ReadonlyArray<{
+      readonly id: string;
+      readonly text: string;
+      readonly note?: string;
+    }>;
+    readonly openLearningOpportunities?: ReadonlyArray<{
+      readonly key: string;
+      readonly kind: string;
+      readonly severity: string;
+      readonly occurrences: number;
+    }>;
+    readonly activeReflexCount?: number;
+    readonly exploredEnvelope?: WorkspaceSpaceFrontierEnvelope;
+    readonly stageCurrentMethod?: StageMethodAuditItem;
+    readonly stageConstraints?: {
+      readonly workspaceId: string;
+      readonly constraints: readonly ConstraintAuditItem[];
+    };
+    readonly projectConstraints?: {
+      readonly workspaceId: string;
+      readonly constraints: readonly ConstraintAuditItem[];
+    };
+    readonly projectAnchors?: {
+      readonly workspaceId: string;
+      readonly anchors: readonly AnchorAuditItem[];
+    };
+    readonly projectFindings?: {
+      readonly workspaceId: string;
+      readonly findings: readonly FindingAuditItem[];
+    };
+    readonly openAgendaItems?: ReadonlyArray<{
+      readonly id: string;
+      readonly kind: string;
+      readonly horizon: string;
+      readonly text: string;
+      readonly note?: string;
+    }>;
+  }>;
   /** Current adapter connection facts for the Driver's heartbeat signal. */
   adapterHealth(sessionKey: string): AdapterHealth | null;
   /**
@@ -566,10 +647,120 @@ function emitLearningWakeups(
  * toggle reasoning mode and invalidate the model KV cache.
  */
 export const DEFAULT_SESSION_FAILURE_ESCALATION_THRESHOLD = 6;
+/** Default upper bound on model calls inside one action-paused `macro_retrospective` turn. */
+export const DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS = 4;
+/** Acute hazard quiet window before an action-paused retrospective or severe learning wakeup fires. */
+export const RETROSPECTIVE_HAZARD_QUIET_MS = 20_000;
+/** Brief settle window after a recovery/respawn signal before allowing action-paused review. */
+export const RETROSPECTIVE_RECOVERY_SETTLE_MS = 5_000;
+/** Safety fallback ceiling so games without explicit recovery signals never block review forever. */
+export const RETROSPECTIVE_RECOVERY_FALLBACK_MS = 120_000;
+
+const RECOVERY_SIGNAL_RE = /(?:^|\.)(?:respawn|respawned|revive|revived|recovered)$/i;
+
+export interface SessionHazardTracker {
+  observeSignal(signal: GameSignal, now: number): void;
+  isSafeForReview(now: number): boolean;
+}
+
+/**
+ * Tracks game-agnostic acute hazard and unresolved severe-setback windows from
+ * normalized signals so action-paused strategic reviews and slow-mode
+ * auto-escalations do not fire while the Agent is dead or under acute attack.
+ */
+export function createSessionHazardTracker(options?: {
+  readonly hazardQuietMs?: number;
+  readonly recoverySettleMs?: number;
+  readonly recoveryFallbackMs?: number;
+}): SessionHazardTracker {
+  const hazardQuietMs = options?.hazardQuietMs ?? RETROSPECTIVE_HAZARD_QUIET_MS;
+  const recoverySettleMs =
+    options?.recoverySettleMs ?? RETROSPECTIVE_RECOVERY_SETTLE_MS;
+  const recoveryFallbackMs =
+    options?.recoveryFallbackMs ?? RETROSPECTIVE_RECOVERY_FALLBACK_MS;
+  let awaitingRecovery = false;
+  let awaitingRecoverySince: number | undefined;
+  let hazardQuietUntil = 0;
+
+  return {
+    observeSignal(signal, now) {
+      const driverKind = classifySignalForAffect(signal)?.driverKind;
+      if (driverKind === "severe_setback") {
+        awaitingRecovery = true;
+        awaitingRecoverySince = now;
+        hazardQuietUntil = Math.max(hazardQuietUntil, now + hazardQuietMs);
+        return;
+      }
+      if (RECOVERY_SIGNAL_RE.test(signal.type)) {
+        awaitingRecovery = false;
+        awaitingRecoverySince = undefined;
+        hazardQuietUntil = Math.max(hazardQuietUntil, now + recoverySettleMs);
+        return;
+      }
+      if (
+        driverKind === "minor_setback" ||
+        (signal.urgency === "critical" &&
+          signal.category !== "learning" &&
+          signal.category !== "execution" &&
+          signal.category !== "system")
+      ) {
+        hazardQuietUntil = Math.max(hazardQuietUntil, now + hazardQuietMs);
+      }
+    },
+    isSafeForReview(now) {
+      if (
+        awaitingRecovery &&
+        awaitingRecoverySince !== undefined &&
+        now - awaitingRecoverySince < recoveryFallbackMs
+      ) {
+        return false;
+      }
+      return now >= hazardQuietUntil;
+    },
+  };
+}
+
+export interface LearningAwareModePolicyOptions extends DefaultModePolicyOptions {
+  /**
+   * Consumes a pending runtime escalation (stagnation, affect, or stage-boundary
+   * planning) on non-urgent execution completion runs when the base policy
+   * would otherwise keep or select `fast` mode.
+   */
+  readonly consumeEscalation?: () => boolean;
+  /**
+   * Returns true while the session is in an acute hazard or unresolved
+   * severe-setback window. Real-time `game_event` triggers stay in `fast` mode
+   * rather than auto-escalating to slower `deliberate` reasoning.
+   */
+  readonly isEmergencyActive?: () => boolean;
+}
+
+/**
+ * Non-urgent completion triggers are routine wakeups that follow a finished
+ * execution. Urgent game events, failures, operator input, and explicit
+ * scheduled reasons keep their own fact-driven mode suggestion.
+ */
+function isNonUrgentCompletionTrigger(
+  trigger: MindTrigger | undefined
+): boolean {
+  if (trigger === undefined) return false;
+  switch (trigger.type) {
+    case "execution_completed":
+      return true;
+    case "game_event":
+      return trigger.event === "execution_completed";
+    case "scheduled":
+      return (
+        trigger.reason === "continuation_result" && trigger.mode === undefined
+      );
+    default:
+      return false;
+  }
+}
 
 export function createLearningAwareModePolicy(
   pendingDeliberatePrefixes: Set<string>,
-  policyOptions?: DefaultModePolicyOptions
+  policyOptions?: LearningAwareModePolicyOptions
 ): ModePolicy {
   const base = createDefaultModePolicy({
     ...policyOptions,
@@ -581,6 +772,35 @@ export function createLearningAwareModePolicy(
   return {
     evaluate(input) {
       const decision = base.evaluate(input);
+      if (
+        policyOptions?.isEmergencyActive?.() === true &&
+        input.trigger?.type === "game_event" &&
+        input.currentMode === "fast" &&
+        (decision.source === "policy" || decision.source === "event_suggestion")
+      ) {
+        return {
+          mode: "fast",
+          previousMode: input.currentMode,
+          changed: false,
+          reason: "acute emergency game event kept in fast mode",
+          source: "runtime",
+        };
+      }
+      if (
+        decision.mode === "fast" &&
+        input.suggestedMode !== undefined &&
+        policyOptions?.consumeEscalation !== undefined &&
+        isNonUrgentCompletionTrigger(input.trigger) &&
+        policyOptions.consumeEscalation()
+      ) {
+        return {
+          mode: "deliberate",
+          previousMode: input.currentMode,
+          changed: input.currentMode !== "deliberate",
+          reason: "runtime escalation: progress or stagnation review",
+          source: "runtime",
+        };
+      }
       if (
         input.suggestedMode !== "deliberate" ||
         input.suggestionSource !== "event" ||
@@ -673,12 +893,14 @@ interface LiveSession {
   };
   readonly reflexStore?: ReflexStore;
   readonly reflexEngine?: ReflexEngine;
+  readonly reflexDesignSubagent?: ReflexDesignSubagentHandle;
   readonly externalSignals?: ExternalSignalSampler;
   readonly skillMetrics?: SkillMetricsRecorder;
   readonly agendaStore: AgendaStore;
   readonly affectController?: AffectSessionController;
   readonly pausedIntervals: { current: readonly OfflineTimeInterval[] };
   readonly goalProgress: GoalProgressTracker;
+  readonly hazardTracker: SessionHazardTracker;
   readonly flushVisitedSectors: (options?: { readonly force?: boolean }) => Promise<void>;
   readonly worldLedger: ReturnType<typeof createSessionWorldLedger>;
   readonly workspaceStore: WorkingContextStore;
@@ -692,6 +914,204 @@ interface LiveSession {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const DISPOSAL_ACTION_RE = /(?:^|[._/-])(?:toss|drop|discard|trash|jettison)(?:$|[._/-])/i;
+
+const DISPOSAL_ITEM_KEYS = ["item", "itemName", "resource", "name"] as const;
+const DISPOSAL_COUNT_KEYS = ["count", "quantity", "amount"] as const;
+
+export interface DisposalObservation {
+  /** Quantities intentionally disposed of, subtracted from count losses. */
+  readonly disposedCounts?: ReadonlyMap<string, number>;
+  /** When true, count losses are treated as deliberate disposal entirely. */
+  readonly suppressCountLosses?: boolean;
+}
+
+function positiveFiniteCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : undefined;
+}
+
+function disposalItemName(record: Record<string, unknown>): string | undefined {
+  for (const key of DISPOSAL_ITEM_KEYS) {
+    const value = record[key];
+    if (typeof value === "string" && value.length > 0) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function disposalItemCount(record: Record<string, unknown>): number | undefined {
+  for (const key of DISPOSAL_COUNT_KEYS) {
+    const count = positiveFiniteCount(record[key]);
+    if (count !== undefined) {
+      return count;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Interprets a completed execution made only of disposal actions (toss, drop,
+ * discard, trash, jettison) as deliberate item removal. Never masks losses
+ * from mixed, failed, or cancelled executions. Game-agnostic: matches action
+ * names and generic item/count input fields only.
+ */
+export function extractDisposalObservation(
+  description: {
+    readonly root: { readonly namespace: string };
+    readonly inputs: unknown;
+  },
+  actions: readonly string[],
+  status: "completed" | "failed" | "cancelled"
+): DisposalObservation {
+  if (status !== "completed" || actions.length === 0) {
+    return {};
+  }
+  if (!actions.every((action) => DISPOSAL_ACTION_RE.test(action))) {
+    return {};
+  }
+  if (description.root.namespace === "ludens.sequence" || !isRecord(description.inputs)) {
+    return { suppressCountLosses: true };
+  }
+  const inputs = description.inputs;
+  if (Array.isArray(inputs.items)) {
+    if (inputs.items.length === 0) {
+      return { suppressCountLosses: true };
+    }
+    const disposedCounts = new Map<string, number>();
+    for (const item of inputs.items) {
+      if (!isRecord(item)) {
+        return { suppressCountLosses: true };
+      }
+      const name = disposalItemName(item);
+      const count = disposalItemCount(item);
+      if (name === undefined || count === undefined) {
+        return { suppressCountLosses: true };
+      }
+      disposedCounts.set(name, (disposedCounts.get(name) ?? 0) + count);
+    }
+    return { disposedCounts };
+  }
+  const name = disposalItemName(inputs);
+  const count = name === undefined ? undefined : disposalItemCount(inputs);
+  if (name !== undefined && count !== undefined) {
+    return { disposedCounts: new Map([[name, count]]) };
+  }
+  return { suppressCountLosses: true };
+}
+
+const SEQUENCE_SKILL_NAMESPACE = "ludens.sequence";
+const SEQUENCE_TOP_LEVEL_STEP_PATH = /^root\/steps\[\d+\]$/;
+
+type ExecutionTerminalStatus = ExecutionFactData["status"];
+
+function isTerminalExecutionStatus(
+  value: string
+): value is ExecutionTerminalStatus {
+  return value === "completed" || value === "failed" || value === "cancelled";
+}
+
+interface ExecutionLearningCall {
+  readonly path: string;
+  readonly callId: string;
+  readonly ref: SkillRef;
+  readonly status: string;
+  readonly inputs?: Readonly<Record<string, unknown>>;
+  readonly observedAt?: number;
+  readonly error?: { readonly code?: string };
+}
+
+/**
+ * The material fields learning extraction reads. Narrower than
+ * `ExecutionMaterial` so the fact builder is a pure, directly testable seam.
+ */
+export interface ExecutionLearningMaterial {
+  readonly description: {
+    readonly root: SkillRef;
+    readonly inputs: unknown;
+  };
+  readonly origin: { readonly runId?: string } | null;
+  readonly report: {
+    readonly calls: readonly ExecutionLearningCall[];
+  };
+}
+
+export interface ExecutionLearningFactInput {
+  readonly executionId: string;
+  readonly material: ExecutionLearningMaterial;
+  readonly status: ExecutionTerminalStatus;
+  readonly statusErrorCode?: string;
+  readonly performedBy: ExecutionFactData["performedBy"];
+  readonly worldChanged: boolean;
+  /** Observation time shared by every fact so detectors see monotonic time. */
+  readonly at: number;
+}
+
+/**
+ * Builds the execution learning facts for one terminal execution.
+ *
+ * `ludens.sequence` executes Agent-authored multi-step plans whose skillId is
+ * content-addressed (including concrete inputs), so reporting only the root
+ * hides the repeated base-skill workflow inside it and pollutes detectors with
+ * one-off `seq-*` identities. When top-level step calls were reported, emit one
+ * fact per terminal step in execution order; otherwise fall back to the root
+ * fact so failed-before-first-step executions stay visible.
+ */
+export function extractExecutionLearningFacts(
+  input: ExecutionLearningFactInput
+): readonly LearningFact[] {
+  const {
+    executionId,
+    material,
+    status,
+    statusErrorCode,
+    performedBy,
+    worldChanged,
+    at,
+  } = input;
+  const rootFact: ExecutionFactData = {
+    executionId,
+    skillRef: material.description.root,
+    runId: material.origin?.runId ?? "unknown",
+    inputSignature: canonicalizeJson(material.description.inputs),
+    status,
+    performedBy,
+    worldChanged,
+    ...(statusErrorCode === undefined ? {} : { errorCode: statusErrorCode }),
+  };
+  if (material.description.root.namespace !== SEQUENCE_SKILL_NAMESPACE) {
+    return [{ source: "execution", at, data: rootFact }];
+  }
+  const stepCalls = material.report.calls.filter(
+    (call): call is ExecutionLearningCall & {
+      readonly status: ExecutionTerminalStatus;
+    } =>
+      SEQUENCE_TOP_LEVEL_STEP_PATH.test(call.path) &&
+      isTerminalExecutionStatus(call.status)
+  );
+  if (stepCalls.length === 0) {
+    return [{ source: "execution", at, data: rootFact }];
+  }
+  return stepCalls.map((call, index) => {
+    const fact: ExecutionFactData = {
+      executionId:
+        call.callId.length > 0
+          ? `${executionId}#${call.callId}`
+          : `${executionId}#step-${index}`,
+      skillRef: call.ref,
+      runId: rootFact.runId,
+      inputSignature: canonicalizeJson(call.inputs ?? {}),
+      status: call.status,
+      performedBy,
+      worldChanged: call.status === "completed" && worldChanged,
+      ...(call.error?.code === undefined ? {} : { errorCode: call.error.code }),
+    };
+    return { source: "execution", at, data: fact };
+  });
 }
 
 async function loadExplorationLedger(sessionDir: string) {
@@ -837,7 +1257,9 @@ function openSessionWorldLedger(
     objects: new Map(),
     rememberedContainers: new Map(),
     selfSpace: undefined,
+    selfSpaceVerifiedAt: undefined,
     worldSpace: undefined,
+    positionVerifiedAt: undefined,
   });
   type PointFact = Pick<WorldStateItem, "subject" | "property"> & {
     readonly field: "inventory" | "position" | "selfSpace" | "worldSpace" | "object";
@@ -846,6 +1268,7 @@ function openSessionWorldLedger(
   };
   const partition = worldPartitionFor(world, scope);
   let cached = empty();
+  let spaceTransitionAt: number | undefined;
   let offlineSinceMs: number | undefined;
   let loaded = false;
   let refreshAt = -Infinity;
@@ -865,9 +1288,33 @@ function openSessionWorldLedger(
     if (boundary === offlineSinceMs) return;
     offlineSinceMs = boundary;
     cached = empty();
+    spaceTransitionAt = undefined;
     loaded = false;
     refreshAt = -Infinity;
     generation += 1;
+  };
+  const spaceVerifiedAtOf = (projection: Pick<WorldLedgerProjection, "selfSpace" | "selfSpaceVerifiedAt" | "worldSpace">) =>
+    projection.selfSpace !== undefined ? projection.selfSpaceVerifiedAt : projection.worldSpace?.verifiedAt;
+  const sanitizeCrossSpacePosition = (
+    prevSpaceRaw: string | undefined,
+    projection: WorldLedgerProjection,
+  ): WorldLedgerProjection => {
+    const prevSpace = prevSpaceRaw?.trim().toLowerCase();
+    const nextSpace = projection.snapshot.currentSpace?.trim().toLowerCase();
+    if (prevSpace !== undefined && nextSpace !== undefined && prevSpace !== nextSpace) {
+      spaceTransitionAt = spaceVerifiedAtOf(projection) ?? clock();
+    }
+    if (
+      spaceTransitionAt !== undefined &&
+      projection.snapshot.currentPosition !== undefined &&
+      (projection.positionVerifiedAt === undefined || projection.positionVerifiedAt < spaceTransitionAt)
+    ) {
+      return {
+        ...projection,
+        snapshot: { ...projection.snapshot, currentPosition: undefined },
+      };
+    }
+    return projection;
   };
   const readFull = async (boundary: number | undefined): Promise<WorldLedgerProjection> => {
     const source = provider();
@@ -899,7 +1346,7 @@ function openSessionWorldLedger(
   };
   const applyPoints = (base: WorldLedgerProjection, facts: Iterable<PointFact>, boundary: number | undefined): WorldLedgerProjection => {
     let { currentPosition, worldLedger } = base.snapshot;
-    let { selfSpace, worldSpace } = base;
+    let { selfSpace, selfSpaceVerifiedAt, worldSpace, positionVerifiedAt } = base;
     let storage: {
       verified: Map<string, VerifiedContainer>;
       remembered: Map<string, ReadonlyMap<string, number>>;
@@ -924,10 +1371,13 @@ function openSessionWorldLedger(
         };
       } else if (field === "position") {
         currentPosition = fresh ? parsePosition3D(typeof payload === "string" ? payload : JSON.stringify(payload) ?? "") : undefined;
+        positionVerifiedAt = currentPosition ? fact?.verifiedAt : undefined;
       } else if (field === "selfSpace" || field === "worldSpace") {
         const space = fresh && item ? ledgerSpace(payload, item, fact.verifiedAt) : undefined;
-        if (field === "selfSpace") selfSpace = space?.space;
-        else if (space && (newerSpace(space, worldSpace) ||
+        if (field === "selfSpace") {
+          selfSpace = space?.space;
+          selfSpaceVerifiedAt = space?.verifiedAt;
+        } else if (space && (newerSpace(space, worldSpace) ||
           (worldSpace?.subjectKey === space.subjectKey && worldSpace.verifiedAt === space.verifiedAt))) worldSpace = space;
         else if (!space && worldSpace?.subjectKey === `${subject.kind}:${worldSubjectId(subject)}`) {
           worldSpace = undefined;
@@ -984,7 +1434,14 @@ function openSessionWorldLedger(
       };
     }
     const currentSpace = selfSpace ?? worldSpace?.space;
-    return { ...base, selfSpace, worldSpace, snapshot: { currentPosition, currentSpace, worldLedger } };
+    return sanitizeCrossSpacePosition(base.snapshot.currentSpace, {
+      ...base,
+      selfSpace,
+      selfSpaceVerifiedAt,
+      worldSpace,
+      positionVerifiedAt,
+      snapshot: { currentPosition, currentSpace, worldLedger },
+    });
   };
 
   const reconcile = (boundary?: number): Promise<void> | undefined => {
@@ -999,7 +1456,9 @@ function openSessionWorldLedger(
       if (revision !== generation || signal.aborted) return;
       // Merge point observations accepted during the scan before publishing the
       // snapshot. Room transitions and inventory changes cannot be rolled back.
-      cached = updates.size === 0 ? result : applyPoints(result, updates.values(), boundary);
+      const prevSpace = cached.snapshot.currentSpace;
+      const merged = updates.size === 0 ? result : applyPoints(result, updates.values(), boundary);
+      cached = sanitizeCrossSpacePosition(prevSpace, merged);
       loaded = true;
       observeSpace(cached.snapshot.currentSpace);
     }).finally(() => {
@@ -1081,8 +1540,14 @@ function openSessionWorldLedger(
       if (revision !== observationRevision || boundary !== offlineSinceMs || signal.aborted) return;
       const { currentPosition, currentSpace, worldLedger: { storageComplete: _, ...carried } } = fresh.snapshot;
       const { partialCarriedCounts: _counts, partialCarriedDurability: _wear, ...prior } = cached.snapshot.worldLedger;
-      cached = { ...cached, selfSpace: fresh.selfSpace, worldSpace: fresh.worldSpace,
-        snapshot: { currentPosition, currentSpace, worldLedger: { ...prior, ...carried } } };
+      cached = sanitizeCrossSpacePosition(cached.snapshot.currentSpace, {
+        ...cached,
+        selfSpace: fresh.selfSpace,
+        selfSpaceVerifiedAt: fresh.selfSpaceVerifiedAt,
+        worldSpace: fresh.worldSpace,
+        positionVerifiedAt: fresh.positionVerifiedAt,
+        snapshot: { currentPosition, currentSpace, worldLedger: { ...prior, ...carried } },
+      });
       observeSpace(currentSpace);
     },
     readObjectSnapshot(boundary?: number) {
@@ -1241,9 +1706,10 @@ function mergeTemplate(
   return { ...base, ...overrides };
 }
 
-export function buildSessionReasoningProfiles(
-  models: AgentProfileModels
-): ReturnType<typeof buildReasoningProfiles> {
+function resolveSessionTemplates(models: AgentProfileModels): {
+  readonly fast: ReasoningProfileTemplate;
+  readonly deliberate: ReasoningProfileTemplate;
+} {
   const sameModel = models.fast === models.deliberate;
   let fastOverrides = models.fastTemplate;
   let deliberateOverrides = models.deliberateTemplate;
@@ -1296,15 +1762,54 @@ export function buildSessionReasoningProfiles(
       };
     }
   }
+  return { fast: fastTemplate, deliberate: deliberateTemplate };
+}
+
+export function buildSessionReasoningProfiles(
+  models: AgentProfileModels
+): ReturnType<typeof buildReasoningProfiles> {
+  const templates = resolveSessionTemplates(models);
   return buildReasoningProfiles({
     provider: models.provider.providerId,
     models: {
       fast: models.fast,
       deliberate: models.deliberate,
     },
-    fast: fastTemplate,
-    deliberate: deliberateTemplate,
+    fast: templates.fast,
+    deliberate: templates.deliberate,
   });
+}
+
+/**
+ * Builds the optional profile used only for `macro_retrospective` Runs.
+ * Returns `undefined` when no retrospective template is configured so those
+ * Runs fall back to the session's deliberate profile unchanged.
+ */
+export function buildSessionRetrospectiveProfile(
+  models: AgentProfileModels
+): ReasoningProfile | undefined {
+  if (models.retrospectiveTemplate === undefined) {
+    return undefined;
+  }
+  const templates = resolveSessionTemplates(models);
+  const retrospectiveOverrides: Partial<ReasoningProfileTemplate> =
+    models.retrospectiveTemplate.maxModelCalls === undefined
+      ? {
+          ...models.retrospectiveTemplate,
+          maxModelCalls: Math.min(
+            templates.deliberate.maxModelCalls,
+            DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS
+          ),
+        }
+      : models.retrospectiveTemplate;
+  return buildReasoningProfiles({
+    provider: models.provider.providerId,
+    models: {
+      fast: models.fast,
+      deliberate: models.deliberate,
+    },
+    deliberate: mergeTemplate(templates.deliberate, retrospectiveOverrides),
+  }).deliberate;
 }
 
 function intervalEnd(
@@ -1561,6 +2066,10 @@ export function createSessionService(
   const live = new Map<string, LiveSession>();
   const ledgerReader = createWorldLedgerReader();
   const macroRetrospectiveSessions = new Set<string>();
+  const macroRetrospectiveDeferrals = new Map<
+    string,
+    () => boolean | Promise<boolean>
+  >();
   const modeDecisions = new Map<string, ModeChangeRecord>();
   const continuationQueue = createContinuationQueue();
   const pauseTimeoutMs = options.pauseTimeoutMs ?? 30_000;
@@ -1991,6 +2500,7 @@ export function createSessionService(
     let closeLedger: (() => Promise<void>) | undefined;
     let openingLearning: LearningRuntime | undefined;
     let externalSignals: ExternalSignalSampler | undefined;
+    let reflexDesignSubagent: ReflexDesignSubagentHandle | undefined;
     const peerChatTriggerListeners = new Set<(sessionKey: string) => void>();
     const peerChat = createPeerChatCoordinator({
       sessionKey: record.sessionKey,
@@ -2121,28 +2631,10 @@ export function createSessionService(
           portId: `${moduleEntry.adapterId}-port`,
           scopeId: record.world.worldKey,
         };
-      const reflexEnabled = spec.driver.reflexEnabled === true;
+      const reflexEnabled = spec.driver.reflexEnabled !== false;
       const reflexStore = reflexEnabled
         ? createReflexStore({ dataDir: options.dataDir })
         : undefined;
-      const reflexTools =
-        reflexEnabled && reflexStore !== undefined
-          ? createReflexTools({
-              store: reflexStore,
-              sessionKey: record.sessionKey,
-              clock,
-              resolveSkill: (identifier) =>
-                handle?.resolveSkillHandle?.(identifier),
-              validateStaticInputs: (skill, inputs) =>
-                handle?.validateSkillInputs?.(skill, inputs) ?? { ok: true },
-              ...(spec.driver.reflexCooldownSeconds === undefined
-                ? {}
-                : {
-                    defaultCooldownSeconds:
-                      spec.driver.reflexCooldownSeconds,
-                  }),
-            })
-          : [];
       const reflexPackage: ToolPackageInput | undefined = reflexEnabled
         ? {
             manifest: {
@@ -2150,10 +2642,10 @@ export function createSessionService(
               version: "1.0.0",
               title: "Standing responses",
               description:
-                "Register, list and clear your own event-triggered standing responses.",
+                "Design, list and clear your own event-triggered standing responses.",
               toolNames: Object.values(REFLEX_TOOL_NAMES),
               quickGuide:
-                "reflex__set records an eventType, optional conditions (including payload.<field> paths), one Skill (readable skillId, sk_... handle, or full SkillRef), and inputs (static values or { \"$event\": \"payload.<field>\" } dynamic bindings). Set interruptActive: true only when you want the standing order to cancel an active non-reflex execution before running. Configure expiresInSeconds (1–86400s, default 3600s), maxTriggers (1–100, default 5), and cooldownSeconds for short windows or long-lived standing rules; orders report factual results.",
+                "reflex__design delegates natural-language tactical standing-response requests to an isolated IR compiler subagent (async start/status/list/cancel). Describe what event(s), conditions, preemption intent, replacements, and reaction(s) you want (plus optional expiresInSeconds, maxTriggers, cooldownSeconds overrides); the subagent checks real event schemas and Skill contracts, compiles a Schema-1 Skill IR program, mounts it atomically, and notifies you (or reports cannot_fulfill if a capability or prerequisite is missing). Use reflex__list to inspect active orders and reflex__clear to remove an order.",
               documents: [],
             },
             documents: [],
@@ -2245,6 +2737,7 @@ export function createSessionService(
         pendingDeliberatePrefixes: new Set(),
       };
       openingLearning = learning;
+      const signals: ContextSignal[] = [];
       const signalListeners = new Set<(signal: GameSignal) => void>();
       const reflexTriggerListeners = new Set<(sessionKey: string) => void>();
       const continuationTriggerListeners = new Set<
@@ -2324,11 +2817,12 @@ export function createSessionService(
               recorded: true,
             };
           }
-          const isTerminal =
+          const isSettled =
             started.status === "completed" ||
             started.status === "failed" ||
-            started.status === "cancelled";
-          if (!isTerminal) {
+            started.status === "cancelled" ||
+            started.status === "unknown";
+          if (!isSettled) {
             continuation.inFlight = {
               executionId: started.executionId,
               skill: item.skill,
@@ -2362,6 +2856,9 @@ export function createSessionService(
         ...initialExplorationLedger,
         ...(facts.resourceMetrics && { resourceMetrics: facts.resourceMetrics }),
       });
+      let lastExecFrontier:
+        | { readonly workspaceId: string; readonly unvisitedHorizontalSectors: number }
+        | undefined;
       const visitedWriteQueue = createSerialQueue();
       const flushVisitedSectors = (flushOpts?: { readonly force?: boolean }): Promise<void> =>
         visitedWriteQueue.serialize(async () => {
@@ -2393,8 +2890,110 @@ export function createSessionService(
           ...(macroRetrospectiveSessions.has(record.sessionKey) && { isMacroRetrospective: true }) };
       };
       const toolActivity = { seenInRun: false };
+      const hazardTracker = createSessionHazardTracker();
       let reflexEngine: ReflexEngine | undefined;
       const profiles = buildModels(profile);
+      reflexDesignSubagent =
+        reflexEnabled && reflexStore !== undefined
+          ? createReflexDesignSubagent({
+              model: tracedBaseModel,
+              modelName: profiles.fast.model,
+              ...(profiles.fast.reasoning === undefined
+                ? {}
+                : { reasoning: profiles.fast.reasoning }),
+              store: reflexStore,
+              sessionKey: record.sessionKey,
+              jobStore: createFileReflexDesignJobStore({
+                dataDir: options.dataDir,
+              }),
+              ...(moduleEntry.module.reflexDomain === undefined
+                ? {}
+                : { domain: moduleEntry.module.reflexDomain }),
+              listSkillContracts: () =>
+                handle?.listReflexSkillContracts?.() ?? [],
+              ...(moduleEntry.module.reflexDomain?.readEquipmentSummary ===
+              undefined
+                ? {}
+                : {
+                    readEquipmentSummary: () =>
+                      moduleEntry.module.reflexDomain!.readEquipmentSummary!(
+                        host
+                      ),
+                  }),
+              ...(spec.driver.reflexCooldownSeconds === undefined
+                ? {}
+                : {
+                    defaultCooldownSeconds: spec.driver.reflexCooldownSeconds,
+                  }),
+              onOrdersMounted: () => {
+                void handle?.refreshReflexCache?.();
+              },
+              onJobCompleted: (job) => {
+                if (job.status === "cancelled") {
+                  return;
+                }
+                signals.push({
+                  id: `reflex:design:${job.jobId}:${job.updatedAt}`,
+                  kind: "event",
+                  source: "reflex_design_subagent",
+                  summary: JSON.stringify({
+                    fact: "reflex_design_finished",
+                    jobId: job.jobId,
+                    status: job.status,
+                    ...(job.mountedOrderIds === undefined
+                      ? {}
+                      : { mountedOrderIds: job.mountedOrderIds }),
+                    ...(job.reusedOrderIds === undefined
+                      ? {}
+                      : { reusedOrderIds: job.reusedOrderIds }),
+                    ...(job.replacedOrderIds === undefined
+                      ? {}
+                      : { replacedOrderIds: job.replacedOrderIds }),
+                    ...(job.summary === undefined
+                      ? {}
+                      : { summary: job.summary }),
+                    ...(job.missingFacts === undefined
+                      ? {}
+                      : { missingFacts: job.missingFacts }),
+                    ...(job.errorMessage === undefined
+                      ? {}
+                      : { errorMessage: job.errorMessage }),
+                  }),
+                  createdAt: job.updatedAt,
+                });
+                options.onReflexTriggered?.(record.sessionKey);
+                for (const listener of reflexTriggerListeners) {
+                  listener(record.sessionKey);
+                }
+              },
+              clock,
+              ...(options.generateId === undefined
+                ? {}
+                : { generateId: () => options.generateId!("rd") }),
+            })
+          : undefined;
+      const reflexTools =
+        reflexEnabled && reflexStore !== undefined
+          ? [
+              ...(reflexDesignSubagent === undefined
+                ? []
+                : [reflexDesignSubagent.tool]),
+              ...createReflexTools({
+                store: reflexStore,
+                sessionKey: record.sessionKey,
+              }),
+            ]
+          : [];
+      await reflexDesignSubagent?.reconcileDisconnected();
+      const retrospectiveProfile =
+        buildSessionRetrospectiveProfile(profile.models) ??
+        Object.freeze({
+          ...profiles.deliberate,
+          maxModelCalls: Math.min(
+            profiles.deliberate.maxModelCalls,
+            DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS
+          ),
+        });
       const preSubscribeAt = clock();
       handle = await createSessionRuntime({
         module: moduleEntry.module,
@@ -2418,6 +3017,8 @@ export function createSessionService(
                 executionId: continuation.inFlight.executionId,
                 skillLabel: `${continuation.inFlight.skill.namespace}/${continuation.inFlight.skill.skillId}@${continuation.inFlight.skill.version}`,
               },
+        shouldDeferNonUrgentWakeup: () =>
+          macroRetrospectiveDeferrals.get(record.sessionKey)?.() ?? false,
         getActiveExecution,
         cancelActiveContinuation: async (executionId, reason) => {
           if (continuation.inFlight?.executionId !== executionId) {
@@ -2521,8 +3122,22 @@ export function createSessionService(
         },
         onExecutionOutcome: (outcome) => {
           peerChat.recordExecutionOutcome(outcome);
+          const unobserved = [...offlineIntervalsRef.current, ...pausedIntervalsRef.current];
+          const progressSnap = goalProgress.snapshot(outcome.at, unobserved);
+          const currentUnvisited = progressSnap?.unvisitedHorizontalSectors ?? 0;
+          const frontierExpanded =
+            progressSnap !== undefined &&
+            ((lastExecFrontier?.workspaceId === progressSnap.workspaceId &&
+              currentUnvisited > lastExecFrontier.unvisitedHorizontalSectors) ||
+              (lastExecFrontier?.workspaceId !== progressSnap.workspaceId &&
+                currentUnvisited >= 2 &&
+                progressSnap.activelyExpandingFrontier === true));
+          lastExecFrontier = progressSnap
+            ? { workspaceId: progressSnap.workspaceId, unvisitedHorizontalSectors: currentUnvisited }
+            : undefined;
           affectController?.recordExecution({
             ...outcome,
+            ...(frontierExpanded ? { frontierExpanded: true } : {}),
             offlineIntervals: offlineIntervalsRef.current,
             pausedIntervals: pausedIntervalsRef.current,
           });
@@ -2605,13 +3220,17 @@ export function createSessionService(
           isMacroRetrospectiveActive: () => macroRetrospectiveSessions.has(record.sessionKey),
         }),
         onSignal: (signal) => {
+          const signalNow = clock();
+          hazardTracker.observeSignal(signal, signalNow);
           peerChat.recordSignal(signal);
-          if (classifySignalForAffect(signal)?.driverKind === "severe_setback") goalProgress.recordSetback();
+          if (classifySignalForAffect(signal)?.driverKind === "severe_setback") {
+            goalProgress.recordSetback({ summary: signal.summary });
+          }
           affectController?.recordSignal(signal, offlineIntervalsRef.current, pausedIntervalsRef.current);
           void (async () => {
             const observed = await learning.observe({
               source: "event",
-              at: clock(),
+              at: signalNow,
               data: {
                 eventId: signal.id,
                 type: signal.type,
@@ -2622,7 +3241,10 @@ export function createSessionService(
                   : {}),
               },
             });
-            if (observed.some((entry) => entry.severity === "severe")) {
+            if (
+              observed.some((entry) => entry.severity === "severe") &&
+              hazardTracker.isSafeForReview(clock())
+            ) {
               const wakeups = await learning.hub.drainWakeups(
                 record.sessionKey,
                 clock()
@@ -2647,10 +3269,23 @@ export function createSessionService(
         },
         reasoning: {
           policy: createLearningAwareModePolicy(
-            learning.pendingDeliberatePrefixes
+            learning.pendingDeliberatePrefixes,
+            {
+              consumeEscalation: () => {
+                const affectEscalation =
+                  affectController?.consumeEscalation() ?? false;
+                return goalProgress.consumeEscalation() || affectEscalation;
+              },
+              isEmergencyActive: () => !hazardTracker.isSafeForReview(clock()),
+            }
           ),
-          modeDefaults: (trigger) =>
-            defaultModeForTrigger(trigger, modeDefaults),
+          modeDefaults: (trigger) => defaultModeForTrigger(trigger, modeDefaults),
+          resolveRunProfile: ({ trigger, mode }) =>
+            mode === "deliberate" &&
+            trigger.type === "scheduled" &&
+            trigger.reason === "macro_retrospective"
+              ? retrospectiveProfile
+              : undefined,
           onModeChange: (record) => {
             modeDecisions.set(record.sessionId, record);
           },
@@ -2683,6 +3318,12 @@ export function createSessionService(
             learning.eventSource.emitSkillAuthorResult(job);
           }
         },
+        ...(reflexDesignSubagent === undefined
+          ? {}
+          : {
+              readReflexDesignJobs: (sessionId) =>
+                reflexDesignSubagent?.readJobs(sessionId) ?? [],
+            }),
         prompts: createCompositionPrompts(
           profile.persona,
           { ...(spec.actionThought && { actionThought: spec.actionThought }), ...(affectEnabled && { affect: spec.affect }) }
@@ -2749,7 +3390,6 @@ export function createSessionService(
           });
         }
       }
-      const signals: ContextSignal[] = [];
       const activeStandingExecutions = new Map<string, number>();
       const trackStanding = (executionId: string): void =>
         trackStandingExecution(activeStandingExecutions, executionId, clock());
@@ -2765,11 +3405,22 @@ export function createSessionService(
         handle.standingOrderExecutor !== undefined
       ) {
         const executor = handle.standingOrderExecutor;
+        const declaredEventTypes =
+          moduleEntry.module.reflexDomain?.eventSchemas
+            .map((event) => event.eventType.trim())
+            .filter((eventType) => eventType.length > 0) ?? [];
+        const observableEventTypes =
+          declaredEventTypes.length > 0
+            ? new Set(declaredEventTypes)
+            : undefined;
         reflexEngine = createReflexEngine({
           sessionKey: record.sessionKey,
           store: reflexStore,
           clock,
           isExecutionInFlight: standingInFlight,
+          ...(observableEventTypes === undefined
+            ? {}
+            : { observableEventTypes }),
           execute: async (order, triggerIndex, resolvedInputs, signal) => {
             const pendingId = `pending:${order.id}:${triggerIndex}`;
             trackStanding(pendingId);
@@ -2812,7 +3463,18 @@ export function createSessionService(
               result = await executor({
                 orderId: order.id,
                 triggerIndex,
-                skill: order.skill,
+                ...(order.program !== undefined &&
+                order.eventInputSchema !== undefined
+                  ? {
+                      program: order.program,
+                      eventInputSchema: order.eventInputSchema,
+                      ...(order.summarySkills === undefined
+                        ? {}
+                        : { summarySkills: order.summarySkills }),
+                    }
+                  : order.skill !== undefined
+                    ? { skill: order.skill }
+                    : {}),
                 inputs: resolvedInputs,
                 ...(order.interruptActive === true
                   ? { interruptActive: true }
@@ -2829,6 +3491,14 @@ export function createSessionService(
               result.status !== "rejected" &&
               cancelledIds.length > 0;
             if (preempted) {
+              const preemptionSkill: SkillRef =
+                order.skill ?? {
+                  namespace: "ludens.sequence",
+                  skillId: standingOrderSkillLabel(order),
+                  version: "1.0.0",
+                  contentHash:
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                };
               await learning
                 .observe({
                   source: "session",
@@ -2837,7 +3507,7 @@ export function createSessionService(
                     kind: "reflex_preemption",
                     orderId: order.id,
                     eventType: order.eventType,
-                    skill: order.skill,
+                    skill: preemptionSkill,
                     triggeredEventId: signal.id,
                     cancelledExecutionIds: cancelledIds,
                   } satisfies ReflexPreemptionFactData,
@@ -2958,6 +3628,12 @@ export function createSessionService(
               workspaceStore.getActive(handle.sessionId).catch(() => undefined),
               worldLedger.refresh(latestOfflineBoundary(offline)).catch(() => undefined),
             ]);
+        const actions = extractObservedExecutionActions(material.description, status);
+        const disposal = extractDisposalObservation(
+          material.description,
+          actions,
+          status
+        );
         if (ledgerSnap !== undefined && activeWs !== undefined && handle !== undefined) {
           goalProgress.observeWorld({
             at: now,
@@ -2966,32 +3642,34 @@ export function createSessionService(
             offlineIntervals: offline,
             pausedIntervals: paused,
             ...ledgerSnap,
+            ...(disposal.disposedCounts === undefined
+              ? {}
+              : { disposedCounts: disposal.disposedCounts }),
+            ...(disposal.suppressCountLosses === true
+              ? { suppressCountLosses: true }
+              : {}),
           });
         }
-        const actions = extractObservedExecutionActions(material.description, status);
         for (const action of actions) goalProgress.recordAction(action);
         goalProgress.recordExecution({ actions, status, startedAt: material.report.startedAt,
           endedAt: material.report.endedAt ?? now, offlineIntervals: offline, pausedIntervals: paused });
         void flushVisitedSectors();
-        await learning.observe({
-          source: "execution",
+        const facts = extractExecutionLearningFacts({
+          executionId,
+          material,
+          status,
+          ...(statusRecord?.error?.code === undefined
+            ? {}
+            : { statusErrorCode: statusRecord.error.code }),
+          performedBy: isStandingOrderOrigin(material.origin?.toolCallId)
+            ? "agent_standing_order"
+            : "agent_tool",
+          worldChanged: start !== undefined && learning.observationCount > start,
           at: clock(),
-          data: {
-            executionId,
-            skillRef: material.description.root,
-            runId: material.origin?.runId ?? "unknown",
-            inputSignature: canonicalizeJson(material.description.inputs),
-            status,
-            performedBy: isStandingOrderOrigin(material.origin?.toolCallId)
-              ? "agent_standing_order"
-              : "agent_tool",
-            worldChanged:
-              start !== undefined && learning.observationCount > start,
-            ...(statusRecord?.error?.code === undefined
-              ? {}
-              : { errorCode: statusRecord.error.code }),
-          },
         });
+        for (const fact of facts) {
+          await learning.observe(fact);
+        }
       };
       const tryDispatchQueuedOnComplete = async (
         priorExecutionId: string,
@@ -3063,12 +3741,19 @@ export function createSessionService(
           }
           return false;
         }
-        continuation.inFlight = {
-          executionId: dispatched.executionId,
-          skill: staged.skill,
-          startedAt: clock(),
-          ...(staged.note === undefined ? {} : { note: staged.note }),
-        };
+        const isSettled =
+          dispatched.status === "completed" ||
+          dispatched.status === "failed" ||
+          dispatched.status === "cancelled" ||
+          dispatched.status === "unknown";
+        if (!isSettled) {
+          continuation.inFlight = {
+            executionId: dispatched.executionId,
+            skill: staged.skill,
+            startedAt: clock(),
+            ...(staged.note === undefined ? {} : { note: staged.note }),
+          };
+        }
         signals.push({
           id: `continuation:started:${dispatched.executionId}:${clock()}`,
           kind: "event",
@@ -3320,6 +4005,7 @@ export function createSessionService(
         continuation,
         learning,
         goalProgress,
+        hazardTracker,
         flushVisitedSectors,
         worldLedger,
         agendaStore,
@@ -3331,12 +4017,14 @@ export function createSessionService(
         toolActivity,
         ...(reflexStore === undefined ? {} : { reflexStore }),
         ...(reflexEngine === undefined ? {} : { reflexEngine }),
+        ...(reflexDesignSubagent === undefined ? {} : { reflexDesignSubagent }),
         ...(externalSignals === undefined ? {} : { externalSignals }),
         ...(skillMetrics === undefined ? {} : { skillMetrics }),
       };
     } catch (error) {
       if (openingLearning) openingLearning.phase = "closing";
       peerChat.close();
+      await reflexDesignSubagent?.dispose().catch(() => undefined);
       await externalSignals?.close().catch(() => undefined);
       await handle?.close().catch(() => undefined);
       await closeLedger?.();
@@ -3463,6 +4151,7 @@ export function createSessionService(
     }
     try {
       session.peerChat.close();
+      await session.reflexDesignSubagent?.dispose().catch(() => undefined);
       await session.externalSignals?.close().catch(() => undefined);
       await session.learning?.triage?.dispose();
       await session.handle.close(closeOptions);
@@ -3470,6 +4159,7 @@ export function createSessionService(
       await session.flushVisitedSectors({ force: true });
     } finally {
       macroRetrospectiveSessions.delete(session.spec.sessionKey);
+      macroRetrospectiveDeferrals.delete(session.spec.sessionKey);
       try {
         await flushLearningOnClose(session.learning);
       } finally {
@@ -3826,12 +4516,6 @@ export function createSessionService(
       persisted = adopted.spec;
       const upgraded = record.profileRevision !== pinnedRevision;
       const now = clock();
-      const { intervals: offlineIntervals, closed: offline } =
-        closeOrAppendOfflineInterval(
-          record.offlineIntervals,
-          record.lastObservedAt ?? record.updatedAt,
-          now
-        );
       let session = live.get(sessionKey);
       if (session !== undefined && upgraded) {
         // The live runtime was assembled with the old Profile. Persisting the
@@ -3844,20 +4528,36 @@ export function createSessionService(
         live.delete(sessionKey);
         session = undefined;
       }
+      let assembled = false;
+      let targetRecord = record;
+      let offlineIntervals: readonly TimeInterval[];
+      let offline: TimeInterval;
       if (session === undefined) {
-        record = await save(record, { phase: "recovering" });
+        const recovering = await save(record, { phase: "recovering" });
         try {
           session = await assembleRuntime(record, persisted);
         } catch (error) {
-          await recordFailure(record, error);
+          await recordFailure(recovering, error);
           throw error;
         }
         live.set(sessionKey, session);
+        assembled = true;
+        targetRecord = recovering;
+        const closedResult = await closeAssembledOffline(session, record);
+        offlineIntervals = closedResult.intervals;
+        offline = closedResult.closed;
       } else {
         await restoreRuntime(session);
+        const closedResult = closeOrAppendOfflineInterval(
+          record.offlineIntervals,
+          record.lastObservedAt ?? record.updatedAt,
+          now
+        );
+        offlineIntervals = closedResult.intervals;
+        offline = closedResult.closed;
+        session.offlineIntervals.current = offlineIntervals;
+        session.offlineIntervals.reconnectedObservationAt = undefined;
       }
-      session.offlineIntervals.current = offlineIntervals;
-      session.offlineIntervals.reconnectedObservationAt = undefined;
       session.peerChat.resume();
       session.externalSignals?.resume();
       const pausedIntervals = intervalEnd(record.pausedIntervals, now);
@@ -3886,12 +4586,20 @@ export function createSessionService(
           idAt: offline.from,
         })
       );
-      return save(record, {
+      const saved = await save(targetRecord, {
         phase: "running",
         pausedIntervals,
         offlineIntervals,
         coreSessionId: session.handle.sessionId,
       });
+      if (!assembled) {
+        // Re-attach the observation feed after closing the offline boundary so
+        // delta-caching adapters re-emit unchanged steady facts (e.g. dimension)
+        // with post-resume timestamps instead of leaving them permanently stale.
+        session.handle.resubscribeObservations?.();
+        await session.worldLedger.refresh(latestOfflineBoundary(offlineIntervals));
+      }
+      return saved;
     },
 
     async stop(sessionKey) {
@@ -4366,6 +5074,127 @@ export function createSessionService(
       };
     },
 
+    registerMacroRetrospectiveDeferral(sessionKey, predicate) {
+      macroRetrospectiveDeferrals.set(sessionKey, predicate);
+      return () => {
+        if (macroRetrospectiveDeferrals.get(sessionKey) === predicate) {
+          macroRetrospectiveDeferrals.delete(sessionKey);
+        }
+      };
+    },
+
+    isRetrospectiveSafeToRun(sessionKey, now) {
+      const session = live.get(sessionKey);
+      if (session === undefined) {
+        return true;
+      }
+      return session.hazardTracker.isSafeForReview(now ?? clock());
+    },
+
+    async retrospectiveContext(sessionKey, now) {
+      const session = live.get(sessionKey);
+      if (session === undefined) {
+        return {};
+      }
+      const at = now ?? clock();
+      const sid = session.handle.sessionId;
+      const [dropped, openAgenda, opportunities, orders, activeWorkspace] = await Promise.all([
+        session.agendaStore.list({ status: "dropped", limit: 5 }).catch(() => []),
+        session.agendaStore.list({ status: "open", limit: 10 }).catch(() => []),
+        session.learning?.hub.list(sessionKey, { limit: 20 }).catch(() => []) ?? Promise.resolve([]),
+        session.reflexStore?.list(sessionKey).catch(() => []) ?? Promise.resolve(undefined),
+        session.workspaceStore.getActive(sid).catch(() => null),
+      ]);
+      const parentProject = await readProgressProject(
+        session.workspaceStore,
+        sid,
+        activeWorkspace,
+      ).catch(() => null);
+      const stageCurrentMethod = summarizeCurrentMethodForAudit(activeWorkspace);
+      const stageConstraints =
+        activeWorkspace &&
+        activeWorkspace.lifecycle === "open" &&
+        activeWorkspace.horizon !== "project" &&
+        activeWorkspace.constraints.length > 0
+          ? {
+              workspaceId: activeWorkspace.workspaceId,
+              constraints: summarizeConstraintsForAudit(activeWorkspace.constraints, at),
+            }
+          : undefined;
+      const projectConstraints =
+        parentProject &&
+        parentProject.lifecycle === "open" &&
+        parentProject.constraints.length > 0
+          ? {
+              workspaceId: parentProject.workspaceId,
+              constraints: summarizeConstraintsForAudit(parentProject.constraints, at),
+            }
+          : undefined;
+      const projectAnchors =
+        parentProject &&
+        parentProject.lifecycle === "open" &&
+        (parentProject.anchors?.length ?? 0) > 0
+          ? {
+              workspaceId: parentProject.workspaceId,
+              anchors: summarizeAnchorsForAudit(parentProject.anchors!, at),
+            }
+          : undefined;
+      const projectFindings =
+        parentProject &&
+        parentProject.lifecycle === "open" &&
+        parentProject.findings.length > 0
+          ? {
+              workspaceId: parentProject.workspaceId,
+              findings: summarizeFindingsForAudit(parentProject.findings, at),
+            }
+          : undefined;
+      const openAgendaItems = openAgenda.map((item) => ({
+        id: item.id,
+        kind: item.kind,
+        horizon: item.horizon,
+        text: item.text,
+        ...(item.note !== undefined && { note: item.note }),
+      }));
+      const droppedAgendaAlternatives = dropped.map((item) => ({
+        id: item.id,
+        text: item.text,
+        ...(item.note !== undefined && { note: item.note }),
+      }));
+      const openLearningOpportunities = opportunities
+        .filter((opp) => opp.status === "open" || opp.status === "delivered")
+        .sort((left, right) => right.occurrences - left.occurrences)
+        .slice(0, 5)
+        .map((opp) => ({
+          key: opp.key,
+          kind: opp.kind,
+          severity: opp.severity,
+          occurrences: opp.occurrences,
+        }));
+      const activeReflexCount =
+        orders === undefined
+          ? undefined
+          : orders.filter(
+              (order) => order.expiresAt > at && order.triggerCount < order.maxTriggers
+            ).length;
+      const exploredEnvelope = session.goalProgress.runtimeFacts(
+        at,
+        session.offlineIntervals.current,
+        session.pausedIntervals.current,
+      )?.spaceFrontierEnvelope;
+      return {
+        ...(droppedAgendaAlternatives.length > 0 && { droppedAgendaAlternatives }),
+        ...(openLearningOpportunities.length > 0 && { openLearningOpportunities }),
+        ...(activeReflexCount !== undefined && { activeReflexCount }),
+        ...(exploredEnvelope !== undefined && { exploredEnvelope }),
+        ...(stageCurrentMethod !== undefined && { stageCurrentMethod }),
+        ...(stageConstraints !== undefined && { stageConstraints }),
+        ...(projectConstraints !== undefined && { projectConstraints }),
+        ...(projectAnchors !== undefined && { projectAnchors }),
+        ...(projectFindings !== undefined && { projectFindings }),
+        ...(openAgendaItems.length > 0 && { openAgendaItems }),
+      };
+    },
+
     consumeGoalStagnationEscalation(sessionKey) {
       const session = live.get(sessionKey);
       const affectEscalation = session?.affectController?.consumeEscalation() ?? false;
@@ -4537,13 +5366,25 @@ export function createSessionService(
       return async (request) => {
         const orders = await store.list(sessionKey);
         const order = orders.find((entry) => entry.id === request.orderId);
+        const matchesLegacy =
+          order !== undefined &&
+          order.skill !== undefined &&
+          request.skill !== undefined &&
+          order.skill.namespace === request.skill.namespace &&
+          order.skill.skillId === request.skill.skillId &&
+          order.skill.version === request.skill.version &&
+          order.skill.contentHash === request.skill.contentHash &&
+          JSON.stringify(order.inputs) === JSON.stringify(request.inputs);
+        const matchesIr =
+          order !== undefined &&
+          order.program !== undefined &&
+          request.program !== undefined &&
+          JSON.stringify(order.program) === JSON.stringify(request.program) &&
+          JSON.stringify(order.eventInputSchema) ===
+            JSON.stringify(request.eventInputSchema);
         if (
           order === undefined ||
-          order.skill.namespace !== request.skill.namespace ||
-          order.skill.skillId !== request.skill.skillId ||
-          order.skill.version !== request.skill.version ||
-          order.skill.contentHash !== request.skill.contentHash ||
-          JSON.stringify(order.inputs) !== JSON.stringify(request.inputs) ||
+          (!matchesLegacy && !matchesIr) ||
           (request.interruptActive === true && order.interruptActive !== true)
         ) {
           return {
@@ -4721,11 +5562,21 @@ export function createSessionService(
             const runtimeStatus = scheduledWait ? await session.handle.runtime.getSessionStatus(sid) : undefined;
             const hasActiveExecution = (runtimeStatus?.runningExecutionIds?.length ?? 0) > 0 ||
               (runtimeStatus?.openExecutionIds?.length ?? 0) > 0 || session.continuation.inFlight !== null;
+            const progressSnap = session.goalProgress.snapshot(now, unobservedIntervals);
             const review = await session.affectController.recordRun({
               ...run,
               parentProject: activeWorkspace?.horizon === "project" || (activeWorkspace ?? previousWorkspace)?.parentWorkspaceId
                 ? parentProject : null,
               openAgendas, suspendedStages, isWaiting: scheduledWait && !hasActiveExecution,
+              ...(progressSnap?.activelyExpandingFrontier !== undefined && {
+                activelyExpandingFrontier: progressSnap.activelyExpandingFrontier,
+              }),
+              ...(progressSnap?.unvisitedHorizontalSectors !== undefined && {
+                unvisitedHorizontalSectors: progressSnap.unvisitedHorizontalSectors,
+              }),
+              ...(progressSnap !== undefined && {
+                recentUnfinishedSwitches: progressSnap.recentUnfinishedSwitches,
+              }),
             });
             if (review) {
               const { triggers } = JSON.parse(review.summary) as { triggers: string[] };
@@ -4807,8 +5658,10 @@ export function createSessionService(
               learning.triage.trigger(passive.map((entry) => entry.opportunity));
             }
           }
-          const wakeups = await learning.hub.drainWakeups(sessionKey, clock());
-          emitLearningWakeups(learning, wakeups);
+          if (session.hazardTracker.isSafeForReview(clock())) {
+            const wakeups = await learning.hub.drainWakeups(sessionKey, clock());
+            emitLearningWakeups(learning, wakeups);
+          }
         } catch (error) {
           options.onLearningError?.(sessionKey, error);
         }

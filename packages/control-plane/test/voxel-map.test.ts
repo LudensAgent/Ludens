@@ -426,6 +426,210 @@ describe("voxel-map-reader", () => {
     }
   });
 
+  it("classifies tracked entity rows in fact_places as entity markers across summary and region queries", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-voxel-entities-"));
+    const dbPath = join(dir, "spatial.sqlite");
+    const db = createSampleSpatialDb(dbPath);
+    try {
+      const insertPlace = db.prepare(
+        "INSERT INTO fact_places (world_id, dim, observed_at, gone, payload) VALUES (?, ?, ?, ?, ?)"
+      );
+      const cases = [
+        {
+          id: "mob:overworld:11111111-1111-1111-1111-111111111111",
+          label: "villager",
+          kind: "place",
+          hostData: {
+            kind: "tracked_mob",
+            uuid: "11111111-1111-1111-1111-111111111111",
+            note: "near bell",
+          },
+          pos: { x: 5, y: 65, z: 6 },
+          gone: 0,
+          expectedType: "entity",
+          expectedKind: "tracked_mob",
+        },
+        {
+          id: "ent-generic-1",
+          label: "iron_golem",
+          kind: "entity",
+          hostData: { kind: "", uuid: "22222222-2222-2222-2222-222222222222" },
+          pos: { x: 6, y: 65, z: 6 },
+          gone: 0,
+          expectedType: "entity",
+          expectedKind: "entity",
+        },
+        {
+          id: "mob:overworld:33333333-3333-3333-3333-333333333333",
+          label: "sheep",
+          kind: "place",
+          hostData: { kind: "tracked_mob", uuid: "33333333-3333-3333-3333-333333333333" },
+          pos: { x: 7, y: 65, z: 6 },
+          gone: 1,
+          expectedType: "entity",
+          expectedKind: "tracked_mob",
+        },
+      ] as const;
+
+      for (const item of cases) {
+        insertPlace.run(
+          "world-1",
+          "overworld",
+          1_700_000_006_000,
+          item.gone,
+          JSON.stringify({
+            id: item.id,
+            label: item.label,
+            kind: item.kind,
+            location: { kind: "exact", pos: item.pos },
+            source: "vision",
+            hostData: item.hostData,
+          })
+        );
+      }
+
+      const summary = await readSessionVoxelSummary(dbPath, "entities · spatial.sqlite");
+      const scopeMarkers = summary.scopes[0]?.markers ?? [];
+      // Summary includes only active (gone=0) entities and preserves type="entity" while keeping portal/place as "place".
+      assert.deepEqual(
+        scopeMarkers.map(({ id, type, kind }) => ({ id, type, kind })),
+        [
+          { id: "plc-1", type: "place", kind: "portal" },
+          {
+            id: "mob:overworld:11111111-1111-1111-1111-111111111111",
+            type: "entity",
+            kind: "tracked_mob",
+          },
+          { id: "ent-generic-1", type: "entity", kind: "entity" },
+        ]
+      );
+
+      const region = await readSessionVoxelRegion(dbPath, {
+        worldId: "world-1",
+        dimension: "overworld",
+        bounds: { minX: 0, maxX: 10, minY: 64, maxY: 70, minZ: 0, maxZ: 10 },
+        limitPreset: "standard",
+      });
+      for (const item of cases) {
+        const marker = region.markers.find((m) => m.id === item.id);
+        assert.ok(marker, `expected region marker for ${item.id}`);
+        assert.equal(marker.type, item.expectedType, `type mismatch for ${item.id}`);
+        assert.equal(marker.kind, item.expectedKind, `kind mismatch for ${item.id}`);
+        assert.equal(marker.gone, item.gone === 1, `gone mismatch for ${item.id}`);
+      }
+      const portal = region.markers.find((m) => m.id === "plc-1");
+      assert.equal(portal?.type, "portal");
+    } finally {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("decodes corridor path heat within bounds, ordered by hits, and tolerates legacy databases", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-voxel-path-heat-"));
+    const dbPath = join(dir, "spatial.sqlite");
+    const db = createSampleSpatialDb(dbPath);
+    try {
+      // Legacy sample databases predate the corridor lattice: clean empty heat.
+      const legacy = await readSessionVoxelRegion(dbPath, {
+        worldId: "world-1",
+        dimension: "overworld",
+        bounds: { minX: 0, maxX: 15, minY: 64, maxY: 79, minZ: 0, maxZ: 15 },
+      });
+      assert.deepEqual(legacy.pathHeatmap, []);
+
+      db.exec(`
+        CREATE TABLE corridor_lattice_cells (
+          world_id TEXT NOT NULL,
+          dim TEXT NOT NULL,
+          bx INTEGER NOT NULL,
+          by INTEGER NOT NULL,
+          bz INTEGER NOT NULL,
+          ax INTEGER NOT NULL,
+          ay INTEGER NOT NULL,
+          az INTEGER NOT NULL,
+          out_mask INTEGER NOT NULL,
+          hits INTEGER NOT NULL,
+          last_visited_at INTEGER NOT NULL,
+          flags INTEGER NOT NULL
+        );
+      `);
+      const insert = db.prepare(
+        "INSERT INTO corridor_lattice_cells (world_id, dim, bx, by, bz, ax, ay, az, out_mask, hits, last_visited_at, flags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      );
+      // Equal-hit rows resolve by bx, by, bz; the zero-hit row is skipped.
+      insert.run("world-1", "overworld", 1, 0, 0, 2, 64, 3, 1 << 4, 9, 2000, 1);
+      insert.run("world-1", "overworld", 0, 0, 5, 1, 64, 7, 1 << 22, 9, 1500, 0);
+      insert.run("world-1", "overworld", 0, 0, 0, 1, 64, 2, 1 << 22, 3, 1000, 0);
+      insert.run("world-1", "overworld", 2, 0, 0, 3, 64, 4, 0, 0, 500, 0);
+      insert.run("world-1", "overworld", 9, 9, 9, 90, 90, 90, 0, 50, 3000, 0);
+      insert.run("world-2", "overworld", 0, 0, 0, 1, 64, 2, 0, 99, 4000, 0);
+      insert.run("world-1", "the_nether", 0, 0, 0, 1, 64, 2, 0, 98, 4000, 0);
+
+      const heatRegion = await readSessionVoxelRegion(dbPath, {
+        worldId: "world-1",
+        dimension: "overworld",
+        bounds: { minX: 0, maxX: 10, minY: 64, maxY: 70, minZ: 0, maxZ: 10 },
+      });
+      assert.deepEqual(heatRegion.pathHeatmap, [
+        {
+          bx: 0,
+          by: 0,
+          bz: 5,
+          x: 1,
+          y: 64,
+          z: 7,
+          outMask: 1 << 22,
+          hits: 9,
+          lastVisitedAt: 1500,
+          flags: 0,
+        },
+        {
+          bx: 1,
+          by: 0,
+          bz: 0,
+          x: 2,
+          y: 64,
+          z: 3,
+          outMask: 1 << 4,
+          hits: 9,
+          lastVisitedAt: 2000,
+          flags: 1,
+        },
+        {
+          bx: 0,
+          by: 0,
+          bz: 0,
+          x: 1,
+          y: 64,
+          z: 2,
+          outMask: 1 << 22,
+          hits: 3,
+          lastVisitedAt: 1000,
+          flags: 0,
+        },
+      ]);
+
+      // Corrupt out_mask outside the 26-bit direction range fails closed.
+      insert.run("world-1", "overworld", 3, 0, 0, 4, 64, 5, 1 << 26, 2, 2500, 0);
+      await assert.rejects(
+        () =>
+          readSessionVoxelRegion(dbPath, {
+            worldId: "world-1",
+            dimension: "overworld",
+            bounds: { minX: 0, maxX: 10, minY: 64, maxY: 70, minZ: 0, maxZ: 10 },
+          }),
+        (error: unknown) =>
+          error instanceof VoxelMapReaderError &&
+          error.code === "read_failed" &&
+          /out_mask/.test(error.message)
+      );
+    } finally {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("centers summary on the most recently observed section or committed footprint instead of older denser spawn chunks", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ludens-voxel-recent-center-"));
     const dbPath = join(dir, "spatial.sqlite");

@@ -257,7 +257,11 @@ interface ExtendedStehTailCall {
   readonly outputTokens?: number;
 }
 
-interface ExtendedStehTelemetry extends SessionStehTelemetryView {
+interface ExtendedStehTelemetry
+  extends Omit<
+    SessionStehTelemetryView,
+    "weights" | "sealedWindows" | "tailCalls"
+  > {
   readonly weights?: {
     readonly hit?: number;
     readonly miss?: number;

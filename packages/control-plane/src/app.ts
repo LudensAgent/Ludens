@@ -604,7 +604,7 @@ export async function createControlPlaneApp(
         supervisor,
         steh,
         serialize: serializeSession,
-        stores,
+        stores: { ...stores, profiles },
         catalog,
         dataDir: options.config.dataDir,
         clock,

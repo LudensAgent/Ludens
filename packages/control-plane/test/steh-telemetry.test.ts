@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -8,10 +15,51 @@ import type {
   SessionObserver,
   SessionObserverEvent,
 } from "@ludensagent/composition/session-runtime";
+import type {
+  AgentProfile,
+  AgentProfileDraft,
+  SessionSpec,
+} from "@ludensagent/composition/profiles";
+import type {
+  SessionDetailView,
+  StehETokBreakdownView,
+  StehEpochBalanceZone,
+  StehPricingWeightsView,
+} from "@ludensagent/control-plane/api-types";
 import { createEventHub } from "@ludensagent/control-plane/event-hub";
 import { createSessionEventProjector } from "@ludensagent/control-plane/session-events";
 import { createSessionRoutes } from "@ludensagent/control-plane/session-routes";
-import { createSessionStehStore } from "@ludensagent/control-plane/steh-telemetry";
+import {
+  createSessionStehStore,
+  DEFAULT_STEH_PRICING_WEIGHTS,
+  resolveStehPricingWeights,
+  type SessionStehReadInput,
+} from "@ludensagent/control-plane/steh-telemetry";
+import {
+  AUTH,
+  postJson,
+  profileDraft,
+  startApp,
+  stopApp,
+} from "./app-harness.ts";
+
+function approx(actual: number, expected: number, label: string): void {
+  assert.ok(
+    Math.abs(actual - expected) <= 1e-6,
+    `${label}: expected ${expected}, got ${actual}`
+  );
+}
+
+function breakdownSum(breakdown: StehETokBreakdownView): number {
+  return (
+    breakdown.hitBase +
+    breakdown.hitGrowth +
+    breakdown.missBreak +
+    breakdown.missDelta +
+    breakdown.missTail +
+    breakdown.out
+  );
+}
 
 describe("session STEH telemetry store", () => {
   it("matches a full-scan window oracle across restarts, gaps and inclusive exclusions", async (test) => {
@@ -78,6 +126,39 @@ describe("session STEH telemetry store", () => {
       [0, 110_000], [115_000, 224_999.5], [245_000, 365_000],
       [410_000, 650_000], [775_001, 1_039_999.5],
     ] as const;
+    // These calls report only `in`, so every miss term is a single-chunk miss
+    // and the epoch-relative hit terms are all zero.
+    type OracleCall = (typeof visibleCalls)[number];
+    const breakdownByCall = new Map<OracleCall, StehETokBreakdownView>();
+    for (const [start, end] of segments) {
+      const segmentCalls = visibleCalls.filter(
+        (c) => c.at >= time(start) && c.at <= time(end)
+      );
+      let segmentPrev: OracleCall | undefined;
+      for (const call of segmentCalls) {
+        const inTok = call.eTok;
+        if (segmentPrev === undefined) {
+          breakdownByCall.set(call, {
+            hitBase: 0, hitGrowth: 0, missBreak: inTok, missDelta: 0, missTail: 0, out: 0,
+          });
+        } else {
+          const delta = Math.min(inTok, Math.max(0, inTok - segmentPrev.eTok));
+          breakdownByCall.set(call, {
+            hitBase: 0, hitGrowth: 0, missBreak: 0, missDelta: delta,
+            missTail: inTok - delta, out: 0,
+          });
+        }
+        segmentPrev = call;
+      }
+    }
+    const meanBreakdownOf = (calls: readonly OracleCall[]): StehETokBreakdownView => ({
+      hitBase: calls.reduce((s, c) => s + breakdownByCall.get(c)!.hitBase, 0) / calls.length,
+      hitGrowth: calls.reduce((s, c) => s + breakdownByCall.get(c)!.hitGrowth, 0) / calls.length,
+      missBreak: calls.reduce((s, c) => s + breakdownByCall.get(c)!.missBreak, 0) / calls.length,
+      missDelta: calls.reduce((s, c) => s + breakdownByCall.get(c)!.missDelta, 0) / calls.length,
+      missTail: calls.reduce((s, c) => s + breakdownByCall.get(c)!.missTail, 0) / calls.length,
+      out: calls.reduce((s, c) => s + breakdownByCall.get(c)!.out, 0) / calls.length,
+    });
     const sealedWindows = segments.flatMap(([start, end], index) => {
       const next = segments[index + 1];
       const windows = [];
@@ -98,6 +179,9 @@ describe("session STEH telemetry store", () => {
           actionsPerHour: count * scale,
           eTokPerHour: tokens * scale,
           eTokPerCall: tokens / slice.length,
+          callsPerHour: slice.length * scale,
+          ...(count > 0 ? { eTokPerAction: tokens / count } : {}),
+          breakdown: meanBreakdownOf(slice),
         });
       }
       return windows;
@@ -109,10 +193,12 @@ describe("session STEH telemetry store", () => {
       sealedWindows,
       tailCalls: visibleCalls
         .filter((c) => c.at >= time(919_999.5))
-        .map(({ at, eTok, op }) => ({ at, eTok, operationId: op })),
+        .map(({ at, eTok, op }) => ({ at, eTok, operationId: op, inputTokens: eTok })),
       tailActions: visibleActions
         .filter((a) => a.at >= time(1_015_001))
         .map(({ at, count, op }) => ({ at, count, operationId: op })),
+      weights: { hit: 0.1, miss: 1.0, out: 1.5 },
+      breakdown: meanBreakdownOf(visibleCalls),
     };
     const store = createSessionStehStore({ dataDir: dir });
     for (const [label, pausedIntervals, offlineIntervals] of [
@@ -157,13 +243,23 @@ describe("session STEH telemetry store", () => {
       latestSegmentStartAt: 0,
       tailWindowStartAt: 120_000,
       sealedWindows: [
-        { endAt: 119_999, actionsPerHour: 60, eTokPerHour: 3_000, eTokPerCall: 100 },
+        {
+          endAt: 119_999, actionsPerHour: 60, eTokPerHour: 3_000, eTokPerCall: 100,
+          callsPerHour: 30, eTokPerAction: 50,
+          breakdown: {
+            hitBase: 0, hitGrowth: 0, missBreak: 100, missDelta: 0, missTail: 0, out: 0,
+          },
+        },
       ],
       tailCalls: [
-        { at: 0, eTok: 100, operationId: "first" },
-        { at: 120_000, eTok: 200, operationId: "second" },
+        { at: 0, eTok: 100, operationId: "first", inputTokens: 100 },
+        { at: 120_000, eTok: 200, operationId: "second", inputTokens: 200 },
       ],
       tailActions: [{ at: 125_000, count: 1, operationId: "tail" }],
+      weights: { hit: 0.1, miss: 1.0, out: 1.5 },
+      breakdown: {
+        hitBase: 0, hitGrowth: 0, missBreak: 50, missDelta: 50, missTail: 50, out: 0,
+      },
     };
     Reflect.set(first, "firstAtMs", -1);
     for (const [list, field] of [
@@ -206,7 +302,9 @@ describe("session STEH telemetry store", () => {
     await appendFile(file, JSON.stringify(restartedCall) + "\n");
     const rehydrated = await store.readSummary(input);
     assert.equal(rehydrated.latestSegmentStartAt, 130_000);
-    assert.deepEqual(rehydrated.tailCalls, [{ at: 130_000, eTok: 300, operationId: "first" }]);
+    assert.deepEqual(rehydrated.tailCalls, [
+      { at: 130_000, eTok: 300, operationId: "first", inputTokens: 300 },
+    ]);
     assert.equal((await store.readSummary({ ...input, coreSessionId: "b" })).firstAtMs, 130_000);
     assert.deepEqual(
       (await store.readSummary({ ...input, coreSessionId: "a" })).tailCalls, expected.tailCalls
@@ -228,7 +326,13 @@ describe("session STEH telemetry store", () => {
       },
     });
     assert.deepEqual((await store.readSummary(input)).sealedWindows, [
-      { endAt: 119_999, actionsPerHour: 60, eTokPerHour: 4_500, eTokPerCall: 75 },
+      {
+        endAt: 119_999, actionsPerHour: 60, eTokPerHour: 4_500, eTokPerCall: 75,
+        callsPerHour: 60, eTokPerAction: 75,
+        breakdown: {
+          hitBase: 0, hitGrowth: 0, missBreak: 50, missDelta: 0, missTail: 25, out: 0,
+        },
+      },
     ], "a late observer event updates its historical window");
   });
 
@@ -256,11 +360,26 @@ describe("session STEH telemetry store", () => {
     await store.flush();
     const summary = await store.readSummary({ sessionKey });
     assert.deepEqual(summary.sealedWindows, [
-      { endAt: -1, actionsPerHour: 0, eTokPerHour: 6_000, eTokPerCall: 100 },
-      { endAt: 239_999, actionsPerHour: 30, eTokPerHour: 3_000, eTokPerCall: 100 },
+      {
+        endAt: -1, actionsPerHour: 0, eTokPerHour: 6_000, eTokPerCall: 100,
+        callsPerHour: 60,
+        breakdown: {
+          hitBase: 0, hitGrowth: 0, missBreak: 50, missDelta: 0, missTail: 50, out: 0,
+        },
+      },
+      {
+        endAt: 239_999, actionsPerHour: 30, eTokPerHour: 3_000, eTokPerCall: 100,
+        callsPerHour: 30, eTokPerAction: 100,
+        breakdown: {
+          hitBase: 0, hitGrowth: 0, missBreak: 0, missDelta: 0, missTail: 100, out: 0,
+        },
+      },
     ]);
     assert.equal(summary.tailWindowStartAt, 240_000);
-    assert.deepEqual(summary.tailCalls, [{ at: 120_000, eTok: 100 }, { at: 240_000, eTok: 100 }]);
+    assert.deepEqual(summary.tailCalls, [
+      { at: 120_000, eTok: 100, inputTokens: 100 },
+      { at: 240_000, eTok: 100, inputTokens: 100 },
+    ]);
   });
 
   it("projects 4,041 sealed windows within the poll budget", async (test) => {
@@ -609,15 +728,21 @@ describe("session STEH telemetry store", () => {
       assert.equal(w1.eTokPerHour, 567_000);
       assert.equal(w1.eTokPerCall, 6_300);
 
-      assert.deepEqual(
-        summary.tailCalls.map((c) => ({ at: c.at, eTok: c.eTok, op: c.operationId })),
-        [
-          { at: 340_000, eTok: 6_300, op: "call_s2_1" },
-          { at: 380_000, eTok: 6_300, op: "call_s2_2" },
-          { at: 450_000, eTok: 6_300, op: "call_s2_3" },
-          { at: 455_000, eTok: 6_000, op: undefined },
-        ]
-      );
+      assert.deepEqual(summary.tailCalls, [
+        {
+          at: 340_000, eTok: 6_300, operationId: "call_s2_1",
+          inputTokens: 24_000, cacheReadTokens: 20_000, outputTokens: 200,
+        },
+        {
+          at: 380_000, eTok: 6_300, operationId: "call_s2_2",
+          inputTokens: 24_000, cacheReadTokens: 20_000, outputTokens: 200,
+        },
+        {
+          at: 450_000, eTok: 6_300, operationId: "call_s2_3",
+          inputTokens: 24_000, cacheReadTokens: 20_000, outputTokens: 200,
+        },
+        { at: 455_000, eTok: 6_000, inputTokens: 6_000 },
+      ]);
       assert.deepEqual(summary.tailActions, [
         { at: 445_000, count: 1, operationId: "tb_s2_3" },
         { at: 456_000, count: 1 },
@@ -907,5 +1032,463 @@ describe("session STEH telemetry store", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("session STEH telemetry v2 pricing and decomposition", () => {
+  it("resolves built-in pricing profiles and applies only valid caller overrides", () => {
+    assert.deepEqual(DEFAULT_STEH_PRICING_WEIGHTS, { hit: 0.1, miss: 1.0, out: 1.5 });
+    const cases: readonly {
+      readonly label: string;
+      readonly model?: string;
+      readonly override?: Parameters<typeof resolveStehPricingWeights>[1];
+      readonly expected: ReturnType<typeof resolveStehPricingWeights>;
+    }[] = [
+      {
+        label: "deepseek-flash alias",
+        model: "deepseek-flash",
+        expected: { hit: 0.02, miss: 1.0, out: 4.0, model: "deepseek-flash" },
+      },
+      {
+        label: "case-insensitive V4.1 Flash",
+        model: "DeepSeek-V4.1-Flash-1017",
+        expected: {
+          hit: 0.02, miss: 1.0, out: 4.0, model: "DeepSeek-V4.1-Flash-1017",
+        },
+      },
+      {
+        label: "unknown model keeps legacy weights but preserves the label",
+        model: "gpt-5",
+        expected: { hit: 0.1, miss: 1.0, out: 1.5, model: "gpt-5" },
+      },
+      {
+        label: "no model",
+        expected: { hit: 0.1, miss: 1.0, out: 1.5 },
+      },
+      {
+        label: "override replaces valid fields and drops invalid ones",
+        model: "deepseek-flash",
+        override: { hit: 0.5, miss: 0, out: Number.NaN },
+        expected: { hit: 0.5, miss: 1.0, out: 4.0, model: "deepseek-flash" },
+      },
+      {
+        label: "override without a model",
+        override: { out: 2.5 },
+        expected: { hit: 0.1, miss: 1.0, out: 2.5 },
+      },
+    ];
+    for (const testCase of cases) {
+      assert.deepEqual(
+        resolveStehPricingWeights(testCase.model, testCase.override),
+        testCase.expected,
+        testCase.label
+      );
+    }
+  });
+
+  it("persists runId and model, reloads them, and reads legacy v1 lines", async (test) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-steh-v2-persist-"));
+    test.after(() => rm(dir, { recursive: true, force: true }));
+    const sessionKey = "v2";
+    const file = join(dir, "sessions", sessionKey, "steh-telemetry.jsonl");
+    const writer = createSessionStehStore({ dataDir: dir });
+    writer.recordObserverEvent({
+      sessionKey,
+      event: {
+        kind: "model:after",
+        at: 1_000,
+        operationId: "call_1",
+        runId: "run_1",
+        payload: {
+          model: "deepseek-flash",
+          outcome: {
+            outcome: "success",
+            value: {
+              finishReason: "tool_calls",
+              usage: {
+                inputTokens: 1_000,
+                outputTokens: 50,
+                cacheReadTokens: 800,
+                cacheMissTokens: 200,
+              },
+            },
+          },
+        },
+      },
+    });
+    await writer.flush(sessionKey);
+
+    const written = (await readFile(file, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.equal(written.length, 1);
+    assert.equal(written[0]!["rid"], "run_1");
+    assert.equal(written[0]!["model"], "deepseek-flash");
+
+    // Legacy v1 lines without rid/model and invalid labels must still load.
+    await appendFile(
+      file,
+      [
+        JSON.stringify({ v: 1, kind: "call", at: 2_000, in: 500, hit: 100, miss: 400, out: 10 }),
+        JSON.stringify({ v: 1, kind: "call", at: 3_000, in: 600, rid: "", model: 42 }),
+        JSON.stringify({
+          v: 1, kind: "call", at: 4_000, in: 700, rid: "run_2",
+          model: "DeepSeek-V4.1-Flash-1017",
+        }),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    const reader = createSessionStehStore({ dataDir: dir });
+    const summary = await reader.readSummary({
+      sessionKey,
+      model: "DeepSeek-V4.1-Flash-1017",
+    });
+    assert.deepEqual(summary.weights, {
+      hit: 0.02, miss: 1.0, out: 4.0, model: "DeepSeek-V4.1-Flash-1017",
+    });
+    assert.deepEqual(summary.tailCalls, [
+      {
+        at: 1_000, eTok: 0.02 * 800 + 200 + 4.0 * 50,
+        operationId: "call_1", runId: "run_1",
+        inputTokens: 1_000, cacheReadTokens: 800, cacheMissTokens: 200,
+        outputTokens: 50,
+      },
+      { at: 2_000, eTok: 0.02 * 100 + 400 + 4.0 * 10, inputTokens: 500,
+        cacheReadTokens: 100, cacheMissTokens: 400, outputTokens: 10 },
+      { at: 3_000, eTok: 600, inputTokens: 600 },
+      { at: 4_000, eTok: 700, runId: "run_2", inputTokens: 700 },
+    ]);
+  });
+
+  it("keeps the six-term ETok decomposition exactly additive under every weight profile", async (test) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-steh-v2-breakdown-"));
+    test.after(() => rm(dir, { recursive: true, force: true }));
+    const sessionKey = "breakdown";
+    const sessionDir = join(dir, "sessions", sessionKey);
+    await mkdir(sessionDir, { recursive: true });
+    const calls: readonly [number, number, number, number, number, string][] = [
+      [0, 10_000, 8_000, 2_000, 100, "r1"],
+      [10_000, 10_500, 10_000, 500, 100, "r1"],
+      [20_000, 11_000, 10_400, 600, 120, "r1"],
+      [30_000, 11_600, 11_400, 200, 90, "r1"],
+      [40_000, 12_200, 11_800, 400, 110, "r2"],
+      [50_000, 3_000, 2_000, 1_000, 80, "r2"],
+      [60_000, 3_600, 3_400, 200, 80, "r2"],
+      [70_000, 4_200, 3_900, 300, 90, "r2"],
+      [80_000, 13_000, 5_000, 8_000, 90, "r3"],
+      [90_000, 13_500, 2_000, 11_500, 90, "r3"],
+      [100_000, 14_000, 13_800, 200, 100, "r3"],
+      [110_000, 14_500, 14_300, 200, 100, "r3"],
+      [125_000, 15_000, 14_800, 200, 120, "r3"],
+    ];
+    await writeFile(
+      join(sessionDir, "steh-telemetry.jsonl"),
+      calls
+        .map(([at, inputTokens, cacheReadTokens, cacheMissTokens, outputTokens, runId]) =>
+          JSON.stringify({
+            v: 1, kind: "call", at, in: inputTokens,
+            hit: cacheReadTokens, miss: cacheMissTokens, out: outputTokens, rid: runId,
+          })
+        )
+        .join("\n")
+    );
+    const profiles: readonly {
+      readonly label: string;
+      readonly model?: string;
+      readonly pricingWeights?: Partial<StehPricingWeightsView>;
+    }[] = [
+      { label: "legacy" },
+      { label: "deepseek-flash", model: "deepseek-flash" },
+      { label: "override", pricingWeights: { hit: 0.3, out: 2.0 } },
+    ];
+    const store = createSessionStehStore({ dataDir: dir });
+    const eTokPerCallByProfile = new Map<string, number>();
+    for (const { label, model, pricingWeights } of profiles) {
+      const summary = await store.readSummary({
+        sessionKey,
+        ...(model === undefined ? {} : { model }),
+        ...(pricingWeights === undefined ? {} : { pricingWeights }),
+      });
+      assert.deepEqual(
+        summary.weights,
+        resolveStehPricingWeights(model, pricingWeights),
+        label
+      );
+      assert.equal(summary.sealedWindows.length, 1, label);
+      const window = summary.sealedWindows[0]!;
+      assert.ok(window.breakdown !== undefined, label);
+      approx(breakdownSum(window.breakdown), window.eTokPerCall, `${label} window identity`);
+      eTokPerCallByProfile.set(label, window.eTokPerCall);
+    }
+    // The cache is keyed by resolved weights: switching back must not reuse the
+    // flash-weighted snapshot.
+    const legacyAgain = await store.readSummary({ sessionKey });
+    approx(
+      legacyAgain.sealedWindows[0]!.eTokPerCall,
+      eTokPerCallByProfile.get("legacy")!,
+      "cache key returns legacy weights"
+    );
+    assert.notEqual(
+      eTokPerCallByProfile.get("deepseek-flash"),
+      eTokPerCallByProfile.get("legacy"),
+      "profiles price hit/output tokens differently"
+    );
+  });
+
+  it("reports window calls, runs, ETok per action, and the mean breakdown", async (test) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-steh-v2-window-"));
+    test.after(() => rm(dir, { recursive: true, force: true }));
+    const sessionKey = "window";
+    const sessionDir = join(dir, "sessions", sessionKey);
+    await mkdir(sessionDir, { recursive: true });
+    const records = [
+      { v: 1, kind: "call", at: 0, in: 1_000, hit: 600, miss: 400, out: 50, rid: "r1" },
+      { v: 1, kind: "call", at: 10_000, in: 1_500, hit: 1_400, miss: 100, out: 60, rid: "r1" },
+      { v: 1, kind: "call", at: 20_000, in: 2_000, hit: 1_900, miss: 100, out: 70, rid: "r2" },
+      { v: 1, kind: "call", at: 30_000, in: 2_500, hit: 2_400, miss: 100, out: 80, rid: "r2" },
+      { v: 1, kind: "call", at: 130_000, in: 3_000, hit: 2_900, miss: 100, out: 90, rid: "r3" },
+      { v: 1, kind: "action", at: 5_000, n: 2 },
+      { v: 1, kind: "action", at: 15_000, n: 1 },
+      { v: 1, kind: "action", at: 25_000, n: 4 },
+      { v: 1, kind: "action", at: 125_000, n: 9 },
+    ];
+    await writeFile(
+      join(sessionDir, "steh-telemetry.jsonl"),
+      records.map((record) => JSON.stringify(record)).join("\n")
+    );
+    const store = createSessionStehStore({ dataDir: dir });
+    const summary = await store.readSummary({ sessionKey });
+    assert.equal(summary.sealedWindows.length, 1);
+    const window = summary.sealedWindows[0]!;
+    assert.equal(window.callsPerHour, 120);
+    assert.equal(window.runsPerHour, 60);
+    approx(window.eTokPerAction ?? Number.NaN, 1_720 / 7, "ETok per action");
+    assert.deepEqual(window.breakdown, {
+      hitBase: 90,
+      hitGrowth: 67.5,
+      missBreak: 100,
+      missDelta: 75,
+      missTail: 0,
+      out: 97.5,
+    });
+  });
+
+  it("classifies the EOQ epoch balance for under-cached, balanced, and over-retained streams", async (test) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-steh-v2-eoq-"));
+    test.after(() => rm(dir, { recursive: true, force: true }));
+    const buildStream = (mode: "under" | "balanced" | "over"): string => {
+      const records: unknown[] = [];
+      const step = mode === "over" ? 300 : 100;
+      for (let epochIndex = 0; epochIndex < 2; epochIndex += 1) {
+        // Epoch A starts high so epoch B's first call drops input by more than
+        // the 1,500-token eviction threshold.
+        const base = epochIndex === 0 ? 3_000 : 1_000;
+        for (let i = 0; i < 10; i += 1) {
+          const inputTokens = base + i * step;
+          // Under-cached keeps cache reads flat at the epoch base, balanced
+          // keeps full hits, and over-retained grows hits with the input.
+          const cacheReadTokens = mode === "under" ? base : inputTokens;
+          records.push({
+            v: 1, kind: "call",
+            at: epochIndex * 20_000 + i * 1_000,
+            in: inputTokens, hit: cacheReadTokens, out: 0,
+          });
+        }
+      }
+      return records.map((record) => JSON.stringify(record)).join("\n");
+    };
+    const cases: readonly {
+      readonly mode: "under" | "balanced" | "over";
+      readonly zone: StehEpochBalanceZone;
+      readonly balanceIndex: number;
+    }[] = [
+      { mode: "under", zone: "under_cached", balanceIndex: 0 },
+      { mode: "balanced", zone: "balanced", balanceIndex: 1 },
+      { mode: "over", zone: "over_retained", balanceIndex: 3 },
+    ];
+    for (const testCase of cases) {
+      const sessionKey = `eoq-${testCase.mode}`;
+      const sessionDir = join(dir, "sessions", sessionKey);
+      await mkdir(sessionDir, { recursive: true });
+      await writeFile(join(sessionDir, "steh-telemetry.jsonl"), buildStream(testCase.mode));
+      const store = createSessionStehStore({ dataDir: dir });
+      const summary = await store.readSummary({ sessionKey });
+      const balance = summary.epochBalance;
+      assert.ok(balance !== undefined, testCase.mode);
+      assert.equal(balance.epochs, 2, testCase.mode);
+      assert.equal(balance.observedLength, 10, testCase.mode);
+      approx(balance.balanceIndex, testCase.balanceIndex, `${testCase.mode} balance index`);
+      assert.equal(balance.balanceZone, testCase.zone, testCase.mode);
+      assert.ok(balance.optimalLength > 0, `${testCase.mode} optimal length`);
+      assert.ok(balance.excessETokPerCall >= 0, `${testCase.mode} excess ETok`);
+    }
+  });
+
+  it("passes the profile fast model into steh.readSummary from GET /sessions/:sessionKey", async (test) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-steh-v2-route-"));
+    test.after(() => rm(dir, { recursive: true, force: true }));
+    const runRoute = async (
+      profile: AgentProfile | null
+    ): Promise<readonly SessionStehReadInput[]> => {
+      const seen: SessionStehReadInput[] = [];
+      const steh = {
+        recordObserverEvent: () => undefined,
+        flush: async () => undefined,
+        clear: () => undefined,
+        readSummary: async (input: SessionStehReadInput) => {
+          seen.push(input);
+          return { firstAtMs: 0, sealedWindows: [], tailCalls: [], tailActions: [] };
+        },
+      } as unknown as Parameters<typeof createSessionRoutes>[0]["steh"];
+      const routes = createSessionRoutes({
+        service: {
+          get: async () => ({
+            sessionKey: "gamma", phase: "running", coreSessionId: "core",
+            packageId: "pkg", profileId: "prof", worldKey: "w1",
+            memoryPartition: "shared", createdAt: 0, updatedAt: 0,
+            pausedIntervals: [], offlineIntervals: [],
+          }),
+          spec: async () =>
+            ({ profileId: "prof", limits: { maxRunsPerHour: 120 } }) as unknown as SessionSpec,
+          driverPort: async () => null,
+        } as unknown as Parameters<typeof createSessionRoutes>[0]["service"],
+        driver: { status: () => null } as unknown as Parameters<typeof createSessionRoutes>[0]["driver"],
+        stores: {
+          profiles: { get: async () => profile },
+        } as unknown as Parameters<typeof createSessionRoutes>[0]["stores"],
+        catalog: new Map() as unknown as Parameters<typeof createSessionRoutes>[0]["catalog"],
+        dataDir: dir,
+        steh,
+      });
+      const route = routes.find(
+        (candidate) => candidate.method === "GET" && candidate.path === "/api/v1/sessions/:sessionKey"
+      );
+      assert.ok(route);
+      await route.handler({
+        method: "GET",
+        pathname: "/api/v1/sessions/gamma",
+        params: { sessionKey: "gamma" },
+        url: new URL("http://localhost/api/v1/sessions/gamma"),
+        headers: {},
+        rawBody: "",
+        body: undefined,
+        actor: "test",
+        requestId: "req_route",
+      });
+      return seen;
+    };
+
+    const profile = { models: { fast: "DeepSeek-V4.1-Flash-1017" } } as unknown as AgentProfile;
+    const withProfile = await runRoute(profile);
+    assert.equal(withProfile.length, 1);
+    assert.equal(withProfile[0]!.model, "DeepSeek-V4.1-Flash-1017");
+
+    const withoutProfile = await runRoute(null);
+    assert.equal(withoutProfile.length, 1);
+    assert.equal("model" in withoutProfile[0]!, false);
+  });
+
+  it("falls back to the latest recorded call model when readSummary omits model", async (test) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-steh-v2-recorded-model-"));
+    test.after(() => rm(dir, { recursive: true, force: true }));
+    const sessionKey = "fallback";
+    const sessionDir = join(dir, "sessions", sessionKey);
+    await mkdir(sessionDir, { recursive: true });
+    await writeFile(
+      join(sessionDir, "steh-telemetry.jsonl"),
+      [
+        JSON.stringify({ v: 1, kind: "call", at: 1_000, in: 1_000, hit: 800, miss: 200, out: 50, sid: "s1", model: "gpt-5" }),
+        JSON.stringify({ v: 1, kind: "call", at: 2_000, in: 1_000, hit: 800, miss: 200, out: 50, sid: "s2", model: "DeepSeek-V4.1-Flash-1017" }),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const store = createSessionStehStore({ dataDir: dir });
+
+    const cases = [
+      {
+        label: "latest recorded call resolves flash weights",
+        input: { sessionKey },
+        expected: { hit: 0.02, miss: 1.0, out: 4.0, model: "DeepSeek-V4.1-Flash-1017" },
+      },
+      {
+        label: "coreSessionId filters recorded model lookup",
+        input: { sessionKey, coreSessionId: "s1" },
+        expected: { hit: 0.1, miss: 1.0, out: 1.5, model: "gpt-5" },
+      },
+      {
+        label: "explicit model overrides recorded model",
+        input: { sessionKey, model: "gpt-5" },
+        expected: { hit: 0.1, miss: 1.0, out: 1.5, model: "gpt-5" },
+      },
+    ] as const;
+
+    for (const testCase of cases) {
+      const summary = await store.readSummary(testCase.input);
+      assert.deepEqual(summary.weights, testCase.expected, testCase.label);
+    }
+  });
+
+  it("wires profile lookup through createControlPlaneApp so GET /sessions/:sessionKey resolves model weights", async (test) => {
+    const harness = await startApp();
+    test.after(() => stopApp(harness));
+
+    assert.equal(
+      (await harness.app.lifecycle.install("ludens.gridworld", { actorId: "test", source: "test" })).ok,
+      true
+    );
+    assert.equal(
+      (await harness.app.lifecycle.enable("ludens.gridworld", { actorId: "test", source: "test" })).ok,
+      true
+    );
+    await harness.app.providers.create(
+      { providerId: "openai", kind: "openai-compatible", baseUrl: "https://example.test/v1" },
+      { apiKey: "sk-test" }
+    );
+    await harness.app.profiles.create(
+      profileDraft({
+        profileId: "flash-profile",
+        models: {
+          provider: { providerId: "openai" },
+          fast: "deepseek-flash",
+          deliberate: "deepseek-flash",
+        },
+      }) as AgentProfileDraft
+    );
+    const created = await postJson(harness.url, "/api/v1/sessions", {
+      session: {
+        sessionKey: "s-flash",
+        profileId: "flash-profile",
+        profileRevision: 1,
+        packageId: "ludens.gridworld",
+        connection: { seed: 1 },
+        worldKey: "world-flash",
+        limits: {},
+        grants: { allowedNamespaces: ["gridworld"] },
+        driver: { idleHeartbeatSeconds: 0 },
+      },
+    });
+    assert.equal(created.status, 201);
+
+    // Omit `model` from the JSONL call so resolution must come from app.ts -> stores.profiles.
+    const sessionDir = join(harness.dataDir, "sessions", "s-flash");
+    await mkdir(sessionDir, { recursive: true });
+    await writeFile(
+      join(sessionDir, "steh-telemetry.jsonl"),
+      JSON.stringify({ v: 1, kind: "call", at: 1_000, in: 1_000, hit: 800, miss: 200, out: 50 }) + "\n",
+      "utf8"
+    );
+
+    const response = await fetch(`${harness.url}/api/v1/sessions/s-flash`, { headers: AUTH });
+    assert.equal(response.status, 200);
+    const detail = (await response.json()) as SessionDetailView;
+    assert.deepEqual(detail.steh?.weights, {
+      hit: 0.02,
+      miss: 1.0,
+      out: 4.0,
+      model: "deepseek-flash",
+    });
+    approx(detail.steh?.tailCalls[0]?.eTok ?? -1, 0.02 * 800 + 200 + 4.0 * 50, "flash weighted eTok");
   });
 });

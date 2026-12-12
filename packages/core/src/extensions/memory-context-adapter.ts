@@ -18,8 +18,10 @@ import {
   assertProviderResourceRef,
   contextResultFromDomain,
   mapDomainProviderError,
+  memoryDocumentId,
   memoryEntryFromDomain,
 } from "@ludensagent/core/extensions/cognitive-resource-mapping.ts";
+import type { ToolHandleStore } from "@ludensagent/core/extensions/tool-projection.ts";
 import { decodeResourceIdentity } from "@ludensagent/core/extensions/validation.ts";
 import type {
   ResourceRef,
@@ -57,6 +59,10 @@ function assertAnchoredMemoryRef(
   return parsed;
 }
 
+export interface MemoryContextHandleProjector {
+  projectDocumentRef?(ref: Parameters<ToolHandleStore["projectDocumentRef"]>[0]): string | undefined;
+}
+
 export interface MemoryContextAdapterOptions {
   /** Already-selected, authorized provider. The adapter never registers one. */
   readonly provider: MemoryProvider;
@@ -64,12 +70,42 @@ export interface MemoryContextAdapterOptions {
   /** Trusted scope from Core composition; never derived from model payload. */
   readonly scope: ResourceScope;
   readonly actorId?: string;
+  /**
+   * Optional Session handle projector shared with `memory__record`/`memory__retire`.
+   * When present, auto-recalled memory entries include their `doc_...` handle in
+   * `references` so the agent can retire or supersede stale memories directly.
+   */
+  readonly handles?: MemoryContextHandleProjector;
+}
+
+function attachMemoryHandle(
+  entry: ContextEntry,
+  ref: MemoryExactRef,
+  handles: MemoryContextHandleProjector | undefined,
+): ContextEntry {
+  const handle = handles?.projectDocumentRef?.({
+    providerId: ref.providerId,
+    documentId: memoryDocumentId(ref.resourceId),
+    ...(ref.revision === undefined ? {} : { version: ref.revision }),
+    ...(ref.contentHash === undefined ? {} : { contentHash: ref.contentHash }),
+  });
+  if (handle === undefined) {
+    return entry;
+  }
+  const existing = entry.references ?? [];
+  if (existing.includes(handle)) {
+    return entry;
+  }
+  return {
+    ...entry,
+    references: [handle, ...existing],
+  };
 }
 
 export function createMemoryContextPort(
   options: MemoryContextAdapterOptions,
 ): MemoryPort {
-  const { provider, scope, actorId } = options;
+  const { provider, scope, actorId, handles } = options;
 
   return {
     async search(
@@ -101,7 +137,11 @@ export function createMemoryContextPort(
           item.ref,
           provider.identity.providerId,
         );
-        return memoryEntryFromDomain({ ...item, ref });
+        return attachMemoryHandle(
+          memoryEntryFromDomain({ ...item, ref }),
+          ref,
+          handles,
+        );
       });
       return contextResultFromDomain({
         entries,

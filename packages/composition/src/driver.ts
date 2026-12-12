@@ -9,21 +9,22 @@
  */
 
 import type { ContextSignal } from "@ludensagent/core/context";
+import type { WorkspaceSpaceFrontierEnvelope } from "@ludensagent/core/context-state";
 import type { MindRuntimeRunInput } from "@ludensagent/core/runtime";
 import type { SessionService } from "@ludensagent/composition/session-service";
 import {
   DEFAULT_IDLE_HEARTBEAT_SECONDS,
   DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS,
+  DEFAULT_PRE_PLAN_DELAY_MS,
   DEFAULT_SESSION_LIMITS,
 } from "@ludensagent/composition/profiles";
 import type { ContinuationStateSnapshot } from "@ludensagent/composition/continuation";
+import { STANDALONE_APPROACH_SCOPE_ID } from "@ludensagent/composition/goal-progress";
 import type {
   ScheduledWakeup,
   WakeupStore,
 } from "@ludensagent/composition/wakeups";
 
-/** Minimum elapsed quiet runtime before launching one non-blocking pre-plan Run. */
-const PRE_PLAN_DELAY_MS = 20_000;
 /** Short active-workspace follow-up interval when an analysis-only turn ends. */
 const ACTIVE_WORKSPACE_FOLLOWUP_MS = 3_000;
 /** Cap consecutive fast follow-ups after budget-exhausted runs to avoid runaway loops. */
@@ -54,10 +55,14 @@ export type DriverServicePort = Pick<
     Pick<
       SessionService,
       | "workspace"
+      | "agenda"
       | "consumeGoalStagnationEscalation"
       | "withMacroRetrospectiveGate"
       | "peekMacroRetrospective"
       | "consumeMacroRetrospective"
+      | "registerMacroRetrospectiveDeferral"
+      | "isRetrospectiveSafeToRun"
+      | "retrospectiveContext"
       | "subscribePeerChatTriggers"
       | "consumePeerChatWakeup"
     >
@@ -128,6 +133,11 @@ interface DriverSession {
   unsubscribeReflex?: () => void;
   unsubscribeContinuation?: () => void;
   unsubscribePeerChat?: () => void;
+  unsubscribeRetroDeferral?: () => void;
+  /** True while one evaluation is in flight. */
+  evaluating: boolean;
+  /** Prevents repeated microtask ticks from one deferred notice burst. */
+  deferredRetroTickScheduled: boolean;
   tickChain: Promise<void> | undefined;
   lastError: string | null;
   consecutiveFailures: number;
@@ -304,6 +314,8 @@ export function createSessionDriver(
       wakeupChangeSeq: 0,
       wakeupSeqAtRunStart: null,
       supersededSleepWakeupId: null,
+      evaluating: false,
+      deferredRetroTickScheduled: false,
       tickChain: undefined,
       lastError: null,
       consecutiveFailures: 0,
@@ -488,6 +500,19 @@ export function createSessionDriver(
     if (!state.active) {
       return;
     }
+    state.evaluating = true;
+    state.deferredRetroTickScheduled = false;
+    try {
+      await evaluateSession(sessionKey, state);
+    } finally {
+      state.evaluating = false;
+    }
+  };
+
+  const evaluateSession = async (
+    sessionKey: string,
+    state: DriverSession
+  ): Promise<void> => {
     const record = await options.service.get(sessionKey);
     if (record === null) {
       return;
@@ -711,17 +736,21 @@ export function createSessionDriver(
         state.executionFirstSeen.set(activeExecId, seenAt);
       }
       const quietSince = prePlanQuietSince(seenAt, state);
+      const prePlanDelayMs =
+        spec?.driver.prePlanDelayMs ?? DEFAULT_PRE_PLAN_DELAY_MS;
       // Think-while-acting: once a long execution has been running quietly for
-      // PRE_PLAN_DELAY_MS after the latest Run ended, no Agent sleep wakeup is
+      // prePlanDelayMs after the latest Run ended, no Agent sleep wakeup is
       // active, and no next skill is staged yet, offer one fast, non-blocking
       // planning turn so the Agent can stage its follow-up via
       // `skill__queue_next` (or update `context__workspace`) in parallel.
+      // prePlanDelayMs === 0 disables the pre_plan Run.
       if (
+        prePlanDelayMs > 0 &&
         !activeSleepWakeup &&
         continuation !== null &&
         continuation.queued === null &&
         state.prePlannedExecutionId !== activeExecId &&
-        now - quietSince >= PRE_PLAN_DELAY_MS &&
+        now - quietSince >= prePlanDelayMs &&
         canRun(state, maxRuns, maxConsecutiveFailures, now)
       ) {
         state.prePlannedExecutionId = activeExecId;
@@ -758,8 +787,16 @@ export function createSessionDriver(
       spec?.driver.idleHeartbeatSeconds ?? DEFAULT_IDLE_HEARTBEAT_SECONDS;
     if (!activeSleepWakeup && options.service.consumeMacroRetrospective &&
         typeof port.runtime.getPendingEventCount === "function") {
-      // A drain can retain events or deliver a higher-priority wakeup.
-      if (await port.runtime.getPendingEventCount(port.sessionId) > 0 ||
+      // Only queued urgent events (or a pending response wakeup) outrank a
+      // scheduled strategic turn. A non-urgent retained event must not starve
+      // the retrospective: it stays queued and is processed on the next tick
+      // once the review completes.
+      const hasBlockingPendingEvents =
+        typeof port.runtime.hasUrgentPendingEvents === "function"
+          ? await port.runtime.hasUrgentPendingEvents(port.sessionId)
+          : (await port.runtime.getPendingEventCount(port.sessionId)) > 0;
+      if (hasBlockingPendingEvents ||
+          options.service.isRetrospectiveSafeToRun?.(sessionKey, now) === false ||
           state.pendingReflexWakeup || state.pendingContinuationWakeup || state.pendingPeerChatWakeup) {
         return;
       }
@@ -771,6 +808,149 @@ export function createSessionDriver(
           return;
         }
         const ledger = review.approachLedger;
+        const byGoalKindSummary: Record<string, {
+          stages: number;
+          avgOnlineMinutes: number;
+          avgKnownCommuteMeters: number;
+        }> = {};
+        for (const [goalKind, entry] of Object.entries(ledger.byGoalKind ?? {})) {
+          if (entry === undefined || entry.stages <= 0) continue;
+          byGoalKindSummary[goalKind] = {
+            stages: entry.stages,
+            avgOnlineMinutes:
+              Math.round((entry.onlineMs / entry.stages / 60_000) * 10) / 10,
+            avgKnownCommuteMeters: Math.round(
+              (entry.knownCommuteM ?? 0) / entry.stages
+            ),
+          };
+        }
+        const recentStagesSummary = (ledger.recentStages ?? []).map((stage) => ({
+          goalKind: stage.goalKind,
+          ...(stage.goal !== undefined && { goal: stage.goal }),
+          onlineMinutes: Math.round(stage.onlineMs / 60_000),
+          closed: stage.closed,
+        }));
+        const projectSinceSummary =
+          ledger.projectSinceLastMilestone === undefined
+            ? undefined
+            : {
+                onlineMinutes: Math.round(
+                  ledger.projectSinceLastMilestone.onlineMs / 60_000
+                ),
+                approachSwitches:
+                  ledger.projectSinceLastMilestone.approachSwitches,
+                setbacks: ledger.projectSinceLastMilestone.setbacks,
+                stagesInterruptedBySetback:
+                  ledger.projectSinceLastMilestone.stagesInterruptedBySetback,
+              };
+        let droppedAgendaAlternatives:
+          | ReadonlyArray<{
+              readonly id: string;
+              readonly text: string;
+              readonly note?: string;
+            }>
+          | undefined;
+        let openLearningOpportunities:
+          | ReadonlyArray<{
+              readonly key: string;
+              readonly kind: string;
+              readonly severity: string;
+              readonly occurrences: number;
+            }>
+          | undefined;
+        let activeReflexCount: number | undefined;
+        let exploredEnvelope: WorkspaceSpaceFrontierEnvelope | undefined;
+        let stageCurrentMethod:
+          | {
+              readonly workspaceId: string;
+              readonly currentMethod: string;
+              readonly methodRevision: number;
+              readonly workspaceRevision: number;
+              readonly stale: boolean;
+            }
+          | undefined;
+        let stageConstraints:
+          | {
+              readonly workspaceId: string;
+              readonly constraints: ReadonlyArray<{
+                readonly id: string;
+                readonly text: string;
+                readonly appliesWhen?: string;
+                readonly missingAppliesWhen?: true;
+                readonly revisitWhen?: string;
+                readonly missingRevisitWhen?: true;
+                readonly ageMinutes?: number;
+              }>;
+            }
+          | undefined;
+        let projectConstraints: typeof stageConstraints;
+        let projectAnchors:
+          | {
+              readonly workspaceId: string;
+              readonly anchors: ReadonlyArray<{
+                readonly id: string;
+                readonly label: string;
+                readonly location: string;
+                readonly space?: string;
+                readonly note?: string;
+                readonly ageMinutes?: number;
+              }>;
+            }
+          | undefined;
+        let projectFindings:
+          | {
+              readonly workspaceId: string;
+              readonly findings: ReadonlyArray<{
+                readonly id: string;
+                readonly kind: string;
+                readonly statement: string;
+                readonly ageMinutes?: number;
+              }>;
+            }
+          | undefined;
+        let openAgendaItems:
+          | ReadonlyArray<{
+              readonly id: string;
+              readonly kind: string;
+              readonly horizon: string;
+              readonly text: string;
+              readonly note?: string;
+            }>
+          | undefined;
+        if (options.service.retrospectiveContext !== undefined) {
+          try {
+            const ctx = await options.service.retrospectiveContext(sessionKey, now);
+            droppedAgendaAlternatives = ctx.droppedAgendaAlternatives;
+            openLearningOpportunities = ctx.openLearningOpportunities;
+            activeReflexCount = ctx.activeReflexCount;
+            exploredEnvelope = ctx.exploredEnvelope;
+            stageCurrentMethod = ctx.stageCurrentMethod;
+            stageConstraints = ctx.stageConstraints;
+            projectConstraints = ctx.projectConstraints;
+            projectAnchors = ctx.projectAnchors;
+            projectFindings = ctx.projectFindings;
+            openAgendaItems = ctx.openAgendaItems;
+          } catch {
+            // Read-only retrospective context is best-effort; never block review delivery.
+          }
+        } else if (options.service.agenda !== undefined) {
+          try {
+            const dropped = await options.service.agenda(sessionKey, {
+              status: "dropped",
+              limit: 5,
+            });
+            if (dropped.length > 0) {
+              droppedAgendaAlternatives = dropped.map((item) => ({
+                id: item.id,
+                text: item.text,
+                ...(item.note !== undefined && { note: item.note }),
+              }));
+            }
+          } catch {
+            // Read-only agenda snapshot is best-effort; never block retrospective delivery.
+          }
+        }
+        const isStandaloneScope = ledger.projectWorkspaceId === STANDALONE_APPROACH_SCOPE_ID;
         const retroSignal = signal({
           sessionKey, kind: "macro_retrospective", source: "macro_retrospective", createdAt: now,
           summary: JSON.stringify({
@@ -778,16 +958,64 @@ export function createSessionDriver(
             actionDispatchPausedForThisTurn: true,
             triggerReasons: review.triggerReasons,
             approachLedger: {
-              projectWorkspaceId: ledger.projectWorkspaceId,
+              ...(isStandaloneScope
+                ? { scope: "standalone_stages" }
+                : { projectWorkspaceId: ledger.projectWorkspaceId }),
               ...(ledger.targetMilestoneId !== undefined && { targetMilestoneId: ledger.targetMilestoneId }),
               ...(ledger.approachId !== undefined && { approachId: ledger.approachId }),
+              ...(ledger.expectedStages !== undefined && { expectedStages: ledger.expectedStages }),
               closedStagesWithoutMilestone: ledger.closedStagesWithoutMilestone,
+              ...(ledger.expectedStages !== undefined && ledger.expectedStages > 0 &&
+                ledger.closedStagesWithoutMilestone > ledger.expectedStages && {
+                  stageBudgetOverrunRatio:
+                    Math.round((ledger.closedStagesWithoutMilestone / ledger.expectedStages) * 10) / 10,
+                }),
+              ...((ledger.reaffirmsWithoutMilestone ?? 0) > 0 && {
+                reaffirmsWithoutMilestone: ledger.reaffirmsWithoutMilestone,
+              }),
               totalOnlineMinutes: Math.round(ledger.totalOnlineMs / 60_000),
               reworkAndUpkeepMinutes: Math.round(ledger.reworkAndUpkeepOnlineMs / 60_000),
               knownCommuteMeters: Math.round(ledger.totalKnownCommuteM),
               topLosses: ledger.topLosses,
+              ...(ledger.setbacksBySpace !== undefined && Object.keys(ledger.setbacksBySpace).length > 0 && {
+                setbacksBySpace: ledger.setbacksBySpace,
+              }),
+              ...(ledger.recentSetbacks !== undefined && ledger.recentSetbacks.length > 0 && {
+                recentSetbacks: ledger.recentSetbacks,
+              }),
+              ...(projectSinceSummary !== undefined && {
+                projectSinceLastMilestone: projectSinceSummary,
+              }),
+              ...(Object.keys(byGoalKindSummary).length > 0
+                ? { byGoalKind: byGoalKindSummary }
+                : {}),
+              ...(recentStagesSummary.length > 0
+                ? { recentStages: recentStagesSummary }
+                : {}),
             },
-            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure vs milestone progress. You may query knowledge/world/cognitive__analyze to compare upfront capability/infrastructure investments against recurring per-stage losses, update parent project milestones/approach via context__workspace, switch agendas, or call reaffirmApproach:true if you judge the current approach remains sound.",
+            ...(exploredEnvelope !== undefined && {
+              exploredEnvelope: {
+                ...exploredEnvelope,
+                bearings: exploredEnvelope.bearings.slice(0, 6),
+              },
+            }),
+            ...(droppedAgendaAlternatives !== undefined && droppedAgendaAlternatives.length > 0 && {
+              droppedAgendaAlternatives,
+            }),
+            ...(openLearningOpportunities !== undefined && openLearningOpportunities.length > 0 && {
+              openLearningOpportunities,
+            }),
+            ...(activeReflexCount !== undefined && { activeReflexCount }),
+            ...(stageCurrentMethod !== undefined && { stageCurrentMethod }),
+            ...(stageConstraints !== undefined && { stageConstraints }),
+            ...(projectConstraints !== undefined && { projectConstraints }),
+            ...(projectAnchors !== undefined && { projectAnchors }),
+            ...(projectFindings !== undefined && { projectFindings }),
+            ...(openAgendaItems !== undefined && openAgendaItems.length > 0 && { openAgendaItems }),
+            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure, recentStages, and reaffirmsWithoutMilestone vs milestone progress (and stageBudgetOverrunRatio, projectSinceLastMilestone, setbacksBySpace, recentSetbacks, exploredEnvelope, droppedAgendaAlternatives, openLearningOpportunities, stageCurrentMethod, stageConstraints, projectConstraints, projectAnchors, projectFindings, or openAgendaItems when present). Weigh cumulative multi-stage rework and setbacksBySpace against isolated recent tool friction (1-2 failed tries) so you do not discard a viable alternative after two tries and revert to a path that has already accumulated hours of rework or dozens of setbacks. When reworkAndUpkeepMinutes dominates totalOnlineMinutes or setbacksBySpace shows repeated losses before even reaching the target region/space, brief setDetour patches or unexecuted fallback items inside the stalled stage rarely break the loop — consider suspending or closing the stalled stage and opening a dedicated bounded prerequisite stage (with verifiable checklist items for missing protection, supplies, or safe access/respawn infrastructure) before resuming the main stage. Before updating context__workspace or calling reaffirmApproach:true, you may make read-only queries (resource__query for knowledge/spatial, cognitive__analyze) to verify game-mechanic, environment, or resource constraints and compare upfront capability/infrastructure investments against recurring per-stage losses. When stages overrun expectedStages or a search/trip repeatedly completes with empty or zero yield in the same searched area, record a scoped negative finding (searched region/condition and what was absent, without generalizing a small sample to rare/sparse targets globally) via addFindings or memory__record, update currentMethod to an unsearched area or alternative method, and explicitly check whether the blocked sub-goal is truly a hard prerequisite for downstream milestones (or can be reordered/split) and whether exploredEnvelope reach matches the target's spatial scale (or calls for multi-leg checkpointed frontier progression rather than short single-leg round-trips). Explicitly audit persisted state: update or clear stale/disproven stageCurrentMethod (context__workspace), retire legacy or overly broad stageConstraints/projectConstraints (removeConstraintIds), disproven or wrong-location projectAnchors (removeAnchorIds), outdated projectFindings (removeFindingIds), superseded or wrong-dimension openAgendaItems (context__agenda drop/done), and any disproven [memory] entries (memory__retire or memory__record supersedes using the doc_... handle in Refs:). Record new hazards or preconditions as factual addFindings rather than self-imposed capability bans. On stage close with promoteToParent:true you can also pass removeAnchorIds/removeFindingIds/removeConstraintIds to clean parent project state atomically. If you have been repeating a multi-step procedure or reactive maneuver across stages, you may also use skill__author to distill it into a reusable multi-step derived Skill or use reflex__design to mount an event-triggered standing response; creating a Skill or reflex is optional. After recording your workspace/agenda/memory cleanup and decision, stop calling tools and reply with a brief text summary to end this review turn so action tools resume immediately on the next turn." +
+              (isStandaloneScope
+                ? " Note: no parent horizon:\"project\" workspace is currently open (reaffirmApproach applies only to a project workspace); update your active stage workspace or open a project workspace if you choose."
+                : ""),
           }),
         });
         state.limited = false;
@@ -976,6 +1204,8 @@ export function createSessionDriver(
       fastFollowupAt
     );
     let prePlanAt = Number.POSITIVE_INFINITY;
+    const prePlanDelayMs =
+      spec?.driver.prePlanDelayMs ?? DEFAULT_PRE_PLAN_DELAY_MS;
     const continuation = options.service.continuationState?.(sessionKey) ?? null;
     const canPrePlan = continuation !== null && continuation.queued === null;
     const pendingReview = !activeSleepWakeup && options.service.peekMacroRetrospective?.(sessionKey) !== undefined;
@@ -993,6 +1223,7 @@ export function createSessionDriver(
         openIds.length > 0 ? openIds[openIds.length - 1] : undefined;
       const activeExecId = continuation?.inFlight?.executionId ?? newestOpen;
       if (
+        prePlanDelayMs > 0 &&
         canPrePlan &&
         activeExecId !== undefined &&
         state.prePlannedExecutionId !== activeExecId
@@ -1005,7 +1236,7 @@ export function createSessionDriver(
               : now;
           state.executionFirstSeen.set(activeExecId, seenAt);
         }
-        prePlanAt = prePlanQuietSince(seenAt, state) + PRE_PLAN_DELAY_MS;
+        prePlanAt = prePlanQuietSince(seenAt, state) + prePlanDelayMs;
       } else if (pendingReview && openStatus !== null && openStatus.activeRun === undefined && activeExecId === undefined) {
         const maxRuns = spec?.limits.maxRunsPerHour ?? DEFAULT_SESSION_LIMITS.maxRunsPerHour;
         const maxFailures = spec?.limits.maxConsecutiveFailedRuns ?? DEFAULT_SESSION_LIMITS.maxConsecutiveFailedRuns;
@@ -1044,6 +1275,75 @@ export function createSessionDriver(
     );
     state.tickChain = next.catch(() => undefined);
     return next;
+  };
+
+  /**
+   * Event-policy hook registered while this Driver is active. It reports
+   * whether a pending macro retrospective owns the next idle thinking
+   * opportunity, so non-urgent event wakeups stay queued instead of waking a
+   * `fast` Run first. It never consumes the review, never drops an event, and
+   * never blocks an urgent (high/critical) event.
+   */
+  const canDeferNonUrgentForMacroRetrospective = async (
+    sessionKey: string
+  ): Promise<boolean> => {
+    const state = stateFor(sessionKey);
+    if (
+      !state.active ||
+      state.pendingInitialRun ||
+      state.pendingReflexWakeup ||
+      state.pendingContinuationWakeup ||
+      state.pendingPeerChatWakeup ||
+      options.service.peekMacroRetrospective?.(sessionKey) === undefined ||
+      options.service.isRetrospectiveSafeToRun?.(sessionKey, clock()) === false
+    ) {
+      return false;
+    }
+    const record = await options.service.get(sessionKey);
+    if (
+      record === null ||
+      record.phase !== "running" ||
+      !record.briefDelivered
+    ) {
+      return false;
+    }
+    const wakeup = await options.wakeups.read(sessionKey);
+    const now = clock();
+    if (
+      hasActiveSleepWakeup(state, wakeup) ||
+      (wakeup !== null && wakeup.at <= now)
+    ) {
+      return false;
+    }
+    const spec = await options.service.spec(sessionKey);
+    const maxRuns =
+      spec?.limits.maxRunsPerHour ?? DEFAULT_SESSION_LIMITS.maxRunsPerHour;
+    const maxConsecutiveFailures =
+      spec?.limits.maxConsecutiveFailedRuns ??
+      DEFAULT_SESSION_LIMITS.maxConsecutiveFailedRuns;
+    if (!canRun(state, maxRuns, maxConsecutiveFailures, now)) {
+      return false;
+    }
+    // A deferred background notice arriving while the Driver is idle would
+    // otherwise wait for the next heartbeat timer. Wake one immediate
+    // evaluation so the retrospective runs and the queue drains promptly.
+    if (
+      !state.evaluating &&
+      !state.running &&
+      !state.deferredRetroTickScheduled
+    ) {
+      state.deferredRetroTickScheduled = true;
+      queueMicrotask(() => {
+        state.deferredRetroTickScheduled = false;
+        if (state.active && !state.evaluating && !state.running) {
+          void tick(sessionKey).catch((error: unknown) => {
+            state.lastError =
+              error instanceof Error ? error.message : String(error);
+          });
+        }
+      });
+    }
+    return true;
   };
 
   const missedWakeup = async (
@@ -1160,6 +1460,12 @@ export function createSessionDriver(
             });
           }
         });
+      state.unsubscribeRetroDeferral?.();
+      state.unsubscribeRetroDeferral =
+        options.service.registerMacroRetrospectiveDeferral?.(
+          sessionKey,
+          () => canDeferNonUrgentForMacroRetrospective(sessionKey)
+        );
       state.unsubscribeObserver = port?.observer.subscribe((event) => {
         if (event.kind === "tool:batch_after") {
           state.toolBatchCount += 1;
@@ -1303,6 +1609,8 @@ export function createSessionDriver(
       state.unsubscribeContinuation = undefined;
       state.unsubscribePeerChat?.();
       state.unsubscribePeerChat = undefined;
+      state.unsubscribeRetroDeferral?.();
+      state.unsubscribeRetroDeferral = undefined;
       if (state.running === undefined) {
         return;
       }

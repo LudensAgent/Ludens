@@ -52,7 +52,7 @@ test("legacy project records remain readable and accept cleanup in place", async
   assert.deepEqual(updated.constraints, legacy.constraints);
   const cleaned = await store.update(updateOf(2, "remove", {
     removeAnchorIds: ["anc_1"], removeConstraintIds: [legacy.constraints[0].id],
-    addConstraints: [{ text: "New limit", revisitWhen: "Supply increases" }],
+    addConstraints: [{ text: "New limit", appliesWhen: "Supply is scarce", revisitWhen: "Supply increases" }],
   }));
   assert.equal(cleaned.anchors?.length ?? 0, 0);
   assert.deepEqual(cleaned.constraints.map(({ text, revisitWhen }) => [text, revisitWhen]), [["New limit", "Supply increases"]]);
@@ -197,8 +197,7 @@ test("stage closure reconciles the open parent only with explicit inputs", async
     ["promote saved anchors", { promoteToParent: true }, ["start", "finish"], 2, "0/2 done"],
     ["empty explicit anchors", { promoteToParent: true, anchors: [] }, ["start"], 1, "0/2 done"],
     ["explicit alias", { promoteToParent: true, addAnchors: [{ label: "marker", location: "east" }] }, ["start", "marker"], 2, "0/2 done"],
-    ["explicit facts", { promoteToParent: true, anchors: [], addFindings: [{ kind: "extracted", statement: "Gate open" }],
-      addConstraints: [{ text: "Observe once", revisitWhen: "Gate moves" }] }, ["start"], 2, "0/2 done"],
+    ["explicit facts", { promoteToParent: true, anchors: [], addFindings: [{ kind: "extracted", statement: "Gate open" }] }, ["start"], 2, "0/2 done"],
   ] as const) {
     const { store, limits } = createTestStore();
     const [tool] = createWorkspaceTools({ store, limits });
@@ -221,7 +220,6 @@ test("stage closure reconciles the open parent only with explicit inputs", async
     assert.deepEqual(saved?.anchors?.map(anchor => anchor.label), labels, label);
     assert.equal(saved?.anchors?.find(anchor => anchor.label === "finish")?.note, label === "promote saved anchors" ? "Gate" : undefined, label);
     assert.deepEqual(saved?.findings.map(f => f.statement), label === "explicit facts" ? ["Gate open"] : [], label);
-    assert.deepEqual(saved?.constraints.map(c => c.text), label === "explicit facts" ? ["Observe once"] : [], label);
   }
 });
 
@@ -239,11 +237,11 @@ test("retrying a stage close after a failed stage write applies the parent updat
   const stage = await store.create({ sessionId: SESSION, horizon: "stage", parentWorkspaceId: parent.workspaceId });
   const [tool] = createWorkspaceTools({ store, limits });
   const input = { operation: "close", workspaceId: stage.workspaceId, expectedRevision: 1, summary: "Checked",
-    promoteToParent: true, addConstraints: [{ text: "Keep route marked", revisitWhen: "Route changes" }] };
+    promoteToParent: true, addFindings: [{ kind: "extracted", statement: "Keep route marked" }] };
   const context = { ...testContext(), sessionId: SESSION, toolCallId: "retry_close" };
   assert.equal((await tool.handler(input, context)).status, "failed");
   const written = await store.get(SESSION, parent.workspaceId);
-  assert.deepEqual(written?.constraints.map(item => item.text), ["Keep route marked"]);
+  assert.deepEqual(written?.findings.map(item => item.statement), ["Keep route marked"]);
   assert.deepEqual(await store.get(SESSION, stage.workspaceId), stage);
   const replay = await tool.handler(input, context);
   assert.equal(replay.status, "completed", replay.content);
@@ -253,7 +251,7 @@ test("retrying a stage close after a failed stage write applies the parent updat
 });
 
 test("invalid cross-horizon close requests preserve both revisions and selection", async () => {
-  const { store, limits } = createTestStore({ limits: { maxConstraints: 1 } });
+  const { store, limits } = createTestStore({ limits: { maxFindings: 1 } });
   const [tool] = createWorkspaceTools({ store, limits });
   const parent = await store.create({ sessionId: SESSION, select: false, horizon: "project", milestones: ["Survey"] });
   const stage = await store.create({ sessionId: SESSION, horizon: "stage", parentWorkspaceId: parent.workspaceId, checklist: ["Measure"] });
@@ -263,12 +261,15 @@ test("invalid cross-horizon close requests preserve both revisions and selection
   for (const [label, fields, error] of [
     ["missing opt-in", { anchors: [] }, "invalid_request"],
     ["invalid opt-in", { promoteToParent: "true" }, "invalid_request"],
-    ["promotion on update", { operation: "update", lifecycle: "closed", promoteToParent: true, addConstraints: [{ text: "Parent only" }] }, "invalid_request"],
+    ["promotion on update", { operation: "update", lifecycle: "closed", promoteToParent: true, addFindings: [{ kind: "extracted", statement: "Parent only" }] }, "invalid_request"],
     ["invalid stage operation", { milestoneOps, checklistOps: [{ op: "mark_done", id: "missing" }] }, "invalid_request"],
     ["invalid milestone", { milestoneOps: [{ op: "mark_done", id: "missing" }] }, "invalid_request"],
     ["stage budget", { milestoneOps, summary: "s".repeat(limits.maxSummaryChars + 1) }, "budget_exceeded"],
-    ["missing project revisit condition", { promoteToParent: true, addConstraints: [{ text: "A" }] }, "invalid_request"],
-    ["parent budget", { promoteToParent: true, addConstraints: [{ text: "A", revisitWhen: "A ends" }, { text: "B", revisitWhen: "B ends" }] }, "budget_exceeded"],
+    ["disabled agent addConstraints on close", { promoteToParent: true, addConstraints: [{ text: "A", appliesWhen: "X", revisitWhen: "Y" }] }, "invalid_request"],
+    ["parent budget", { promoteToParent: true, addFindings: [
+      { kind: "extracted", statement: "A" },
+      { kind: "extracted", statement: "B" },
+    ] }, "budget_exceeded"],
     ["stale stage revision", { expectedRevision: 2, milestoneOps }, "revision_conflict"],
     ["project target", { workspaceId: parent.workspaceId, promoteToParent: true }, "invalid_request"],
   ] as const) {
@@ -284,4 +285,90 @@ test("invalid cross-horizon close requests preserve both revisions and selection
   const ordinary = await tool.handler(input, context);
   assert.equal(ordinary.status, "completed");
   assert.equal(JSON.parse(ordinary.content).parentProject, undefined);
+});
+
+test("removeFindingIds on update and parent retirement via removeAnchorIds/removeFindingIds/removeConstraintIds on close", async () => {
+  const { store, limits } = createTestStore();
+  const [tool] = createWorkspaceTools({ store, limits });
+  const schemaProps = (tool.parameters as { properties: Record<string, { description?: string }> }).properties;
+  assert.match(schemaProps.removeAnchorIds?.description ?? "", /Retire disproven/);
+  assert.match(schemaProps.removeFindingIds?.description ?? "", /Retire disproven/);
+  assert.match(schemaProps.removeConstraintIds?.description ?? "", /parent promotion on close/);
+
+  const parent = await store.create({
+    sessionId: SESSION,
+    horizon: "project",
+    select: false,
+    anchors: [
+      { label: "real portal", location: "(132,-18,206)", space: "overworld" },
+      { label: "disproven obsidian", location: "(120,56,141)", space: "overworld", note: "unverified" },
+    ],
+    constraints: [
+      { text: "Keep real guard", appliesWhen: "active hazard", revisitWhen: "hazard gone" },
+      { text: "Stale guard", appliesWhen: "old area", revisitWhen: "disproven" },
+    ],
+  });
+  const parentWithFindings = await store.update({
+    sessionId: SESSION,
+    workspaceId: parent.workspaceId,
+    expectedRevision: parent.revision,
+    operationId: "seed_findings",
+    addFindings: [
+      { statement: "Verified shaft route", kind: "extracted" },
+      { statement: "Wrong portal assumption", kind: "inferred" },
+    ],
+  });
+  const badAnchorId = parentWithFindings.anchors![1]!.id;
+  const badFindingId = parentWithFindings.findings[1]!.id;
+  const badConstraintId = parentWithFindings.constraints[1]!.id;
+
+  // Direct update retirement via removeFindingIds (and invalid empty array rejection)
+  const badEmpty = await tool.handler(
+    { operation: "update", workspaceId: parent.workspaceId, expectedRevision: parentWithFindings.revision, removeFindingIds: [] },
+    { ...testContext(), sessionId: SESSION, toolCallId: "empty_remove_finding" },
+  );
+  assert.equal(badEmpty.status, "failed");
+  assert.equal(badEmpty.metadata?.errorCode, "invalid_request");
+
+  const stage = await store.create({
+    sessionId: SESSION,
+    horizon: "stage",
+    parentWorkspaceId: parent.workspaceId,
+    checklist: ["Verify site"],
+  });
+
+  // Closing without promoteToParent: true must reject parent retirement fields without mutating parent
+  for (const [label, field] of [
+    ["removeAnchorIds without promote", { removeAnchorIds: [badAnchorId] }],
+    ["removeFindingIds without promote", { removeFindingIds: [badFindingId] }],
+    ["removeConstraintIds without promote", { removeConstraintIds: [badConstraintId] }],
+  ] as const) {
+    const res = await tool.handler(
+      { operation: "close", workspaceId: stage.workspaceId, expectedRevision: stage.revision, ...field },
+      { ...testContext(), sessionId: SESSION, toolCallId: `reject_${label}` },
+    );
+    assert.equal(res.status, "failed", label);
+    assert.equal(res.metadata?.errorCode, "invalid_request", label);
+  }
+  assert.equal((await store.get(SESSION, parent.workspaceId))?.revision, parentWithFindings.revision);
+
+  // Closing with promoteToParent: true atomically retires disproven anchor, finding, and constraint from parent
+  const closeRes = await tool.handler(
+    {
+      operation: "close",
+      workspaceId: stage.workspaceId,
+      expectedRevision: stage.revision,
+      summary: "Disproved obsidian site",
+      promoteToParent: true,
+      removeAnchorIds: [badAnchorId, "unknown_anc"],
+      removeFindingIds: [badFindingId, "unknown_wf"],
+      removeConstraintIds: [badConstraintId, "unknown_wc"],
+    },
+    { ...testContext(), sessionId: SESSION, toolCallId: "close_clean_parent" },
+  );
+  assert.equal(closeRes.status, "completed", closeRes.content);
+  const updatedParent = await store.get(SESSION, parent.workspaceId);
+  assert.deepEqual(updatedParent?.anchors?.map((a) => a.label), ["real portal"]);
+  assert.deepEqual(updatedParent?.findings.map((f) => f.statement), ["Verified shaft route"]);
+  assert.deepEqual(updatedParent?.constraints.map((c) => c.text), ["Keep real guard"]);
 });

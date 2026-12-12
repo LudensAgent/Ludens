@@ -11,6 +11,7 @@ import { formatJsonSafe, formatTime, shortTime } from "@ludensagent/web/format";
 import { tr, useLocale } from "@ludensagent/web/i18n";
 import { IconArrowUpRight, IconRefresh, IconSparkles } from "@ludensagent/web/icons";
 import {
+  STEH_BALANCE_ZONE_LABELS,
   formatDuration,
   statusTone,
   stehSummary,
@@ -513,6 +514,22 @@ export function SessionLlmPanel({
               {steh.averageMegaETokPerHour === undefined
                 ? "—"
                 : `${steh.averageMegaETokPerHour.toFixed(2)} M/h`}
+            </strong>
+          </div>
+          <div className={styles.kpiItem}>
+            <span className="muted">{tr("STEA (单动作)", "STEA (Per Action)")}</span>
+            <strong className="mono">
+              {steh.steaKiloETokPerAction === undefined
+                ? "—"
+                : `${steh.steaKiloETokPerAction.toFixed(2)} k/act`}
+            </strong>
+          </div>
+          <div className={styles.kpiItem}>
+            <span className="muted">{tr("缓存平衡 CBI", "Cache Balance CBI")}</span>
+            <strong className="mono">
+              {steh.epochBalance === undefined
+                ? "—"
+                : `${steh.epochBalance.balanceIndex.toFixed(2)} (${STEH_BALANCE_ZONE_LABELS[steh.epochBalance.balanceZone]})`}
             </strong>
           </div>
           <div className={styles.kpiSpark}>

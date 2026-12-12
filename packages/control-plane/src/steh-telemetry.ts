@@ -18,6 +18,9 @@ import { join } from "node:path";
 import type { SessionObserverEvent } from "@ludensagent/composition/session-runtime";
 import type {
   SessionStehTelemetryView,
+  StehETokBreakdownView,
+  StehEpochBalanceView,
+  StehPricingWeightsView,
   StehSealedWindowView,
   StehTailActionView,
   StehTailCallView,
@@ -31,13 +34,70 @@ const STEH_ACTION_TOOLS: ReadonlySet<string> = new Set([
   "skill__sequence",
   "skill__queue_next",
 ]);
-const STEH_HIT_WEIGHT = 0.1;
-const STEH_MISS_WEIGHT = 1.0;
-const STEH_OUT_WEIGHT = 1.5;
 const STEH_WINDOW_MS = 120_000;
 const STEH_TAIL_SLACK_MS = 15_000;
 const STEH_MAX_GAP_MS = 120_000;
+const STEH_EPOCH_RESET_DROP_TOKENS = 1_500;
 const MAX_PENDING_BATCHES = 64;
+
+/**
+ * Legacy default weights. The baseline ETok is one cache-miss input token.
+ */
+export const DEFAULT_STEH_PRICING_WEIGHTS: StehPricingWeightsView = Object.freeze({
+  hit: 0.1,
+  miss: 1.0,
+  out: 1.5,
+});
+
+/** DeepSeek V4.1 Flash public price ratio ¥0.04 / ¥2.00 / ¥8.00. */
+const DEEPSEEK_FLASH_WEIGHTS = Object.freeze({
+  hit: 0.02,
+  miss: 1.0,
+  out: 4.0,
+});
+
+const DEEPSEEK_FLASH_PREFIXES = ["deepseek-flash", "deepseek-v4.1-flash"];
+
+/**
+ * Resolves model-aware pricing weights, then applies valid caller overrides.
+ * `model` is normalized only for matching; the returned label is preserved.
+ */
+export function resolveStehPricingWeights(
+  model?: string,
+  override?: Partial<StehPricingWeightsView>
+): StehPricingWeightsView {
+  const normalized = model?.trim().toLowerCase() ?? "";
+  const profile = DEEPSEEK_FLASH_PREFIXES.some((prefix) =>
+    normalized.startsWith(prefix)
+  )
+    ? DEEPSEEK_FLASH_WEIGHTS
+    : DEFAULT_STEH_PRICING_WEIGHTS;
+  const validOverride = override ?? {};
+  const hit =
+    typeof validOverride.hit === "number" &&
+    Number.isFinite(validOverride.hit) &&
+    validOverride.hit >= 0
+      ? validOverride.hit
+      : profile.hit;
+  const miss =
+    typeof validOverride.miss === "number" &&
+    Number.isFinite(validOverride.miss) &&
+    validOverride.miss > 0
+      ? validOverride.miss
+      : profile.miss;
+  const out =
+    typeof validOverride.out === "number" &&
+    Number.isFinite(validOverride.out) &&
+    validOverride.out >= 0
+      ? validOverride.out
+      : profile.out;
+  const label = normalized.length > 0 && model !== undefined ? { model } : {};
+  return { hit, miss, out, ...label };
+}
+
+function weightsKey(weights: StehPricingWeightsView): string {
+  return `${weights.hit}:${weights.miss}:${weights.out}:${weights.model ?? ""}`;
+}
 
 interface PersistedCallRecord {
   readonly v: 1;
@@ -49,6 +109,10 @@ interface PersistedCallRecord {
   readonly miss?: number;
   readonly sid?: string;
   readonly op?: string;
+  /** Run correlation captured from the observer event. */
+  readonly rid?: string;
+  /** Provider model label captured from `model:after`. */
+  readonly model?: string;
 }
 
 interface PersistedActionRecord {
@@ -71,6 +135,7 @@ interface SessionTelemetryState {
     readonly revision: number;
     readonly coreSessionId: string | undefined;
     readonly excludedKey: string;
+    readonly weightsKey: string;
     readonly summary: SessionStehTelemetryView;
   };
   readonly seenCallOps: Set<string>;
@@ -94,6 +159,10 @@ export interface SessionStehReadInput {
   readonly coreSessionId?: string;
   readonly pausedIntervals?: readonly TimeIntervalView[];
   readonly offlineIntervals?: readonly TimeIntervalView[];
+  /** Provider model label used to resolve pricing weights. */
+  readonly model?: string;
+  /** Caller overrides applied on top of the resolved model profile. */
+  readonly pricingWeights?: Partial<StehPricingWeightsView>;
 }
 
 export interface SessionStehStore {
@@ -111,8 +180,30 @@ function finiteNonNegative(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 function opDedupKey(op: string, sid: string | undefined): string {
   return sid === undefined ? op : `${sid}\0${op}`;
+}
+
+/**
+ * Reads the provider model label from the `model:after` payload. The core hook
+ * exposes it at the top level; accepted variants keep older or wrapped payloads
+ * readable without guessing from provider-specific fields.
+ */
+function modelLabelFrom(
+  payload: Record<string, unknown>,
+  outcomeValue: Record<string, unknown> | null
+): string | undefined {
+  const candidates: unknown[] = [
+    payload["model"],
+    isPlainRecord(payload["metadata"]) ? payload["metadata"]["model"] : undefined,
+    isPlainRecord(payload["value"]) ? payload["value"]["model"] : undefined,
+    outcomeValue?.["model"],
+  ];
+  return candidates.find(nonEmptyString);
 }
 
 function countActionTools(toolNames: unknown): number {
@@ -123,13 +214,181 @@ function countActionTools(toolNames: unknown): number {
   ).length;
 }
 
-function computeEquivalentTokens(record: PersistedCallRecord): number {
+function missTokensOf(record: PersistedCallRecord): number {
+  return record.miss ?? Math.max(0, record.in - (record.hit ?? 0));
+}
+
+function computeEquivalentTokens(
+  record: PersistedCallRecord,
+  weights: StehPricingWeightsView
+): number {
   const hit = record.hit ?? 0;
-  const miss = record.miss ?? Math.max(0, record.in - hit);
   const out = record.out ?? 0;
   return (
-    STEH_HIT_WEIGHT * hit + STEH_MISS_WEIGHT * miss + STEH_OUT_WEIGHT * out
+    weights.hit * hit + weights.miss * missTokensOf(record) + weights.out * out
   );
+}
+
+interface StehCallMetrics {
+  readonly breakdown: StehETokBreakdownView;
+  readonly eTok: number;
+}
+
+/**
+ * Causal six-term ETok decomposition for one call. `epochStartIn` is the input
+ * size of the epoch's first call; `previous` is the preceding call in the same
+ * contiguous online segment. The six terms sum exactly to `eTok`.
+ */
+function computeCallMetrics(
+  record: PersistedCallRecord,
+  previous: PersistedCallRecord | undefined,
+  epochStartIn: number,
+  weights: StehPricingWeightsView
+): StehCallMetrics {
+  const hit = record.hit ?? 0;
+  const miss = missTokensOf(record);
+  const out = record.out ?? 0;
+  const hitBase = weights.hit * Math.min(hit, epochStartIn);
+  const hitGrowth = weights.hit * Math.max(0, hit - epochStartIn);
+  let missBreak: number;
+  let missDelta: number;
+  let missTail: number;
+  if (previous === undefined) {
+    missBreak = weights.miss * miss;
+    missDelta = 0;
+    missTail = 0;
+  } else {
+    const din = record.in - previous.in;
+    const prefixDrop = Math.max(0, (previous.hit ?? 0) - hit);
+    const deltaTok = Math.min(miss, Math.max(0, din));
+    const rem = miss - deltaTok;
+    missDelta = weights.miss * deltaTok;
+    const isEviction = din < -STEH_EPOCH_RESET_DROP_TOKENS;
+    if (isEviction || prefixDrop > 1_024) {
+      const breakTok = prefixDrop > 1_024 ? Math.min(rem, prefixDrop) : rem;
+      missBreak = weights.miss * breakTok;
+      missTail = weights.miss * (rem - breakTok);
+    } else {
+      missBreak = 0;
+      missTail = weights.miss * rem;
+    }
+  }
+  return {
+    breakdown: {
+      hitBase,
+      hitGrowth,
+      missBreak,
+      missDelta,
+      missTail,
+      out: weights.out * out,
+    },
+    eTok: computeEquivalentTokens(record, weights),
+  };
+}
+
+interface StehEpoch {
+  readonly calls: PersistedCallRecord[];
+  readonly startsByEviction: boolean;
+}
+
+function meanOf(values: readonly number[]): number {
+  if (values.length === 0) return 0;
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+/**
+ * Generalized EOQ context-cache equilibrium view over contiguous epochs. Only
+ * emitted when the stream has at least two epochs and at least one epoch began
+ * after an eviction/compaction drop, which is the regime this triage targets.
+ */
+function computeEpochBalance(
+  epochs: readonly StehEpoch[],
+  metrics: ReadonlyMap<PersistedCallRecord, StehCallMetrics>,
+  weights: StehPricingWeightsView
+): StehEpochBalanceView | undefined {
+  if (epochs.length < 2 || !epochs.some((epoch) => epoch.startsByEviction)) {
+    return undefined;
+  }
+  const allCalls = epochs.flatMap((epoch) => epoch.calls);
+  const kObs = allCalls.length / epochs.length;
+  const evictionCalls = epochs
+    .filter((epoch) => epoch.startsByEviction)
+    .map((epoch) => epoch.calls[0]!);
+  const evictionSet = new Set(evictionCalls);
+  const steadyCalls = allCalls.filter((call) => !evictionSet.has(call));
+  const meanEvictMiss = meanOf(evictionCalls.map(missTokensOf));
+  const meanSteadyMiss = meanOf(steadyCalls.map(missTokensOf));
+  const dM = Math.max(500, meanEvictMiss - meanSteadyMiss);
+
+  const normalDeltas: number[] = [];
+  for (const epoch of epochs) {
+    for (let i = 1; i < epoch.calls.length; i += 1) {
+      const din = epoch.calls[i]!.in - epoch.calls[i - 1]!.in;
+      if (din >= -500 && din <= 4_000) normalDeltas.push(din);
+    }
+  }
+  const g = Math.max(100, normalDeltas.length === 0 ? 700 : meanOf(normalDeltas));
+
+  const outputs = allCalls.map((call) => call.out ?? 0);
+  let gammaOut = 0;
+  if (outputs.length >= 2) {
+    const half = Math.floor(outputs.length / 2);
+    const early = outputs.slice(0, half);
+    const late = outputs.slice(outputs.length - half);
+    const avgSpan = outputs.length - half;
+    gammaOut = Math.max(0, (meanOf(late) - meanOf(early)) / Math.max(1, avgSpan));
+  }
+
+  const missSpread = Math.max(0.01, weights.miss - weights.hit);
+  const growthRate = Math.max(1e-6, weights.hit * g + weights.out * gammaOut);
+  const kStar = Math.sqrt((2 * missSpread * dM) / growthRate);
+  const resetAmort = Math.max(1, (missSpread * dM) / Math.max(1, kObs));
+  const meanHitGrowth = meanOf(
+    allCalls.map((call) => metrics.get(call)!.breakdown.hitGrowth)
+  );
+  const balanceIndex = meanHitGrowth / resetAmort;
+  const excessETokPerCall =
+    (growthRate / (2 * Math.max(1, kObs))) * (kObs - kStar) ** 2;
+  return {
+    epochs: epochs.length,
+    observedLength: kObs,
+    optimalLength: kStar,
+    balanceIndex,
+    excessETokPerCall,
+    breakEvenVsShort5: (kStar * kStar) / 5,
+    balanceZone:
+      balanceIndex < 0.6
+        ? "under_cached"
+        : balanceIndex <= 1.6
+          ? "balanced"
+          : "over_retained",
+  };
+}
+
+function meanBreakdown(
+  metrics: readonly StehCallMetrics[]
+): StehETokBreakdownView {
+  const count = metrics.length;
+  const sum = metrics.reduce(
+    (acc, item) => ({
+      hitBase: acc.hitBase + item.breakdown.hitBase,
+      hitGrowth: acc.hitGrowth + item.breakdown.hitGrowth,
+      missBreak: acc.missBreak + item.breakdown.missBreak,
+      missDelta: acc.missDelta + item.breakdown.missDelta,
+      missTail: acc.missTail + item.breakdown.missTail,
+      out: acc.out + item.breakdown.out,
+    }),
+    { hitBase: 0, hitGrowth: 0, missBreak: 0, missDelta: 0, missTail: 0, out: 0 }
+  );
+  if (count === 0) return sum;
+  return {
+    hitBase: sum.hitBase / count,
+    hitGrowth: sum.hitGrowth / count,
+    missBreak: sum.missBreak / count,
+    missDelta: sum.missDelta / count,
+    missTail: sum.missTail / count,
+    out: sum.out / count,
+  };
 }
 
 function parsePersistedLine(line: string): PersistedStehRecord | null {
@@ -151,6 +410,8 @@ function parsePersistedLine(line: string): PersistedStehRecord | null {
   }
   const sid = typeof parsed["sid"] === "string" ? parsed["sid"] : undefined;
   const op = typeof parsed["op"] === "string" ? parsed["op"] : undefined;
+  const rid = nonEmptyString(parsed["rid"]) ? parsed["rid"] : undefined;
+  const model = nonEmptyString(parsed["model"]) ? parsed["model"] : undefined;
   if (
     parsed["kind"] === "call" &&
     typeof parsed["in"] === "number" &&
@@ -167,6 +428,8 @@ function parsePersistedLine(line: string): PersistedStehRecord | null {
       ...(finiteNonNegative(parsed["miss"]) ? { miss: parsed["miss"] } : {}),
       ...(sid === undefined ? {} : { sid }),
       ...(op === undefined ? {} : { op }),
+      ...(rid === undefined ? {} : { rid }),
+      ...(model === undefined ? {} : { model }),
     };
   }
   if (
@@ -398,6 +661,8 @@ export function createSessionStehStore(
         const out = usage?.["outputTokens"];
         const hit = usage?.["cacheReadTokens"];
         const miss = usage?.["cacheMissTokens"];
+        const rid = nonEmptyString(event.runId) ? event.runId : undefined;
+        const model = modelLabelFrom(payload, value);
         enqueueRecord(sessionKey, state, {
           v: 1,
           kind: "call",
@@ -408,6 +673,8 @@ export function createSessionStehStore(
           ...(finiteNonNegative(miss) ? { miss } : {}),
           ...(coreSessionId === undefined ? {} : { sid: coreSessionId }),
           ...(opKey === undefined ? {} : { op: opKey }),
+          ...(rid === undefined ? {} : { rid }),
+          ...(model === undefined ? {} : { model }),
         });
       }
     },
@@ -417,6 +684,8 @@ export function createSessionStehStore(
       coreSessionId,
       pausedIntervals,
       offlineIntervals,
+      model,
+      pricingWeights,
     }) {
       if (!SESSION_KEY_RE.test(sessionKey)) {
         return { sealedWindows: [], tailCalls: [], tailActions: [] };
@@ -424,6 +693,32 @@ export function createSessionStehStore(
       const state = stateFor(sessionKey);
       await state.writeTail;
       await hydrateFromDisk(sessionKey, state);
+
+      // Chronological appends and changes to exclusions can reuse the stable timestamp order.
+      if (state.recordsNeedSort) {
+        state.records.sort((a, b) => a.at - b.at);
+        state.recordsNeedSort = false;
+      }
+
+      let recordedModel: string | undefined;
+      if (model === undefined) {
+        for (let i = state.records.length - 1; i >= 0; i--) {
+          const record = state.records[i]!;
+          if (
+            record.kind === "call" &&
+            (coreSessionId === undefined || record.sid === coreSessionId) &&
+            record.model !== undefined
+          ) {
+            recordedModel = record.model;
+            break;
+          }
+        }
+      }
+      const weights = resolveStehPricingWeights(
+        model ?? recordedModel,
+        pricingWeights
+      );
+      const pricingKey = weightsKey(weights);
 
       const excluded = [
         ...(pausedIntervals ?? []),
@@ -437,19 +732,29 @@ export function createSessionStehStore(
         cached !== undefined &&
         cached.revision === state.revision &&
         cached.coreSessionId === coreSessionId &&
-        cached.excludedKey === excludedKey
+        cached.excludedKey === excludedKey &&
+        cached.weightsKey === pricingKey
       ) {
         return cached.summary;
       }
       const cacheSummary = (summary: SessionStehTelemetryView) => {
-        for (const samples of [summary.sealedWindows, summary.tailCalls, summary.tailActions]) {
+        for (const win of summary.sealedWindows) {
+          if (win.breakdown !== undefined) Object.freeze(win.breakdown);
+          Object.freeze(win);
+        }
+        Object.freeze(summary.sealedWindows);
+        for (const samples of [summary.tailCalls, summary.tailActions]) {
           samples.forEach(Object.freeze);
           Object.freeze(samples);
         }
+        if (summary.weights !== undefined) Object.freeze(summary.weights);
+        if (summary.breakdown !== undefined) Object.freeze(summary.breakdown);
+        if (summary.epochBalance !== undefined) Object.freeze(summary.epochBalance);
         state.summaryCache = {
           revision: state.revision,
           coreSessionId,
           excludedKey,
+          weightsKey: pricingKey,
           summary: Object.freeze(summary),
         };
         return summary;
@@ -465,15 +770,15 @@ export function createSessionStehStore(
         }
       }
 
-      // Chronological appends and changes to exclusions can reuse the stable timestamp order.
-      if (state.recordsNeedSort) {
-        state.records.sort((a, b) => a.at - b.at);
-        state.recordsNeedSort = false;
-      }
       const segments: PersistedCallRecord[][] = [];
       const actions: PersistedActionRecord[] = [];
+      const metrics = new Map<PersistedCallRecord, StehCallMetrics>();
+      const epochs: StehEpoch[] = [];
       let current: PersistedCallRecord[] = [];
       let prev: PersistedCallRecord | undefined;
+      let segmentPrev: PersistedCallRecord | undefined;
+      let epochStartIn = 0;
+      let epoch: StehEpoch | undefined;
       let intervalIdx = 0;
       for (const record of state.records) {
         if (coreSessionId !== undefined && record.sid !== coreSessionId) continue;
@@ -499,17 +804,36 @@ export function createSessionStehStore(
           prev.sid !== undefined &&
           call.sid !== undefined &&
           prev.sid !== call.sid;
-        if (
+        const startsSegment =
           prev === undefined ||
           call.at - prev.at > STEH_MAX_GAP_MS ||
           crossedExcluded ||
-          crossedRestart
-        ) {
+          crossedRestart;
+        let previousInSegment: PersistedCallRecord | undefined;
+        if (startsSegment) {
           current = [call];
           segments.push(current);
+          previousInSegment = undefined;
+          epochStartIn = call.in;
+          epoch = { calls: [call], startsByEviction: false };
+          epochs.push(epoch);
         } else {
+          previousInSegment = segmentPrev;
+          const din = call.in - segmentPrev!.in;
           current.push(call);
+          if (din < -STEH_EPOCH_RESET_DROP_TOKENS) {
+            epochStartIn = call.in;
+            epoch = { calls: [call], startsByEviction: true };
+            epochs.push(epoch);
+          } else {
+            epoch!.calls.push(call);
+          }
         }
+        metrics.set(
+          call,
+          computeCallMetrics(call, previousInSegment, epochStartIn, weights)
+        );
+        segmentPrev = call;
         prev = call;
       }
 
@@ -561,15 +885,24 @@ export function createSessionStehStore(
                   Math.max(STEH_WINDOW_MS - STEH_TAIL_SLACK_MS, endAt - t)
                 );
           const hourScale = 3_600_000 / spanMs;
-          const eTokSum = slice.reduce(
-            (sum, item) => sum + computeEquivalentTokens(item),
-            0
-          );
+          const windowMetrics = slice.map((item) => metrics.get(item)!);
+          const eTokSum = windowMetrics.reduce((sum, item) => sum + item.eTok, 0);
+          const runStarts = slice.reduce((count, item, index) => {
+            if (item.rid === undefined) return count;
+            const previousRid =
+              index === 0 ? segment[firstCallIdx - 1]?.rid : slice[index - 1]!.rid;
+            return item.rid === previousRid ? count : count + 1;
+          }, 0);
+          const hasRunIds = slice.some((item) => item.rid !== undefined);
           sealedWindows.push({
             endAt: Math.min(endAt, windowEnd - 1),
             actionsPerHour: actionCount * hourScale,
             eTokPerHour: eTokSum * hourScale,
             eTokPerCall: eTokSum / slice.length,
+            callsPerHour: slice.length * hourScale,
+            ...(hasRunIds ? { runsPerHour: runStarts * hourScale } : {}),
+            ...(actionCount > 0 ? { eTokPerAction: eTokSum / actionCount } : {}),
+            breakdown: meanBreakdown(windowMetrics),
           });
           t = windowEnd;
         }
@@ -590,8 +923,13 @@ export function createSessionStehStore(
         .slice(tailCallIdx)
         .map((c) => ({
           at: c.at,
-          eTok: computeEquivalentTokens(c),
+          eTok: metrics.get(c)!.eTok,
           ...(c.op === undefined ? {} : { operationId: c.op }),
+          ...(c.rid === undefined ? {} : { runId: c.rid }),
+          inputTokens: c.in,
+          ...(c.hit === undefined ? {} : { cacheReadTokens: c.hit }),
+          ...(c.miss === undefined ? {} : { cacheMissTokens: c.miss }),
+          ...(c.out === undefined ? {} : { outputTokens: c.out }),
         }));
       while (actionIdx < actions.length && actions[actionIdx]!.at < tailWindowStartAt) {
         actionIdx++;
@@ -604,6 +942,10 @@ export function createSessionStehStore(
           ...(a.op === undefined ? {} : { operationId: a.op }),
         }));
 
+      const allMetrics = segments.flatMap((segment) =>
+        segment.map((call) => metrics.get(call)!)
+      );
+      const epochBalance = computeEpochBalance(epochs, metrics, weights);
       return cacheSummary({
         firstAtMs: segments[0]![0]!.at,
         latestSegmentStartAt,
@@ -611,6 +953,9 @@ export function createSessionStehStore(
         sealedWindows,
         tailCalls,
         tailActions,
+        weights,
+        breakdown: meanBreakdown(allMetrics),
+        ...(epochBalance === undefined ? {} : { epochBalance }),
       });
     },
 

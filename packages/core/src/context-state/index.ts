@@ -59,6 +59,8 @@ export {
   type WorkspaceResourceRateEntry,
   type WorkspaceRouteLedgerFacts,
   type WorkspaceRuntimeFacts,
+  type WorkspaceSpaceFrontierBearing,
+  type WorkspaceSpaceFrontierEnvelope,
 } from "@ludensagent/core/context-state/workspace-overview.ts";
 export {
   createProjectionVerifier,

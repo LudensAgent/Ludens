@@ -1801,7 +1801,7 @@ test("selection caps detailed unconfirmed executions to the latest two with one 
 test("the snapshot keeps pose, assets, and other signals across entry and token limits", () => {
   // Each entry costs two units (title and content), including the mandatory trigger.
   for (const [label, slots, tokens, split] of [
-    ["last available slot", 2, 20, false],
+    ["full entry cap still splits within budget", 2, 20, true],
     ["last available tokens", 3, 6, false],
     ["both parts fit exactly", 3, 8, true],
   ] as const) {
@@ -1823,4 +1823,22 @@ test("the snapshot keeps pose, assets, and other signals across entry and token 
     assert.match((assets ?? pose)!.content, /inventory: cord x4/, label);
     assert.ok(signals.some((entry) => entry.content.includes("Bridge observed")), label);
   }
+});
+
+test("inventory splits from the pose snapshot even when the entry cap is full", () => {
+  const { dynamicEntries } = selectContext(request({
+    profile: { ...profile({ maxDynamicEntries: 2, maxInputTokens: 20 }), tailBudgetRatio: 1 },
+    estimator: { ...estimator, estimateText: () => 1 },
+    signals: [
+      { id: "session.state-inventory", kind: "observation", source: "world", summary: "- inventory: cord x4", createdAt: 2 },
+      { id: "session.state-snapshot", kind: "observation", source: "world", summary: "- position: gate", createdAt: 2 },
+      { id: "earlier", kind: "observation", summary: "Bridge observed", createdAt: 1 },
+    ],
+  }));
+  const signals = dynamicEntries.filter((entry) => entry.origin === "signal");
+  const pose = signals.find((entry) => entry.id === "signal:session.state-snapshot");
+  const assets = signals.find((entry) => entry.id === "signal:session.state-inventory");
+  assert.equal(signals.length, 3, "the combined observation splits into two entries at the cap");
+  assert.match(pose!.content, /position: gate/);
+  assert.match(assets!.content, /inventory: cord x4/);
 });

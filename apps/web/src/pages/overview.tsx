@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import type {
   PackageLifecycleEventView,
   SessionStateView,
+  StehEpochBalanceZone,
 } from "@ludensagent/control-plane/api-types";
 import { describeApiError } from "@ludensagent/web/api/errors";
 import { useResource } from "@ludensagent/web/api/use-resource";
@@ -35,6 +36,7 @@ import {
 } from "@ludensagent/web/pages/llm-cost";
 import {
   MODE_LABELS,
+  STEH_BALANCE_ZONE_LABELS,
   liveActivity,
   mergeRuns,
   runDurations,
@@ -75,6 +77,10 @@ const SOURCE_TONES: Readonly<Record<string, "info" | "positive" | "warning" | "n
   skill: "info",
   driver: "neutral",
 };
+
+function stehBalanceTone(zone: StehEpochBalanceZone): "positive" | "warning" {
+  return zone === "balanced" ? "positive" : "warning";
+}
 
 function sessionUrl(key: string): string {
   return `#/sessions/${encodeURIComponent(key)}`;
@@ -858,16 +864,56 @@ export function OverviewPage() {
               })}
             </ul>
           )
-        ) : usageMode === "steh" ? (
-          <InteractiveAreaChart
-            unit="M ETok/h"
-            legend={[tr("瞬时预估", "Instant"), tr("平均 STEH", "Average STEH")]}
-            secondaryLabel={tr("平均 STEH", "Average STEH")}
-            rows={steh.rows}
-            dataLabel={tr("STEH 速率", "STEH Rate")}
-            empty={tr("本次观察尚无模型调用。", "No model calls observed yet.")}
-            accent="sky"
-          />
+        ) : activeUsageMode === "steh" ? (
+          <>
+            {(steh.steaKiloETokPerAction !== undefined ||
+              steh.callsPerHourIqm !== undefined ||
+              steh.avgRunLength !== undefined ||
+              steh.epochBalance !== undefined) && (
+              <div
+                className={styles.metricInline}
+                style={{ flexWrap: "wrap", gap: 10, marginBottom: 4 }}
+              >
+                {steh.steaKiloETokPerAction !== undefined && (
+                  <span className="mono muted" style={{ fontSize: 12 }}>
+                    STEA {steh.steaKiloETokPerAction.toFixed(2)} k/act
+                  </span>
+                )}
+                {steh.callsPerHourIqm !== undefined && (
+                  <span className="mono muted" style={{ fontSize: 12 }}>
+                    Calls/h {steh.callsPerHourIqm}
+                  </span>
+                )}
+                {steh.avgRunLength !== undefined && (
+                  <span className="mono muted" style={{ fontSize: 12 }}>
+                    AvgRL {steh.avgRunLength.toFixed(1)}
+                  </span>
+                )}
+                {steh.epochBalance !== undefined && (
+                  <Badge tone={stehBalanceTone(steh.epochBalance.balanceZone)}>
+                    CBI {steh.epochBalance.balanceIndex.toFixed(2)} ·{" "}
+                    {STEH_BALANCE_ZONE_LABELS[steh.epochBalance.balanceZone]} ·
+                    K/K*{" "}
+                    {steh.epochBalance.optimalLength > 0
+                      ? (
+                          steh.epochBalance.observedLength /
+                          steh.epochBalance.optimalLength
+                        ).toFixed(2)
+                      : "—"}
+                  </Badge>
+                )}
+              </div>
+            )}
+            <InteractiveAreaChart
+              unit="M ETok/h"
+              legend={[tr("瞬时预估", "Instant"), tr("平均 STEH", "Average STEH")]}
+              secondaryLabel={tr("平均 STEH", "Average STEH")}
+              rows={steh.rows}
+              dataLabel={tr("STEH 速率", "STEH Rate")}
+              empty={tr("本次观察尚无模型调用。", "No model calls observed yet.")}
+              accent="sky"
+            />
+          </>
         ) : (
           <InteractiveAreaChart
             unit={tr("输入 token", "input tokens")}

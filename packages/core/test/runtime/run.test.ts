@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { isReasoningError } from "@ludensagent/core/reasoning/errors.ts";
 import { createReasoningModeManager } from "@ludensagent/core/reasoning/mode-manager.ts";
 import { createInMemoryReasoningRequestStore } from "@ludensagent/core/reasoning/pending-requests.ts";
 import { createDefaultModePolicy } from "@ludensagent/core/reasoning/policy.ts";
@@ -1795,6 +1796,76 @@ test("repeated consecutive no-progress guard batches end the Run cleanly while a
       `${label}: must yield after 2nd consecutive no-progress guard batch`,
     );
   }
+
+  await runtime.closeSession(session.id);
+});
+
+test("reasoning.resolveRunProfile applies a per-run profile and falls back when undefined", async (t) => {
+  const provider = createFakeProvider([
+    textResponse("retrospective"),
+    textResponse("normal"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles, {
+    reasoning: {
+      resolveRunProfile: ({ trigger, profile }) =>
+        trigger.type === "execution_completed"
+          ? { ...profile, model: "override-model" }
+          : undefined,
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+  const session = await runtime.createSession({
+    worldSessionId: "world_resolve_run_profile",
+  });
+
+  const overridden = await runtime.run({
+    trigger: {
+      type: "execution_completed",
+      externalExecutionId: "exec_profile",
+      result: {},
+    },
+  });
+  assert.equal(overridden.status, "completed");
+  assert.equal(provider.requests[0]?.model, "override-model");
+
+  const normal = await runtime.run({
+    trigger: { type: "user_input", content: "continue" },
+  });
+  assert.equal(normal.status, "completed");
+  assert.equal(
+    provider.requests[1]?.model,
+    "fast-model",
+    "an undefined override keeps the base profile"
+  );
+
+  await runtime.closeSession(session.id);
+});
+
+test("reasoning.resolveRunProfile rejects an invalid per-run profile", async (t) => {
+  const provider = createFakeProvider([textResponse("unused")]);
+  const harness = await createRuntimeHarness(provider, profiles, {
+    reasoning: {
+      resolveRunProfile: () => ({ mode: "fast" }) as never,
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+  const session = await runtime.createSession({
+    worldSessionId: "world_resolve_run_profile_invalid",
+  });
+
+  await assert.rejects(
+    runtime.run({ trigger: { type: "user_input", content: "plan" } }),
+    (error: unknown) => {
+      assert.ok(isReasoningError(error), String(error));
+      assert.equal(error.code, "invalid_input");
+      return true;
+    }
+  );
+  assert.equal(provider.requests.length, 0);
 
   await runtime.closeSession(session.id);
 });

@@ -20,6 +20,7 @@ import type {
   VoxelChunkTileView,
   VoxelDatabaseSummaryView,
   VoxelFactMarkerView,
+  VoxelPathHeatCellView,
   VoxelRegionDataView,
   VoxelRegionQueryView,
   VoxelScopeSummaryView,
@@ -53,6 +54,8 @@ const V3_COLUMN = {
 const EVIDENCE_BYTES_PER_CELL = V3_COLUMN.validUntil + 8;
 const EVIDENCE_STRING_COLUMNS = 6;
 const MAX_FACT_CANDIDATES = 50_000;
+const MAX_PATH_HEATMAP_CELLS = 16_384;
+const CORRIDOR_OUT_MASK_LIMIT = 1 << 26;
 
 export type VoxelRead =
   | { kind: "summary"; dbPath: string; fileName: string }
@@ -1035,6 +1038,17 @@ function readPoint(value: unknown, label: string): VoxelVec3View {
   };
 }
 
+function isEntityPlaceFact(
+  id: string,
+  placeKind: string,
+  payload: Record<string, unknown>
+): boolean {
+  if (placeKind === "entity") return true;
+  if (id.startsWith("mob:")) return true;
+  const hostData = payload["hostData"];
+  return isRecord(hostData) && hostData["kind"] === "tracked_mob";
+}
+
 /** Decodes one `fact_places` row into a fact marker without spatial filtering. */
 function markerFromPlaceRow(row: Record<string, unknown>): VoxelFactMarkerView {
   const worldId = readDbString(row["world_id"], "fact_places.world_id");
@@ -1074,10 +1088,17 @@ function markerFromPlaceRow(row: Record<string, unknown>): VoxelFactMarkerView {
     typeof payload["kind"] === "string" && payload["kind"].length > 0
       ? payload["kind"]
       : "place";
+  const isEntity = isEntityPlaceFact(id, placeKind, payload);
+  const hostKind =
+    isRecord(payload["hostData"]) &&
+    typeof payload["hostData"]["kind"] === "string" &&
+    payload["hostData"]["kind"].length > 0
+      ? payload["hostData"]["kind"]
+      : undefined;
   return {
     id,
-    type: placeKind === "portal" ? "portal" : "place",
-    kind: placeKind,
+    type: isEntity ? "entity" : placeKind === "portal" ? "portal" : "place",
+    kind: isEntity ? (hostKind ?? "entity") : placeKind,
     label,
     worldId,
     dimension,
@@ -1303,7 +1324,80 @@ function readScopePlaceMarkers(
         "WHERE world_id = ? AND dim = ? AND gone = 0"
     )
     .all(worldId, dimension) as Record<string, unknown>[];
-  return rows.map((row) => ({ ...markerFromPlaceRow(row), type: "place" }));
+  return rows.map((row) => {
+    const marker = markerFromPlaceRow(row);
+    return marker.type === "entity" ? marker : { ...marker, type: "place" };
+  });
+}
+
+/**
+ * Reads corridor traversal heat for a bounded region. Older databases that
+ * predate the corridor lattice simply have no table and yield an empty list.
+ */
+function readPathHeatmap(
+  db: DatabaseSync,
+  query: Required<VoxelRegionQueryView>
+): VoxelPathHeatCellView[] {
+  const table = db
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'corridor_lattice_cells'"
+    )
+    .get() as { name?: unknown } | undefined;
+  if (table === undefined) return [];
+
+  const bounds = query.bounds;
+  const rows = db
+    .prepare(
+      "SELECT bx, by, bz, ax, ay, az, out_mask, hits, last_visited_at, flags " +
+        "FROM corridor_lattice_cells " +
+        "WHERE world_id = ? AND dim = ? " +
+        "AND ax BETWEEN ? AND ? AND ay BETWEEN ? AND ? AND az BETWEEN ? AND ? " +
+        "ORDER BY hits DESC, bx, by, bz LIMIT ?"
+    )
+    .all(
+      query.worldId,
+      query.dimension,
+      bounds.minX,
+      bounds.maxX,
+      bounds.minY,
+      bounds.maxY,
+      bounds.minZ,
+      bounds.maxZ,
+      MAX_PATH_HEATMAP_CELLS
+    ) as Record<string, unknown>[];
+
+  return rows.flatMap((row): VoxelPathHeatCellView[] => {
+    const hits = readDbCount(row["hits"], "corridor_lattice_cells.hits");
+    if (hits < 1) return [];
+    const outMask = readDbCount(
+      row["out_mask"],
+      "corridor_lattice_cells.out_mask"
+    );
+    if (outMask >= CORRIDOR_OUT_MASK_LIMIT) {
+      throw new VoxelMapReaderError(
+        500,
+        "read_failed",
+        `database column corridor_lattice_cells.out_mask must be below ${CORRIDOR_OUT_MASK_LIMIT}`
+      );
+    }
+    return [
+      {
+        bx: readDbInteger(row["bx"], "corridor_lattice_cells.bx"),
+        by: readDbInteger(row["by"], "corridor_lattice_cells.by"),
+        bz: readDbInteger(row["bz"], "corridor_lattice_cells.bz"),
+        x: readDbInteger(row["ax"], "corridor_lattice_cells.ax"),
+        y: readDbInteger(row["ay"], "corridor_lattice_cells.ay"),
+        z: readDbInteger(row["az"], "corridor_lattice_cells.az"),
+        outMask,
+        hits,
+        lastVisitedAt: readDbFiniteNumber(
+          row["last_visited_at"],
+          "corridor_lattice_cells.last_visited_at"
+        ),
+        flags: readDbCount(row["flags"], "corridor_lattice_cells.flags"),
+      },
+    ];
+  });
 }
 
 /** Reads and decodes observed voxels and semantic facts for a bounded region. */
@@ -1465,6 +1559,7 @@ function readSessionVoxelRegion(
       bounds,
       cells,
       markers: readFacts(db, query),
+      pathHeatmap: readPathHeatmap(db, query),
       stats: {
         sections,
         observedCells,

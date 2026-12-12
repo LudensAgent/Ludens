@@ -10,6 +10,7 @@ import type {
   ChunkTile,
   DatabaseSummary,
   FactMarker,
+  PathHeatCell,
   RegionData,
   RegionQuery,
   ScopeSummary,
@@ -26,6 +27,8 @@ const wtr = (zh: string, en: string) => (currentWorkerLocale === "en" ? en : zh)
 const SECTION_SIZE = 16;
 const SECTION_CELL_COUNT = SECTION_SIZE * SECTION_SIZE * SECTION_SIZE;
 const MAX_FACT_CANDIDATES = 50_000;
+const MAX_PATH_HEATMAP_CELLS = 16_384;
+const CORRIDOR_OUT_MASK_LIMIT = 1 << 26;
 const OPFS_DIRECTORY = "voxel-atlas";
 const SQLITE_HEADER = "SQLite format 3\u0000";
 
@@ -677,6 +680,66 @@ function capacityHint(preset: RegionLimitPreset, fitsExpanded: boolean): string 
     : wtr("请缩小 XZ 选区或 Y 高度范围后重试。", "Narrow the XZ selection or Y-Layer range and try again.");
 }
 
+/**
+ * Reads corridor traversal heat for the query bounds. Legacy databases that
+ * predate the corridor lattice have no table and simply return an empty list.
+ */
+function readPathHeatmap(db: OpfsDatabase, query: RegionQuery): PathHeatCell[] {
+  if (!trueTableNames(db).has("corridor_lattice_cells")) return [];
+
+  const bounds = query.bounds;
+  const cells: PathHeatCell[] = [];
+  forEachRow(
+    db,
+    "SELECT bx, by, bz, ax, ay, az, out_mask, hits, last_visited_at, flags " +
+      "FROM corridor_lattice_cells " +
+      "WHERE world_id = ? AND dim = ? " +
+      "AND ax BETWEEN ? AND ? AND ay BETWEEN ? AND ? AND az BETWEEN ? AND ? " +
+      "ORDER BY hits DESC, bx, by, bz LIMIT ?",
+    [
+      query.worldId,
+      query.dimension,
+      bounds.minX,
+      bounds.maxX,
+      bounds.minY,
+      bounds.maxY,
+      bounds.minZ,
+      bounds.maxZ,
+      MAX_PATH_HEATMAP_CELLS,
+    ],
+    (row) => {
+      const hits = readDbCount(row.hits, "corridor_lattice_cells.hits");
+      if (hits < 1) return;
+      const outMask = readDbCount(row.out_mask, "corridor_lattice_cells.out_mask");
+      if (outMask >= CORRIDOR_OUT_MASK_LIMIT) {
+        throw new ReaderError(
+          "read_failed",
+          wtr(
+            `数据库字段 corridor_lattice_cells.out_mask 超出 26 位方向掩码上限 ${CORRIDOR_OUT_MASK_LIMIT}。`,
+            `Database column corridor_lattice_cells.out_mask exceeds the 26-bit direction mask limit (${CORRIDOR_OUT_MASK_LIMIT}).`,
+          )
+        );
+      }
+      cells.push({
+        bx: readDbInteger(row.bx, "corridor_lattice_cells.bx"),
+        by: readDbInteger(row.by, "corridor_lattice_cells.by"),
+        bz: readDbInteger(row.bz, "corridor_lattice_cells.bz"),
+        x: readDbInteger(row.ax, "corridor_lattice_cells.ax"),
+        y: readDbInteger(row.ay, "corridor_lattice_cells.ay"),
+        z: readDbInteger(row.az, "corridor_lattice_cells.az"),
+        outMask,
+        hits,
+        lastVisitedAt: readDbFiniteNumber(
+          row.last_visited_at,
+          "corridor_lattice_cells.last_visited_at"
+        ),
+        flags: readDbCount(row.flags, "corridor_lattice_cells.flags"),
+      });
+    }
+  );
+  return cells;
+}
+
 async function readRegion(db: OpfsDatabase, query: Required<RegionQuery>): Promise<RegionData> {
   const bounds = query.bounds;
   const limits = REGION_LIMITS[query.limitPreset];
@@ -758,6 +821,7 @@ async function readRegion(db: OpfsDatabase, query: Required<RegionQuery>): Promi
     bounds,
     cells: accumulator.cells,
     markers: readFacts(db, query),
+    pathHeatmap: readPathHeatmap(db, query),
     stats: {
       sections: accumulator.sections,
       observedCells,
@@ -1122,6 +1186,17 @@ function markerFromContainer(row: Record<string, unknown>): FactMarker {
   };
 }
 
+function isEntityPlaceFact(
+  id: string,
+  placeKind: string,
+  payload: Record<string, unknown>
+): boolean {
+  if (placeKind === "entity") return true;
+  if (id.startsWith("mob:")) return true;
+  const hostData = payload.hostData;
+  return isRecord(hostData) && hostData.kind === "tracked_mob";
+}
+
 /** Decodes one `fact_places` row into a marker without spatial filtering. */
 function markerFromPlaceRow(row: Record<string, unknown>): FactMarker {
   const worldId = readDbString(row.world_id, "fact_places.world_id");
@@ -1152,10 +1227,17 @@ function markerFromPlaceRow(row: Record<string, unknown>): FactMarker {
 
   const placeKind =
     typeof payload.kind === "string" && payload.kind.length > 0 ? payload.kind : "place";
+  const isEntity = isEntityPlaceFact(id, placeKind, payload);
+  const hostKind =
+    isRecord(payload.hostData) &&
+    typeof payload.hostData.kind === "string" &&
+    payload.hostData.kind.length > 0
+      ? payload.hostData.kind
+      : undefined;
   return {
     id,
-    type: placeKind === "portal" ? "portal" : "place",
-    kind: placeKind,
+    type: isEntity ? "entity" : placeKind === "portal" ? "portal" : "place",
+    kind: isEntity ? (hostKind ?? "entity") : placeKind,
     label,
     worldId,
     dimension,
@@ -1199,7 +1281,10 @@ function readScopePlaceMarkers(
       "WHERE world_id = ? AND dim = ? AND gone = 0",
     [worldId, dimension]
   ) as unknown as Record<string, unknown>[];
-  return rows.map((row) => ({ ...markerFromPlaceRow(row), type: "place" }));
+  return rows.map((row) => {
+    const marker = markerFromPlaceRow(row);
+    return marker.type === "entity" ? marker : { ...marker, type: "place" };
+  });
 }
 
 function readPoint(value: unknown, label: string): Vec3 {

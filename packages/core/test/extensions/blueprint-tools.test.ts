@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 
 import {
   BLUEPRINT_TOOL_NAMES,
+  DEFAULT_BLUEPRINT_TOOL_MAX_RESPONSE_BYTES,
   MAX_SPATIAL_BLUEPRINTS,
   aggregatePlacedBlueprintMaterials,
   auditBlueprintIntegrity,
@@ -338,6 +339,98 @@ describe("subgrade material rules", () => {
         materialProgress: { fill: { total: 1, matched: 0, remaining: 1 } } }, actual);
       const audit = auditBlueprintIntegrity(record, observed, { ...rules, subgradeMaterials });
       assert.deepEqual(audit.missingByMaterial, actual === "empty" ? { fill: 1 } : {}, actual);
+    }
+  });
+
+  it("excludes buried unobserved subgrade from materialProgress and completion blockers without fabricating matches", async (t) => {
+    const group = { members: ["fill", "grit", "stone"], placeWith: "fill" };
+    const buriedCases = [
+      {
+        label: "buried under observed solid floor",
+        cells: [
+          { x: 0, y: 0, z: 0, expect: "stone", role: "subgrade" as const },
+          { x: 1, y: 0, z: 0, expect: "stone", role: "subgrade" as const },
+          { x: 0, y: 1, z: 0, expect: "plank" },
+          { x: 1, y: 1, z: 0, expect: "plank" },
+        ],
+        observed: [
+          { x: 0, y: 1, z: 0, actual: "plank" },
+          { x: 1, y: 1, z: 0, actual: "plank" },
+        ],
+        expectedMaterials: { plank: { total: 2, matched: 2, remaining: 0 } },
+        expectedCanComplete: true,
+        expectedSubgradeStatus: undefined,
+      },
+      {
+        label: "buried under observed solid terrain before floor replacement",
+        cells: [
+          { x: 0, y: 0, z: 0, expect: "stone", role: "subgrade" as const },
+          { x: 0, y: 1, z: 0, expect: "plank" },
+        ],
+        observed: [{ x: 0, y: 1, z: 0, actual: "fill" }],
+        expectedMaterials: { plank: { total: 1, matched: 0, remaining: 1 } },
+        expectedCanComplete: false,
+        expectedSubgradeStatus: undefined,
+      },
+      {
+        label: "planned excavation above subgrade stays tracked",
+        cells: [
+          { x: 0, y: 0, z: 0, expect: "stone", role: "subgrade" as const },
+          { x: 0, y: 1, z: 0, expect: "empty" },
+        ],
+        observed: [{ x: 0, y: 1, z: 0, actual: "fill" }],
+        expectedMaterials: { stone: { total: 1, matched: 0, remaining: 1 } },
+        expectedCanComplete: false,
+        expectedSubgradeStatus: undefined,
+      },
+      {
+        label: "observed cavity in subgrade stays tracked as missing",
+        cells: [
+          { x: 0, y: 0, z: 0, expect: "stone", role: "subgrade" as const },
+          { x: 0, y: 1, z: 0, expect: "plank" },
+        ],
+        observed: [
+          { x: 0, y: 0, z: 0, actual: "empty" },
+          { x: 0, y: 1, z: 0, actual: "plank" },
+        ],
+        expectedMaterials: {
+          stone: { total: 1, matched: 0, remaining: 1 },
+          plank: { total: 1, matched: 1, remaining: 0 },
+        },
+        expectedCanComplete: false,
+        expectedSubgradeStatus: "missing",
+      },
+      {
+        label: "structural unobserved cell beneath solid stays tracked",
+        cells: [
+          { x: 0, y: 0, z: 0, expect: "stone" },
+          { x: 0, y: 1, z: 0, expect: "plank" },
+        ],
+        observed: [{ x: 0, y: 1, z: 0, actual: "plank" }],
+        expectedMaterials: {
+          stone: { total: 1, matched: 0, remaining: 1 },
+          plank: { total: 1, matched: 1, remaining: 0 },
+        },
+        expectedCanComplete: false,
+        expectedSubgradeStatus: undefined,
+      },
+    ] as const;
+
+    for (const tc of buriedCases) {
+      await t.test(tc.label, async () => {
+        const store = createInMemorySpatialBlueprintStore();
+        const [plan] = createBlueprintTools({ store, subgradeMaterialGroup: group });
+        parseBody(await plan!.handler({
+          operation: "define", blueprintId: "subgrade-buried", title: tc.label, cells: tc.cells,
+        }, CTX));
+        const report = parseBody<ReturnType<typeof reconcileBlueprintData>>(await plan!.handler({
+          operation: "reconcile", blueprintId: "subgrade-buried", observed: tc.observed,
+        }, CTX));
+        assert.deepEqual(report.materialProgress, tc.expectedMaterials);
+        assert.equal(report.canComplete, tc.expectedCanComplete);
+        const progress = await store.getProgress?.("subgrade-buried");
+        assert.equal(progress?.observedCellStatuses?.["0,0,0"], tc.expectedSubgradeStatus);
+      });
     }
   });
 });
@@ -1526,6 +1619,80 @@ describe("blueprint__plan", () => {
         } else {
           assert.deepEqual(result.batch, []);
         }
+      });
+    }
+  });
+
+  it("keeps repositionable near-complete phases active and updates currentPhaseId when deferring blocked phases", async (t) => {
+    const floor = Array.from({ length: 10 }, (_, x) => ({ x, y: 0, z: 0, expect: "panel" }));
+    const wall = { x: 9, y: 1, z: 0, expect: "panel" };
+    const cases = [
+      {
+        label: "repositionable out-of-reach floor corner stays on floor phase",
+        sealed: false,
+        expectedPhase: "floor",
+        expectedDeferred: undefined,
+        expectedCurrentPhaseId: "floor",
+        expectedTailPhase: "@floor",
+      },
+      {
+        label: "sealed floor corner defers to wall and persists wall as currentPhaseId",
+        sealed: true,
+        expectedPhase: "wall",
+        expectedDeferred: ["floor"],
+        expectedCurrentPhaseId: "wall",
+        expectedTailPhase: "@wall",
+      },
+    ] as const;
+
+    for (const tc of cases) {
+      await t.test(tc.label, async () => {
+        const { tool, store } = toolWithClock();
+        const blueprintId = "floor-corner";
+        parseBody(await tool.handler({
+          operation: "define", blueprintId, title: "Floor and wall", cells: [...floor, wall],
+          route: { phases: [
+            { phaseId: "floor", title: "Floor", cells: floor },
+            { phaseId: "wall", title: "Wall", cells: [wall], dependsOn: ["floor"] },
+          ] },
+        }, CTX));
+        const observed = [
+          // Floor x=1..9 matched, x=0 still dirt (misplaced)
+          { x: 0, y: 0, z: 0, actual: "dirt" },
+          ...floor.slice(1).map((cell) => ({ ...cell, actual: "panel" })),
+          // Wall at x=9 is open and reachable from actor eye at x=9.5
+          { ...wall, actual: "empty" },
+          // Walkable stance at (1, 1, 0) overlooking floor x=0, or sealed enclosure around (0, 0, 0)
+          ...(tc.sealed
+            ? [
+                { x: 0, y: 1, z: 0, actual: "pillar" },
+                { x: 0, y: -1, z: 0, actual: "solid" },
+                { x: -1, y: 0, z: 0, actual: "solid" },
+                { x: 0, y: 0, z: -1, actual: "solid" },
+                { x: 0, y: 0, z: 1, actual: "solid" },
+              ]
+            : [
+                { x: 1, y: 1, z: 0, actual: "empty" },
+                { x: 1, y: 2, z: 0, actual: "empty" },
+              ]),
+        ];
+        const result = parseBody<{
+          phase: { phaseId: string };
+          deferredBlockedPhases?: string[];
+          candidateVantages?: unknown[];
+        }>(await tool.handler({
+          operation: "next_batch", blueprintId, observed,
+          actorPosition: { x: 9.5, y: 1, z: 0.5 },
+          actorEyePosition: { x: 9.5, y: 2.62, z: 0.5 },
+        }, CTX));
+        assert.equal(result.phase.phaseId, tc.expectedPhase);
+        assert.deepEqual(result.deferredBlockedPhases, tc.expectedDeferred);
+        if (!tc.sealed) {
+          assert.ok((result.candidateVantages?.length ?? 0) > 0);
+        }
+        const saved = await store.get(blueprintId);
+        assert.equal(saved?.progress?.currentPhaseId, tc.expectedCurrentPhaseId);
+        assert.ok(formatActiveBlueprintsTail([saved!])?.includes(tc.expectedTailPhase));
       });
     }
   });
@@ -3145,8 +3312,8 @@ describe("blueprint__plan", () => {
     for (const [label, extra, actual, phaseId, expected] of [
       ["default before roof", {}, "empty", "roof", ["place_or_set"]],
       ["explicit cleanup", { phaseId: "cleanup" }, "empty", "cleanup", ["clear"]],
-      ["observe roof complete", {}, "panel", "roof", []],
-      ["default after roof", {}, "panel", "cleanup", ["clear"]],
+      ["explicit roof complete", { phaseId: "roof" }, "panel", "roof", []],
+      ["default auto-advances after roof", {}, "panel", "cleanup", ["clear"]],
     ] as const) {
       const result = parseBody<{ phase: { phaseId: string }; batch: Array<{ action: string }> }>(
         await tool.handler({
@@ -4774,5 +4941,515 @@ describe("blueprint__plan", () => {
       ["82,67,-240", "82,67,-239", "82,67,-238", "82,67,-237"],
       "deterministic coordinate order when actor position is omitted"
     );
+  });
+
+  it("bounds layerGuide on large multi-layer blueprints and keeps reconcile under the 32KB budget", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const cells: Array<{ x: number; y: number; z: number; expect: string }> = [];
+    // 10x10 footprint across 7 layers (700 cells total):
+    // y=64: 100 stone floor (40 matched, 60 missing)
+    // y=65..67: 300 cells — 36x3=108 timber perimeter wall + 64x3=192 interior empty
+    // y=68: 100 plank roof (all missing)
+    // y=69: 100 shingle upper tier (all missing)
+    // y=71: 100 shingle floating canopy (disconnected across empty y=70 -> temporarySupportCandidates at y=70)
+    for (let x = 0; x < 10; x += 1) {
+      for (let z = 0; z < 10; z += 1) {
+        cells.push({ x, y: 64, z, expect: "stone" });
+        const perimeter = x === 0 || x === 9 || z === 0 || z === 9;
+        for (const y of [65, 66, 67]) {
+          cells.push({ x, y, z, expect: perimeter ? "timber" : "empty" });
+        }
+        cells.push({ x, y: 68, z, expect: "plank" });
+        cells.push({ x, y: 69, z, expect: "shingle" });
+        cells.push({ x, y: 71, z, expect: "shingle" });
+      }
+    }
+    const foundationCells = cells.filter((c) => c.y === 64);
+    const wallCells = cells.filter((c) => c.y >= 65 && c.y <= 67);
+    const roofCells = cells.filter((c) => c.y >= 68);
+    const record: SpatialBlueprintRecord = {
+      blueprintId: "hall_700",
+      revision: 1,
+      status: "in_progress",
+      title: "Large 700-cell Hall",
+      ...buildBlueprintMetadata(cells),
+      cells,
+      route: {
+        phases: [
+          { phaseId: "p1_floor", title: "Floor", cells: foundationCells },
+          { phaseId: "p2_walls", title: "Walls", dependsOn: ["p1_floor"], cells: wallCells },
+          { phaseId: "p3_roof", title: "Roof", dependsOn: ["p2_walls"], cells: roofCells },
+        ],
+      },
+      updatedAt: 100,
+    };
+    await store.save(record);
+
+    // Observe ground at y=63 (solid), partial floor matched at y=64 (x < 4), rest empty
+    const observedCells: SpatialBlueprintObservedCell[] = [];
+    for (let x = 0; x < 10; x += 1) {
+      for (let z = 0; z < 10; z += 1) {
+        observedCells.push({ x, y: 63, z, status: "observed", actual: "dirt", empty: false });
+        observedCells.push({
+          x, y: 64, z, status: "observed",
+          actual: x < 4 ? "stone" : "empty",
+          empty: x >= 4,
+        });
+        for (let y = 65; y <= 71; y += 1) {
+          observedCells.push({ x, y, z, status: "observed", actual: "empty", empty: true });
+        }
+      }
+    }
+
+    const [tool] = createBlueprintTools({
+      store,
+      clock: () => 200,
+      readObservedRegion: async () => observedCells,
+    });
+    const result = await tool!.handler({
+      operation: "reconcile",
+      blueprintId: "hall_700",
+      actorPosition: { x: 0.5, y: 65, z: 0.5 },
+      actorEyePosition: { x: 0.5, y: 66.62, z: 0.5 },
+    }, CTX);
+
+    assert.equal(result.status, "completed", result.content);
+    const responseBytes = Buffer.byteLength(result.content, "utf8");
+    assert.ok(
+      responseBytes <= DEFAULT_BLUEPRINT_TOOL_MAX_RESPONSE_BYTES,
+      `expected reconcile response <= 32768 bytes, got ${responseBytes}`
+    );
+
+    const body = parseBody<{
+      counts: { total: number; matched: number; missing: number; misplaced: number; unobserved: number };
+      materialProgress: Record<string, { total: number; matched: number; remaining: number }>;
+      phaseProgress: Array<{ phaseId: string; total: number; matched: number; missing: number }>;
+      truncated: boolean;
+      constructionAnalysis: {
+        layerGuide: Array<{
+          y: number;
+          targets?: unknown[];
+          totalTargets?: number;
+          requiredEmptyCells?: unknown[];
+          totalRequiredEmptyCells?: number;
+          temporarySupportCells?: unknown[];
+          totalTemporarySupportCells?: number;
+        }>;
+      };
+    }>(result);
+
+    assert.deepEqual(body.counts, {
+      total: 700,
+      matched: 40 + 192,
+      missing: 60 + 108 + 100 + 200,
+      misplaced: 0,
+      unobserved: 0,
+    });
+    assert.deepEqual(body.materialProgress, {
+      stone: { total: 100, matched: 40, remaining: 60 },
+      timber: { total: 108, matched: 0, remaining: 108 },
+      plank: { total: 100, matched: 0, remaining: 100 },
+      shingle: { total: 200, matched: 0, remaining: 200 },
+    });
+    assert.equal(body.phaseProgress.length, 3);
+    assert.equal(body.truncated, true);
+    const layer65 = body.constructionAnalysis.layerGuide.find((l) => l.y === 65);
+    assert.ok(layer65?.targets && layer65.targets.length === 24);
+    assert.equal(layer65.totalTargets, 36);
+    assert.ok(layer65.requiredEmptyCells && layer65.requiredEmptyCells.length === 24);
+    assert.equal(layer65.totalRequiredEmptyCells, 64);
+
+    // Small maxItems caps temporarySupportCells and records totalTemporarySupportCells.
+    const smallCap = parseBody<typeof body>(await tool!.handler({
+      operation: "reconcile",
+      blueprintId: "hall_700",
+      maxItems: 2,
+      actorEyePosition: { x: 0.5, y: 66.62, z: 0.5 },
+    }, CTX));
+    const layerWithTemp = smallCap.constructionAnalysis.layerGuide.find(
+      (l) => l.totalTemporarySupportCells !== undefined
+    );
+    assert.ok(layerWithTemp, "expected a layer with truncated temporarySupportCells");
+    assert.equal(layerWithTemp.temporarySupportCells?.length, 2);
+    assert.ok((layerWithTemp.totalTemporarySupportCells ?? 0) > 2);
+
+    // layerGuideTruncated alone flips truncated=true when all cells are matched required-empty.
+    const emptyCells = Array.from({ length: 10 }, (_, x) => ({ x, y: 0, z: 0, expect: "empty" }));
+    const emptyObserved = emptyCells.map((c) => ({ ...c, status: "observed", actual: "empty", empty: true }));
+    await store.save({
+      blueprintId: "empty_layer",
+      revision: 1,
+      status: "in_progress",
+      title: "Empty Layer",
+      ...buildBlueprintMetadata(emptyCells),
+      cells: emptyCells,
+      updatedAt: 100,
+    });
+    const [emptyTool] = createBlueprintTools({
+      store,
+      readObservedRegion: async () => emptyObserved,
+    });
+    const emptyReconcile = parseBody<typeof body>(await emptyTool!.handler({
+      operation: "reconcile",
+      blueprintId: "empty_layer",
+      maxItems: 4,
+    }, CTX));
+    assert.equal(emptyReconcile.counts.missing, 0);
+    assert.equal(emptyReconcile.counts.misplaced, 0);
+    assert.equal(emptyReconcile.counts.unobserved, 0);
+    assert.equal(emptyReconcile.truncated, true);
+    assert.equal(emptyReconcile.constructionAnalysis.layerGuide[0]?.requiredEmptyCells?.length, 4);
+    assert.equal(emptyReconcile.constructionAnalysis.layerGuide[0]?.totalRequiredEmptyCells, 10);
+  });
+
+  it("progressively compacts reconcile responses to fit maxResponseBytes while preserving summaries", async (t) => {
+    const store = createInMemorySpatialBlueprintStore();
+    const cells: Array<{ x: number; y: number; z: number; expect: string }> = [];
+    // Multi-layer blueprint with missing, misplaced, unobserved, requiredEmpty, and disconnected targets
+    for (let x = 0; x < 8; x += 1) {
+      for (let z = 0; z < 4; z += 1) {
+        cells.push({ x, y: 10, z, expect: "stone" });
+        cells.push({ x, y: 11, z, expect: z === 0 ? "timber" : "empty" });
+        cells.push({ x, y: 12, z, expect: "plank" });
+        cells.push({ x, y: 14, z, expect: "shingle" }); // disconnected -> temporarySupportCandidates
+      }
+    }
+    const record: SpatialBlueprintRecord = {
+      blueprintId: "budget_bp",
+      revision: 1,
+      status: "in_progress",
+      title: "Budget Structure",
+      ...buildBlueprintMetadata(cells),
+      cells,
+      route: {
+        phases: [
+          { phaseId: "p1", title: "Base", cells: cells.filter((c) => c.y <= 11) },
+          { phaseId: "p2", title: "Upper", dependsOn: ["p1"], cells: cells.filter((c) => c.y > 11) },
+        ],
+      },
+      updatedAt: 100,
+    };
+    await store.save(record);
+
+    const observedCells: SpatialBlueprintObservedCell[] = [];
+    for (let x = 0; x < 8; x += 1) {
+      for (let z = 0; z < 4; z += 1) {
+        observedCells.push({ x, y: 9, z, status: "observed", actual: "dirt", empty: false });
+        // Leave x=7 at y=10 unobserved, x=6 misplaced, x=0..5 missing
+        if (x < 7) {
+          observedCells.push({
+            x, y: 10, z, status: "observed",
+            actual: x === 6 ? "dirt" : "empty",
+            empty: x !== 6,
+          });
+        }
+        observedCells.push({ x, y: 11, z, status: "observed", actual: "empty", empty: true });
+        observedCells.push({ x, y: 12, z, status: "observed", actual: "empty", empty: true });
+        observedCells.push({ x, y: 13, z, status: "observed", actual: "empty", empty: true });
+        observedCells.push({ x, y: 14, z, status: "observed", actual: "empty", empty: true });
+      }
+    }
+
+    const reconcileWithBudget = async (maxResponseBytes: number) => {
+      const [tool] = createBlueprintTools({
+        store,
+        maxResponseBytes,
+        clock: () => 200,
+        readObservedRegion: async () => observedCells,
+      });
+      return tool!.handler({
+        operation: "reconcile",
+        blueprintId: "budget_bp",
+        maxItems: 64,
+        actorPosition: { x: 0.5, y: 10, z: 0.5 },
+        actorEyePosition: { x: 0.5, y: 11.62, z: 0.5 },
+      }, CTX);
+    };
+
+    const fullResult = await reconcileWithBudget(DEFAULT_BLUEPRINT_TOOL_MAX_RESPONSE_BYTES);
+    assert.equal(fullResult.status, "completed", fullResult.content);
+    const fullBytes = Buffer.byteLength(fullResult.content, "utf8");
+    const fullBody = JSON.parse(fullResult.content) as {
+      counts: Record<string, number>;
+      materialProgress: Record<string, unknown>;
+      phaseProgress: unknown[];
+      complete: boolean;
+      canComplete: boolean;
+      status: string;
+      bounds: unknown;
+      truncated: boolean;
+      missing: unknown[];
+      resumePhase: { remainingCells: unknown[] };
+      constructionAnalysis: {
+        readyNow: unknown[];
+        needsVantage: unknown[];
+        waitingOnBlueprint: unknown[];
+        needsTemporarySupport: unknown[];
+        temporarySupportCandidates?: unknown[];
+        layerGuide: Array<Record<string, unknown>>;
+      };
+    };
+    assert.ok(Array.isArray(fullBody.constructionAnalysis.layerGuide[0]?.targets));
+    assert.ok(fullBody.missing.length > 24);
+
+    // Step 1 budget: just below fullBytes so compacting layerGuide alone fits.
+    const step1Budget = fullBytes - 200;
+    // Step 2 intermediate budget: small enough to shrink samples after compacting layerGuide.
+    const step2MidBudget = 4_200;
+    // Step 2 zero-sample budget: fits only when all coordinate samples shrink to 0.
+    const step2ZeroBudget = 1_800;
+    // Step 3 budget: impossibly tiny, must still fail cleanly with response_budget_exceeded.
+    const impossibleBudget = 200;
+
+    const cases = [
+      { label: "step 1 compacts layerGuide to count-only summaries", budget: step1Budget, mode: "step1" },
+      { label: "step 2 shrinks verbose coordinate arrays to mid limit", budget: step2MidBudget, mode: "step2_mid" },
+      { label: "step 2 shrinks verbose coordinate arrays to 0", budget: step2ZeroBudget, mode: "step2_zero" },
+      { label: "step 3 fails cleanly when even 0-sample summary exceeds budget", budget: impossibleBudget, mode: "fail" },
+    ] as const;
+
+    for (const row of cases) {
+      await t.test(row.label, async () => {
+        const res = await reconcileWithBudget(row.budget);
+        if (row.mode === "fail") {
+          assert.equal(res.status, "failed");
+          assert.equal(res.metadata?.errorCode, "response_budget_exceeded");
+          return;
+        }
+        assert.equal(res.status, "completed", res.content);
+        assert.ok(Buffer.byteLength(res.content, "utf8") <= row.budget);
+        const body = JSON.parse(res.content) as typeof fullBody;
+        // Summary fields are always preserved identically
+        assert.deepEqual(body.counts, fullBody.counts);
+        assert.deepEqual(body.materialProgress, fullBody.materialProgress);
+        assert.deepEqual(body.phaseProgress, fullBody.phaseProgress);
+        assert.equal(body.complete, fullBody.complete);
+        assert.equal(body.canComplete, fullBody.canComplete);
+        assert.equal(body.status, fullBody.status);
+        assert.deepEqual(body.bounds, fullBody.bounds);
+        assert.equal(body.truncated, true);
+
+        // layerGuide entries are count-only summaries with no coordinate arrays
+        const layer11 = body.constructionAnalysis.layerGuide.find((l) => l.y === 11);
+        assert.ok(layer11);
+        assert.equal("targets" in layer11, false);
+        assert.equal("requiredEmptyCells" in layer11, false);
+        assert.equal(layer11.targetCount, 8);
+        assert.equal(layer11.requiredEmptyCount, 24);
+        assert.equal(layer11.upFaceVisibleFromCurrentEye, true);
+        const layerWithTemp = body.constructionAnalysis.layerGuide.find(
+          (l) => typeof l.temporarySupportCount === "number"
+        );
+        assert.ok(layerWithTemp && (layerWithTemp.temporarySupportCount as number) > 0);
+        assert.equal("temporarySupportCells" in layerWithTemp, false);
+
+        if (row.mode === "step1") {
+          assert.equal(body.missing.length, fullBody.missing.length);
+        } else if (row.mode === "step2_mid") {
+          assert.ok(body.missing.length <= 12 && body.missing.length > 0);
+          assert.ok(body.resumePhase.remainingCells.length <= 12);
+        } else {
+          assert.equal(body.missing.length, 0);
+          assert.equal(body.constructionAnalysis.readyNow.length, 0);
+          assert.equal(body.constructionAnalysis.needsTemporarySupport.length, 0);
+          assert.equal(body.constructionAnalysis.temporarySupportCandidates?.length, 0);
+          assert.equal(body.resumePhase.remainingCells.length, 0);
+        }
+      });
+    }
+
+    // Blueprint with no layerGuide (all unobserved solids, no empty cells) compacts directly via Step 2.
+    await t.test("blueprint without layerGuide compacts unobserved samples via step 2", async () => {
+      const unseenCells = Array.from({ length: 40 }, (_, x) => ({ x, y: 0, z: 0, expect: "stone" }));
+      await store.save({
+        blueprintId: "unseen_only",
+        revision: 1,
+        status: "planned",
+        title: "Unseen Wall",
+        ...buildBlueprintMetadata(unseenCells),
+        cells: unseenCells,
+        updatedAt: 100,
+      });
+      const [unseenTool] = createBlueprintTools({
+        store,
+        maxResponseBytes: 900,
+        readObservedRegion: async () => [],
+      });
+      const res = await unseenTool!.handler({
+        operation: "reconcile",
+        blueprintId: "unseen_only",
+        maxItems: 40,
+      }, CTX);
+      assert.equal(res.status, "completed", res.content);
+      assert.ok(Buffer.byteLength(res.content, "utf8") <= 900);
+      const body = JSON.parse(res.content) as {
+        counts: { total: number; unobserved: number };
+        unobserved: unknown[];
+        truncated: boolean;
+        constructionAnalysis: { layerGuide?: unknown };
+      };
+      assert.equal(body.constructionAnalysis.layerGuide, undefined);
+      assert.equal(body.counts.total, 40);
+      assert.equal(body.counts.unobserved, 40);
+      assert.ok(body.unobserved.length <= 12);
+      assert.equal(body.truncated, true);
+    });
+  });
+
+  it("auto-resolves live actor pose when omitted, honors next_batch maxCells/limit up to 24, and surfaces nextVantages and stepReachableVantage", async (t) => {
+    await t.test("resolveActorPose supplies live pose when omitted and yields to explicit pose", async () => {
+      let calls = 0;
+      const store = createInMemorySpatialBlueprintStore();
+      const cells = [
+        { x: 2, y: 1, z: 0, expect: "panel" },
+        { x: 10, y: 1, z: 0, expect: "panel" },
+      ];
+      await store.save({
+        blueprintId: "live_pose", revision: 1, status: "planned", title: "Live pose",
+        ...buildBlueprintMetadata(cells), cells, updatedAt: 1,
+      });
+      const [tool] = createBlueprintTools({
+        store,
+        resolveActorPose: () => {
+          calls += 1;
+          return { actorPosition: { x: 0.5, y: 1, z: 0.5 }, actorEyePosition: { x: 0.5, y: 2.62, z: 0.5 } };
+        },
+      });
+      const observed = [
+        { x: 2, y: 0, z: 0, actual: "stone" }, { x: 2, y: 1, z: 0, actual: "empty" },
+        { x: 10, y: 0, z: 0, actual: "stone" }, { x: 10, y: 1, z: 0, actual: "empty" },
+        // Walkable stance at (9, 1, 0) for the far cell at x=10
+        { x: 9, y: 0, z: 0, actual: "stone" }, { x: 9, y: 1, z: 0, actual: "empty" }, { x: 9, y: 2, z: 0, actual: "empty" },
+      ];
+      const auto = parseBody<{
+        batch: Array<{ x: number }>;
+        nextVantages?: Array<{ x: number; y: number; z: number }>;
+        hint: string;
+      }>(await tool!.handler({ operation: "next_batch", blueprintId: "live_pose", observed }, CTX));
+      assert.equal(calls, 1);
+      assert.deepEqual(auto.batch.map((c) => c.x), [2]);
+      assert.deepEqual(auto.nextVantages?.map(({ x, y, z }) => [x, y, z]), [[9, 1, 0]]);
+      assert.match(auto.hint, /nextVantages\[0\]/);
+
+      // Explicit pose bypasses resolveActorPose
+      const explicit = parseBody<{ batch: Array<{ x: number }> }>(await tool!.handler({
+        operation: "next_batch", blueprintId: "live_pose", observed,
+        actorPosition: { x: 9.5, y: 1, z: 0.5 }, actorEyePosition: { x: 9.5, y: 2.62, z: 0.5 },
+      }, CTX));
+      assert.equal(calls, 1);
+      assert.deepEqual(explicit.batch.map((c) => c.x), [10]);
+    });
+
+    await t.test("next_batch defaults to 12, honors limit alias up to 24, and rejects 25", async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      const cells = Array.from({ length: 24 }, (_, i) => ({ x: i % 6, y: 1, z: Math.floor(i / 6), expect: "panel" }));
+      await store.save({
+        blueprintId: "wide_batch", revision: 1, status: "planned", title: "Wide batch",
+        ...buildBlueprintMetadata(cells), cells, updatedAt: 1,
+      });
+      const [tool] = createBlueprintTools({ store });
+      const observed = cells.flatMap(({ x, z }) => [
+        { x, y: 0, z, actual: "stone" },
+        { x, y: 1, z, actual: "empty" },
+      ]);
+      for (const [label, extra, expectedLen] of [
+        ["default 12", {}, 12],
+        ["limit alias 18", { limit: 18 }, 18],
+        ["maxCells 24", { maxCells: 24 }, 24],
+      ] as const) {
+        const res = parseBody<{ batch: unknown[] }>(await tool!.handler({
+          operation: "next_batch", blueprintId: "wide_batch", observed, ...extra,
+        }, CTX));
+        assert.equal(res.batch.length, expectedLen, label);
+      }
+      const tooMany = await tool!.handler({
+        operation: "next_batch", blueprintId: "wide_batch", observed, maxCells: 25,
+      }, CTX);
+      assert.equal(tooMany.status, "failed");
+      assert.equal(tooMany.metadata?.errorCode, "invalid_arguments");
+    });
+
+    await t.test("stepReachableVantage surfaces a same-level stance when elevated vantages fill candidateVantages", async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      // 4 elevated targets at y=75 reachable from 3 rooftop stances at y=74, plus 1 ground target at y=70 reachable from y=70
+      const cells = [
+        { x: 10, y: 75, z: 10, expect: "panel" },
+        { x: 11, y: 75, z: 10, expect: "panel" },
+        { x: 12, y: 75, z: 10, expect: "panel" },
+        { x: 10, y: 70, z: 10, expect: "panel" },
+      ];
+      await store.save({
+        blueprintId: "elevated_vantages", revision: 1, status: "planned", title: "Elevated vantages",
+        ...buildBlueprintMetadata(cells), cells, updatedAt: 1,
+      });
+      const [tool] = createBlueprintTools({ store });
+      const observed = [
+        // Support & empty targets
+        { x: 10, y: 74, z: 10, actual: "stone" }, { x: 11, y: 74, z: 10, actual: "stone" }, { x: 12, y: 74, z: 10, actual: "stone" },
+        { x: 10, y: 75, z: 10, actual: "empty" }, { x: 11, y: 75, z: 10, actual: "empty" }, { x: 12, y: 75, z: 10, actual: "empty" },
+        { x: 10, y: 69, z: 10, actual: "stone" }, { x: 10, y: 70, z: 10, actual: "empty" },
+        // 3 rooftop stances at y=74 (each reaches all 3 rooftop targets)
+        ...[9, 10, 11].flatMap((x) => [
+          { x, y: 73, z: 11, actual: "stone" },
+          { x, y: 74, z: 11, actual: "empty" },
+          { x, y: 75, z: 11, actual: "empty" },
+        ]),
+        // 1 ground stance at y=70 (reaches only 1 ground target)
+        { x: 9, y: 69, z: 10, actual: "stone" },
+        { x: 9, y: 70, z: 10, actual: "empty" },
+        { x: 9, y: 71, z: 10, actual: "empty" },
+      ];
+      const res = parseBody<{
+        candidateVantages?: Array<{ y: number; reachableTargets: number }>;
+        stepReachableVantage?: { x: number; y: number; z: number; reachableTargets: number };
+      }>(await tool!.handler({
+        operation: "next_batch", blueprintId: "elevated_vantages", observed,
+        actorPosition: { x: 0.5, y: 70, z: 10.5 }, actorEyePosition: { x: 0.5, y: 71.62, z: 10.5 },
+      }, CTX));
+      assert.equal(res.candidateVantages?.length, 3);
+      assert.ok(res.candidateVantages!.every((v) => v.y === 74));
+      assert.partialDeepStrictEqual(res.stepReachableVantage, { x: 9, y: 70, z: 10, reachableTargets: 1 });
+    });
+
+    await t.test("does not cap a horizontally enclosed lower-layer floor solid in the same phase", async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      // 3x3 subfloor at y=70 with center (1,70,1) missing and 4 cardinal neighbors solid, plus floor at y=71
+      const subfloor = [0, 1, 2].flatMap((x) => [0, 1, 2].map((z) => ({ x, y: 70, z, expect: "cobble" })));
+      const floor = [
+        { x: 0, y: 71, z: 1, expect: "plank" },
+        { x: 1, y: 71, z: 1, expect: "plank" },
+      ];
+      const cells = [...subfloor, ...floor];
+      await store.save({
+        blueprintId: "stacked_slab", revision: 1, status: "planned", title: "Stacked slab",
+        ...buildBlueprintMetadata(cells), cells,
+        route: { phases: [{ phaseId: "p2_floor", title: "Floor", cells }] },
+        updatedAt: 1,
+      });
+      const [tool] = createBlueprintTools({ store });
+      // (1,70,1) is missing with no visible support from eye, while (0,71,1) is matched and adjacent to (1,71,1)
+      const observed = [
+        ...subfloor.map((c) => ({ ...c, actual: c.x === 1 && c.z === 1 ? "empty" : "cobble" })),
+        { x: 0, y: 71, z: 1, actual: "plank" },
+        { x: 1, y: 71, z: 1, actual: "empty" },
+      ];
+      const res = parseBody<{ batch: Array<{ x: number; y: number; z: number }> }>(await tool!.handler({
+        operation: "next_batch", blueprintId: "stacked_slab", observed,
+        actorPosition: { x: 0.5, y: 72, z: 1.5 }, actorEyePosition: { x: 0.5, y: 73.62, z: 1.5 },
+      }, CTX));
+      // (1,70,1) has visible side supports so it must be placed BEFORE (1,71,1); if (1,70,1) is unobserved, (1,71,1) must NOT cap over it.
+      const idx70 = res.batch.findIndex((c) => c.x === 1 && c.y === 70 && c.z === 1);
+      const idx71 = res.batch.findIndex((c) => c.x === 1 && c.y === 71 && c.z === 1);
+      assert.ok(idx70 !== -1, "lower subfloor cell scheduled");
+      assert.ok(idx71 === -1 || idx70 < idx71, "lower cell placed before upper cap");
+
+      // Now hide (1,70,1) as unobserved -> (1,71,1) must NOT be scheduled on top of it
+      const observedHidden = observed.filter((c) => !(c.x === 1 && c.y === 70 && c.z === 1));
+      const blocked = parseBody<{ batch: Array<{ x: number; y: number; z: number }> }>(await tool!.handler({
+        operation: "next_batch", blueprintId: "stacked_slab", observed: observedHidden,
+        actorPosition: { x: 0.5, y: 72, z: 1.5 }, actorEyePosition: { x: 0.5, y: 73.62, z: 1.5 },
+      }, CTX));
+      assert.equal(blocked.batch.some((c) => c.x === 1 && c.y === 71 && c.z === 1), false);
+    });
   });
 });

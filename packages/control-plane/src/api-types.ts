@@ -299,6 +299,7 @@ export interface AgentProfileView {
     readonly deliberate: string;
     readonly fastTemplate?: ReasoningTemplateView;
     readonly deliberateTemplate?: ReasoningTemplateView;
+    readonly retrospectiveTemplate?: ReasoningTemplateView;
   };
   readonly memoryScope: MemoryScopeView;
   readonly createdAt: string;
@@ -317,6 +318,7 @@ export interface AgentProfileDraftView {
     readonly deliberate: string;
     readonly fastTemplate?: ReasoningTemplateView;
     readonly deliberateTemplate?: ReasoningTemplateView;
+    readonly retrospectiveTemplate?: ReasoningTemplateView;
   };
   readonly memoryScope: MemoryScopeView;
 }
@@ -577,17 +579,77 @@ export interface LlmTraceDetailView {
   readonly output: unknown;
 }
 
+/**
+ * Model-aware pricing weights used to fold provider-reported token usage into
+ * equivalent tokens. `hit` maps cache-read tokens, `miss` maps cache-miss
+ * input tokens, and `out` maps output tokens. `model` is the label the weights
+ * were resolved from, when one was supplied.
+ */
+export interface StehPricingWeightsView {
+  readonly hit: number;
+  readonly miss: number;
+  readonly out: number;
+  readonly model?: string;
+}
+
+/**
+ * Exact additive decomposition of per-call ETok, in ETok units. The six terms
+ * always sum to the call's total ETok.
+ */
+export interface StehETokBreakdownView {
+  /** Cached prefix anchored to the epoch's first-call input size. */
+  readonly hitBase: number;
+  /** Cache-read tokens above the epoch's first-call input size. */
+  readonly hitGrowth: number;
+  /** Misses attributed to compaction/eviction or a dropped prompt prefix. */
+  readonly missBreak: number;
+  /** Misses caused by genuinely new input beyond the previous call. */
+  readonly missDelta: number;
+  /** Misses caused by unchanged prefix input not covered by cache reads. */
+  readonly missTail: number;
+  /** Output token cost. */
+  readonly out: number;
+}
+
+export type StehEpochBalanceZone =
+  | "under_cached"
+  | "balanced"
+  | "over_retained";
+
+/**
+ * Generalized EOQ context-cache equilibrium view. `observedLength` is the mean
+ * calls per epoch; `optimalLength` is the cost-minimizing epoch length.
+ */
+export interface StehEpochBalanceView {
+  readonly epochs: number;
+  readonly observedLength: number;
+  readonly optimalLength: number;
+  readonly balanceIndex: number;
+  readonly excessETokPerCall: number;
+  readonly breakEvenVsShort5?: number;
+  readonly balanceZone: StehEpochBalanceZone;
+}
+
 export interface StehSealedWindowView {
   readonly endAt: number;
   readonly actionsPerHour: number;
   readonly eTokPerHour: number;
   readonly eTokPerCall: number;
+  readonly callsPerHour?: number;
+  readonly runsPerHour?: number;
+  readonly eTokPerAction?: number;
+  readonly breakdown?: StehETokBreakdownView;
 }
 
 export interface StehTailCallView {
   readonly at: number;
   readonly eTok: number;
   readonly operationId?: string;
+  readonly runId?: string;
+  readonly inputTokens?: number;
+  readonly cacheReadTokens?: number;
+  readonly cacheMissTokens?: number;
+  readonly outputTokens?: number;
 }
 
 export interface StehTailActionView {
@@ -603,6 +665,9 @@ export interface SessionStehTelemetryView {
   readonly sealedWindows: readonly StehSealedWindowView[];
   readonly tailCalls: readonly StehTailCallView[];
   readonly tailActions: readonly StehTailActionView[];
+  readonly weights?: StehPricingWeightsView;
+  readonly breakdown?: StehETokBreakdownView;
+  readonly epochBalance?: StehEpochBalanceView;
 }
 
 export interface SessionDetailView {
@@ -1278,7 +1343,7 @@ export interface VoxelCellView {
 
 export interface VoxelFactMarkerView {
   readonly id: string;
-  readonly type: "resource" | "container" | "portal" | "place" | "anchor";
+  readonly type: "resource" | "container" | "portal" | "place" | "anchor" | "entity";
   readonly kind: string;
   readonly label: string;
   readonly worldId: string;
@@ -1334,12 +1399,33 @@ export interface VoxelRegionStatsView {
   readonly latestObservedAt: number | null;
 }
 
+/**
+ * One corridor-lattice bucket recorded by the game adapter's traversal history.
+ * `x/y/z` are the landing coordinates; `bx/by/bz` identify the corridor bucket.
+ * `outMask` is a 26-bit neighbor-direction bitmask and `hits` counts observed
+ * passages, so the view stays a historical record rather than a live promise.
+ */
+export interface VoxelPathHeatCellView {
+  readonly bx: number;
+  readonly by: number;
+  readonly bz: number;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly outMask: number;
+  readonly hits: number;
+  readonly lastVisitedAt: number;
+  readonly flags: number;
+}
+
 export interface VoxelRegionDataView {
   readonly query: VoxelRegionQueryView;
   readonly bounds: VoxelBoundsView;
   readonly cells: readonly VoxelCellView[];
   readonly markers: readonly VoxelFactMarkerView[];
   readonly stats: VoxelRegionStatsView;
+  /** Corridor traversal heat within the query bounds; empty for legacy databases. */
+  readonly pathHeatmap?: readonly VoxelPathHeatCellView[];
 }
 
 export interface BlueprintCellCoordView {

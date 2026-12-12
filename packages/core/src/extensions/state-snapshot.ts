@@ -114,15 +114,137 @@ function formatScalarFloat(raw: string): string {
 
 const QUALIFIER_FREE_STACK_RE =
   /^([A-Za-z0-9_.: -]+?)\s+x(\d+)\s+\[([A-Za-z0-9_.:-]+)\]$/;
+const DURABLE_ENTRY_RE =
+  /^([A-Za-z0-9_.: -]+?)\s+x(\d+)\s+(\([^()]+\)(?:\s+\([^()]+\))*)(?:\s+\[([^\[\]]+)\])?$/;
+const DURABILITY_RATIO_RE =
+  /^(?:(?:dur|durability)\s*[:=]?\s*)?(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)(?:\s*(?:dur|durability))?$/i;
+const DURABILITY_NO_MAX_RE =
+  /^(?:(\d+(?:\.\d+)?)\s*\/\s*\?|(?:dur|durability)\s*[:=]?\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:dur|durability))$/i;
+const SLOT_ROLE_QUALIFIER_RE = /^(?:off[-_]?hand|main[-_]?hand|equipped|worn)$/i;
 const TRAILING_EMPTY_SLOTS_RE = /\s+\(\s*(\d+)\s+empty\b.*\)\s*$/i;
 const MAX_COMPACTED_SLOT_BREAKDOWN = 3;
+const MAX_COMPACTED_DURABLE_SLOT_BREAKDOWN = 6;
+
+interface DurableInventoryItem {
+  readonly label: string;
+  readonly qty: number;
+  readonly remaining: number;
+  readonly max: number | undefined;
+  readonly durText: string;
+  readonly metaText: string;
+  readonly slotLabel: string | undefined;
+  readonly groupKey: string;
+  readonly rawSegment: string;
+}
+
+function splitTopLevelCommas(text: string): string[] {
+  const segments: string[] = [];
+  let start = 0;
+  let parens = 0;
+  let brackets = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "(") parens += 1;
+    else if (ch === ")" && parens > 0) parens -= 1;
+    else if (ch === "[") brackets += 1;
+    else if (ch === "]" && brackets > 0) brackets -= 1;
+    else if (ch === "," && parens === 0 && brackets === 0) {
+      segments.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  segments.push(text.slice(start));
+  return segments;
+}
+
+function parseDurableInventoryItem(rawSegment: string): DurableInventoryItem | undefined {
+  const match = DURABLE_ENTRY_RE.exec(rawSegment);
+  if (match === null) return undefined;
+  const label = match[1]!;
+  const qty = Number(match[2]!);
+  if (!Number.isSafeInteger(qty) || qty < 1) return undefined;
+
+  const metaParts: string[] = [];
+  let durability: { readonly remaining: number; readonly max: number | undefined; readonly text: string } | undefined;
+  for (const parenMatch of match[3]!.matchAll(/\(([^()]+)\)/g)) {
+    for (const rawPart of parenMatch[1]!.split(/[,;]/)) {
+      const part = rawPart.trim();
+      if (part.length === 0) continue;
+      const ratioMatch = DURABILITY_RATIO_RE.exec(part);
+      if (ratioMatch !== null) {
+        if (durability !== undefined) return undefined;
+        const remaining = Number(ratioMatch[1]!);
+        const max = Number(ratioMatch[2]!);
+        if (!Number.isFinite(remaining) || !Number.isFinite(max)) return undefined;
+        durability = { remaining, max, text: `${ratioMatch[1]!}/${ratioMatch[2]!}` };
+        continue;
+      }
+      const noMaxMatch = DURABILITY_NO_MAX_RE.exec(part);
+      if (noMaxMatch !== null) {
+        if (durability !== undefined) return undefined;
+        const rawRemaining = noMaxMatch[1] ?? noMaxMatch[2] ?? noMaxMatch[3]!;
+        const remaining = Number(rawRemaining);
+        if (!Number.isFinite(remaining)) return undefined;
+        durability = {
+          remaining,
+          max: undefined,
+          text: noMaxMatch[1] !== undefined ? `${noMaxMatch[1]}/?` : part,
+        };
+        continue;
+      }
+      metaParts.push(part);
+    }
+  }
+  if (durability === undefined) return undefined;
+
+  const rawSlot = match[4]?.trim();
+  const slotLabel = rawSlot !== undefined && rawSlot.length > 0 ? rawSlot : undefined;
+  let slotMeta = "";
+  if (slotLabel !== undefined) {
+    const spaceIdx = slotLabel.search(/\s/);
+    if (spaceIdx >= 0) {
+      slotMeta = slotLabel.slice(spaceIdx + 1).trim().replace(/\s+/g, " ").toLowerCase();
+    } else if (SLOT_ROLE_QUALIFIER_RE.test(slotLabel)) {
+      slotMeta = slotLabel.toLowerCase();
+    }
+  }
+  const metaText = metaParts.join("; ");
+  return {
+    label,
+    qty,
+    remaining: durability.remaining,
+    max: durability.max,
+    durText: durability.text,
+    metaText,
+    slotLabel,
+    groupKey: `${label}\0${metaText}\0${slotMeta}`,
+    rawSegment,
+  };
+}
+
+function compareSlotId(left: string | undefined, right: string | undefined): number {
+  if (left === right) return 0;
+  if (left === undefined) return 1;
+  if (right === undefined) return -1;
+  return left.localeCompare(right, "en", { numeric: true }) || (left < right ? -1 : 1);
+}
+
+function compareDurableItems(left: DurableInventoryItem, right: DurableInventoryItem): number {
+  const leftRatio = left.max !== undefined && left.max > 0 ? left.remaining / left.max : -1;
+  const rightRatio = right.max !== undefined && right.max > 0 ? right.remaining / right.max : -1;
+  if (leftRatio !== rightRatio) return rightRatio - leftRatio;
+  if (left.remaining !== right.remaining) return right.remaining - left.remaining;
+  return compareSlotId(left.slotLabel, right.slotLabel);
+}
 
 /**
- * Coalesces duplicate qualifier-free `<item> x<qty> [<slot>]` entries in a
- * comma-separated inventory summary into `<item> x<total> [<slot>:<qty>,...]`,
- * preserving order of first appearance, qualified items (such as durability
- * annotations), and trailing capacity notes. Shows quantities for the first
- * three slots and counts any additional slots.
+ * Coalesces duplicate qualifier-free `<item> x<qty> [<slot>]` entries and
+ * duplicate durability-annotated entries sharing the same item name and
+ * non-durability metadata signature, preserving order of first appearance,
+ * single-item formatting, non-matching qualified items, and trailing capacity
+ * notes. Durable groups sort slots highest durability first and stay bounded,
+ * keeping both top high-durability slots and the two lowest-durability slots
+ * visible when collapsed so worn copies remain addressable.
  */
 function compactInventorySummary(raw: string): string {
   if (!raw.includes(",")) {
@@ -132,7 +254,7 @@ function compactInventorySummary(raw: string): string {
   const trailingSuffix = suffixMatch?.[0] ?? "";
   const body =
     suffixMatch === null ? raw : raw.slice(0, raw.length - trailingSuffix.length);
-  const segments = body.split(",");
+  const segments = splitTopLevelCommas(body);
   if (segments.length < 2) {
     return raw;
   }
@@ -143,53 +265,91 @@ function compactInventorySummary(raw: string): string {
     readonly slot: string;
     readonly rawSegment: string;
   }
-  const grouped = new Map<string, StackItem[]>();
+  const groupedStacks = new Map<string, StackItem[]>();
+  const groupedDurables = new Map<string, DurableInventoryItem[]>();
   const order: Array<
-    | { readonly kind: "group"; readonly label: string }
+    | { readonly kind: "stack"; readonly label: string }
+    | { readonly kind: "durable"; readonly groupKey: string }
     | { readonly kind: "verbatim"; readonly text: string }
   > = [];
-  let hasDuplicateStack = false;
+  let hasDuplicate = false;
 
   for (const segment of segments) {
     const trimmed = segment.trim();
-    const match = QUALIFIER_FREE_STACK_RE.exec(trimmed);
-    if (match === null) {
+    const stackMatch = QUALIFIER_FREE_STACK_RE.exec(trimmed);
+    if (stackMatch !== null) {
+      const label = stackMatch[1]!;
+      const qty = Number(stackMatch[2]!);
+      const slot = stackMatch[3]!;
+      if (!Number.isSafeInteger(qty) || qty < 0) {
+        order.push({ kind: "verbatim", text: trimmed });
+        continue;
+      }
+      const existing = groupedStacks.get(label);
+      if (existing === undefined) {
+        groupedStacks.set(label, [{ label, qty, slot, rawSegment: trimmed }]);
+        order.push({ kind: "stack", label });
+      } else {
+        existing.push({ label, qty, slot, rawSegment: trimmed });
+        hasDuplicate = true;
+      }
+      continue;
+    }
+
+    const durable = parseDurableInventoryItem(trimmed);
+    if (durable === undefined) {
       order.push({ kind: "verbatim", text: trimmed });
       continue;
     }
-    const label = match[1]!;
-    const qty = Number(match[2]!);
-    const slot = match[3]!;
-    if (!Number.isSafeInteger(qty) || qty < 0) {
-      order.push({ kind: "verbatim", text: trimmed });
-      continue;
-    }
-    const existing = grouped.get(label);
+    const existing = groupedDurables.get(durable.groupKey);
     if (existing === undefined) {
-      grouped.set(label, [{ label, qty, slot, rawSegment: trimmed }]);
-      order.push({ kind: "group", label });
+      groupedDurables.set(durable.groupKey, [durable]);
+      order.push({ kind: "durable", groupKey: durable.groupKey });
     } else {
-      existing.push({ label, qty, slot, rawSegment: trimmed });
-      hasDuplicateStack = true;
+      existing.push(durable);
+      hasDuplicate = true;
     }
   }
 
-  if (!hasDuplicateStack) {
+  if (!hasDuplicate) {
     return raw;
   }
+
+  const formatDurableEntry = (item: DurableInventoryItem): string => {
+    const dur = item.qty > 1 ? `${item.durText}x${item.qty}` : item.durText;
+    return item.slotLabel === undefined ? dur : `${item.slotLabel}:${dur}`;
+  };
 
   const rendered = order.map((node) => {
     if (node.kind === "verbatim") {
       return node.text;
     }
-    const stacks = grouped.get(node.label)!;
-    if (stacks.length === 1) {
-      return stacks[0]!.rawSegment;
+    if (node.kind === "stack") {
+      const stacks = groupedStacks.get(node.label)!;
+      if (stacks.length === 1) {
+        return stacks[0]!.rawSegment;
+      }
+      const total = stacks.reduce((sum, item) => sum + item.qty, 0);
+      const slots = stacks.slice(0, MAX_COMPACTED_SLOT_BREAKDOWN).map((item) => `${item.slot}:${item.qty}`).join(",");
+      const omitted = stacks.length - MAX_COMPACTED_SLOT_BREAKDOWN;
+      return `${node.label} x${total} [${slots}${omitted > 0 ? `,+${omitted} slots` : ""}]`;
     }
-    const total = stacks.reduce((sum, item) => sum + item.qty, 0);
-    const slots = stacks.slice(0, MAX_COMPACTED_SLOT_BREAKDOWN).map((item) => `${item.slot}:${item.qty}`).join(",");
-    const omitted = stacks.length - MAX_COMPACTED_SLOT_BREAKDOWN;
-    return `${node.label} x${total} [${slots}${omitted > 0 ? `,+${omitted} slots` : ""}]`;
+    const items = groupedDurables.get(node.groupKey)!;
+    if (items.length === 1) {
+      return items[0]!.rawSegment;
+    }
+    const sorted = [...items].sort(compareDurableItems);
+    const total = sorted.reduce((sum, item) => sum + item.qty, 0);
+    const first = sorted[0]!;
+    const slotsText = sorted.length <= MAX_COMPACTED_DURABLE_SLOT_BREAKDOWN
+      ? sorted.map(formatDurableEntry).join(", ")
+      : [
+          ...sorted.slice(0, MAX_COMPACTED_DURABLE_SLOT_BREAKDOWN - 2).map(formatDurableEntry),
+          `+${sorted.length - MAX_COMPACTED_DURABLE_SLOT_BREAKDOWN} more`,
+          ...sorted.slice(-2).map(formatDurableEntry),
+        ].join(", ");
+    const metaSuffix = first.metaText.length > 0 ? ` (${first.metaText})` : "";
+    return `${first.label} x${total}${metaSuffix} [${slotsText}]`;
   });
 
   return `${rendered.join(", ")}${trailingSuffix}`;

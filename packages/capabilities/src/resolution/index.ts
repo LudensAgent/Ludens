@@ -43,6 +43,8 @@ export {
   SEQUENCE_PLAN_ID_PATTERN,
 } from "@ludensagent/capabilities/resolution/resolver";
 export type {
+  IrProgramLimits,
+  IrProgramPlan,
   ResolveFailure,
   ResolveResult,
   ResolveStatus,

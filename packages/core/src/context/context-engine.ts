@@ -387,6 +387,11 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
     readonly anchorAfterMessageId?: string;
     readonly content: string;
     readonly entriesById: ReadonlyMap<string, ContextRunTailEntrySnapshot>;
+    /** Frozen append-only pins rendered after the primary anchor. */
+    readonly overlayPins?: ReadonlyArray<{
+      readonly splitHistoryAt: number;
+      readonly content: string;
+    }>;
     readonly lastDeltaRenderedById?: ReadonlyMap<string, string>;
     readonly retrievedEntries: readonly ContextEntry[];
     readonly retrievedReferences: readonly DocumentReference[];
@@ -842,6 +847,9 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
                   splitHistoryAt: anchorSplitAt,
                   content: cachedEpoch.content,
                   entriesById: cachedEpoch.entriesById,
+                  ...(cachedEpoch.overlayPins === undefined
+                    ? {}
+                    : { overlayPins: cachedEpoch.overlayPins }),
                   previousDeltaRenderedById: cachedEpoch.lastDeltaRenderedById,
                   ...(isCrossRunBoundary
                     ? {
@@ -1193,11 +1201,33 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         assembled.layout.runAnchor === assembled.layout.historyStart + anchorSplitAt
       ) {
         // A temporary fallback can also emit an anchor, but at the end of history.
+        const appendedPin = assembled.appendedOverlayPin;
+        let entriesById = cachedEpoch.entriesById;
+        let overlayPins = cachedEpoch.overlayPins;
+        if (appendedPin !== undefined) {
+          const mergedEntries = new Map(cachedEpoch.entriesById);
+          for (const [entryId, snapshot] of appendedPin.pinnedEntriesById) {
+            mergedEntries.set(entryId, snapshot);
+          }
+          for (const entryId of appendedPin.clearedIds ?? []) {
+            mergedEntries.delete(entryId);
+          }
+          entriesById = mergedEntries;
+          overlayPins = [
+            ...(cachedEpoch.overlayPins ?? []),
+            {
+              splitHistoryAt: appendedPin.splitHistoryAt,
+              content: appendedPin.content,
+            },
+          ];
+        }
         rememberBounded(
           epochAnchors,
           sessionId,
           {
             ...cachedEpoch,
+            entriesById,
+            ...(overlayPins === undefined ? {} : { overlayPins }),
             lastDeltaRenderedById: assembled.reusedAnchorDeltaById,
             ...(hasRetrievalSources ? {
               retrievedEntries: extraction.entries.map((entry) => ({ ...entry })),

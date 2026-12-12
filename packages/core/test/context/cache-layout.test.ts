@@ -1053,7 +1053,9 @@ test("multi-step Run pins semi-static context and keeps live state and focus in 
     const anchor = step1.request.messages[3]?.content ?? "";
     assert.match(anchor, /\[state:workspace-body\][^\n]*\nGoal: inspect east bank/);
     assert.match(anchor, /Chest@\(2,64,2\)/);
-    assert.doesNotMatch(anchor, /state:summary|state-snapshot|state-inventory|trigger:|Active focus/);
+    assert.match(anchor, /\[signal:session.state-inventory\][^\n]*\ninventory: empty/);
+    assert.doesNotMatch(anchor, /state:summary|state-snapshot|trigger:|Active focus/);
+    assert.doesNotMatch(call1Tail, /session.state-inventory/);
 
     // Append intra-Run tool call & result (tagged with runId: "run_multi", matching AgentLoop).
     await harness.manager.appendMessages(harness.session.id, [
@@ -1074,7 +1076,8 @@ test("multi-step Run pins semi-static context and keeps live state and focus in 
       },
     ]);
 
-    // Unchanged volatile facts still reach the model after the new tool result.
+    // The anchored inventory stays byte-identical; the volatile pose still
+    // reaches the model after the new tool result.
     const step2 = await harness.engine.buildRequest({
       sessionId: harness.session.id,
       turnId: "turn_multi",
@@ -1160,18 +1163,26 @@ test("multi-step Run pins semi-static context and keeps live state and focus in 
       ],
       tools: [tool],
     });
-    for (const { name, result, inventory } of [
-      { name: "opening", result: step1, inventory: "inventory: empty" },
-      { name: "unchanged state", result: step2, inventory: "inventory: empty" },
-      { name: "changed state", result: step3, inventory: "inventory: oak_log x4" },
+    for (const { name, result, inventory, inventoryInTail } of [
+      { name: "opening", result: step1, inventory: "inventory: empty", inventoryInTail: false },
+      { name: "unchanged state", result: step2, inventory: "inventory: empty", inventoryInTail: false },
+      { name: "changed state", result: step3, inventory: "inventory: oak_log x4", inventoryInTail: true },
     ]) {
       assert.equal(result.request.messages[3]?.content, anchor, name);
       const tail = result.request.messages.at(-1)!.content!;
       const text = result.request.messages.map((message) => message.content).join("\n");
       assert.equal(text.match(/\[state:summary\]/g)?.length, 1, name);
       assert.equal(text.match(/\[signal:session.state-snapshot\]/g)?.length, 1, name);
-      assert.equal(text.match(/\[signal:session.state-inventory\]/g)?.length, 1, name);
-      assert.ok(tail.includes(inventory), name);
+      assert.equal(
+        text.match(/\[signal:session.state-inventory\]/g)?.length,
+        inventoryInTail ? 2 : 1,
+        name
+      );
+      if (inventoryInTail) {
+        assert.ok(tail.includes(inventory), name);
+      } else {
+        assert.doesNotMatch(tail, /session.state-inventory/, name);
+      }
       assert.doesNotMatch(text, /Discarded storage reading|Stale discarded attempt/, name);
       assert.doesNotMatch(tail, /Chest@\(2,64,2\)/, name);
       if (result === step3) {
@@ -1558,11 +1569,11 @@ test("the Epoch Anchor pins unconfirmed executions and reports changes in the ta
 test("Epoch rotation follows consecutive byte-identical signal deltas within and across Runs", async (t) => {
   // Four history messages precede call three, leaving four calls before a 12-message trim.
   for (const [label, sameRun, versions, maxHistoryMessages, rotates, historyDigits = 1_000] of [
-    ["cross-Run stable drift moves into the anchor", false, [1, 2, 2, 2], 80, true],
+    ["cross-Run stable drift pins as an append-only overlay without rotating the anchor", false, [1, 2, 2, 2], 80, false],
     ["cross-Run stable drift stays in the tail with four calls before trim", false, [1, 2, 2, 2], 12, false],
     ["cross-Run stable drift keeps expensive history at the eight-call cap", false, [1, 2, 2, 2], 80, false, 1_900],
     ["cross-Run per-call churn stays in the tail", false, [1, 2, 3, 4], 80, false],
-    ["same-Run stable drift moves into a new reusable anchor", true, [1, 2, 2, 2], 80, true],
+    ["same-Run stable drift pins as an append-only overlay without rotating the anchor", true, [1, 2, 2, 2], 80, false],
     ["same-Run stable drift stays in the tail when history costs more", true, [1, 2, 2, 2], 80, false, 1_900],
     ["same-Run nonconsecutive repeats keep the prefix", true, [1, 2, 3, 2], 80, false],
   ] as const) {
@@ -1586,7 +1597,6 @@ test("Epoch rotation follows consecutive byte-identical signal deltas within and
             ...reading, kind: "observation", createdAt: 1,
           })),
         });
-        const tail = request.messages.at(-1)!.content!;
         if (call === 1 || (rotates && call === 3)) {
           anchorIndex = request.messages.length - 2;
           anchor = request.messages[anchorIndex]!.content!;
@@ -1594,10 +1604,26 @@ test("Epoch rotation follows consecutive byte-identical signal deltas within and
         assert.equal(request.messages[anchorIndex]?.content, anchor, `call ${call} anchor position`);
         assert.ok(anchor.includes(catalog.trimEnd()), `call ${call} catalog`);
         const readingsPinned = call === 1 || (rotates && call >= 3);
+        // A repeated byte-identical delta becomes an append-only overlay pin
+        // inside history; a fresh delta stays in the final volatile tail.
+        const stableRepeat = call >= 3 && versions[call - 1] === versions[call - 2];
+        const pinnedAsOverlay = !readingsPinned && !rotates && stableRepeat;
         for (const { id, summary } of readings) {
           assert.equal(anchor.includes(summary), readingsPinned, `call ${call} anchor ${id}`);
-          assert.equal(tail.includes(summary), !readingsPinned, `call ${call} tail ${id}`);
-          assert.equal(tail.includes(`[signal:${id}]`), !readingsPinned, `call ${call} delta ${id}`);
+          const holders = request.messages.filter(
+            (message, index) => index !== anchorIndex && (message.content ?? "").includes(summary)
+          );
+          assert.equal(holders.length, readingsPinned ? 0 : 1, `call ${call} holder ${id}`);
+          if (readingsPinned) {
+            continue;
+          }
+          const holder = holders[0]!;
+          assert.ok(holder.content?.includes(`[signal:${id}]`), `call ${call} delta ${id}`);
+          assert.equal(
+            holder === request.messages.at(-1),
+            !pinnedAsOverlay,
+            `call ${call} ${pinnedAsOverlay ? "overlay pin" : "tail"} ${id}`
+          );
         }
         if (call < 4) {
           const owner = { metadata: { runId } };
@@ -2404,4 +2430,103 @@ test("switching fast thinkingGuidance on and off with shared low reasoning prese
   } finally {
     await harness.cleanup();
   }
+});
+
+test("inventory anchors and splits from the pose snapshot when the dynamic entry cap is full", async (t) => {
+  const harness = await createHarness(undefined, [user("msg_u1", "go")]);
+  t.after(harness.cleanup);
+  const signals = [
+    { id: "session.state-inventory", kind: "observation" as const, source: "world" as const, summary: "inventory: empty", createdAt: 10 },
+    { id: "session.state-snapshot", kind: "observation" as const, source: "world" as const, summary: "position: 0,64,0", createdAt: 10 },
+    { id: "storage.overworld", kind: "observation" as const, summary: "Chest: cobblestone x64", createdAt: 1 },
+    { id: "weather", kind: "observation" as const, summary: "clear skies", createdAt: 1 },
+  ];
+  const capped = { ...profile, maxDynamicEntries: 2 };
+  const opening = await harness.build({ profile: capped, signals });
+  const anchorIndex = opening.request.messages.length - 2;
+  const anchor = opening.request.messages[anchorIndex]!.content!;
+  const openingTail = opening.request.messages.at(-1)!.content!;
+  // The pair was admitted as one observation, then split even though the
+  // entry cap was already full.
+  assert.match(anchor, /inventory: empty/);
+  assert.doesNotMatch(anchor, /position: 0,64,0/);
+  assert.match(openingTail, /position: 0,64,0/);
+  assert.doesNotMatch(openingTail, /inventory: empty/);
+  const openingText = opening.request.messages.map((message) => message.content ?? "").join("\n");
+  assert.equal(openingText.match(/\[signal:session.state-inventory\]/g)?.length, 1);
+  assert.equal(openingText.match(/\[signal:session.state-snapshot\]/g)?.length, 1);
+
+  // The anchored inventory is not re-sent while it stays byte-identical.
+  await harness.manager.appendMessages(harness.session.id, [
+    assistantToolCall("msg_inv_a1", "call_inv_1", undefined, { metadata: { runId: "run_1" } }),
+    toolResultMessage("msg_inv_t1", "call_inv_1", undefined, { metadata: { runId: "run_1" } }),
+  ]);
+  const next = await harness.build({ profile: capped, signals });
+  assert.equal(next.request.messages[anchorIndex]?.content, anchor);
+  const nextTail = next.request.messages.at(-1)!.content!;
+  assert.match(nextTail, /position: 0,64,0/);
+  assert.doesNotMatch(nextTail, /inventory: empty/);
+});
+
+test("a repeated mid-Epoch delta is frozen as an overlay pin without invalidating the cached prefix", async (t) => {
+  const harness = await createHarness(undefined, [
+    user("msg_u1", "go"),
+    assistant("msg_a1", "3".repeat(2_000)),
+  ]);
+  t.after(harness.cleanup);
+  const catalog = { id: "catalog", kind: "observation" as const, summary: "known locations ".repeat(300), createdAt: 1 };
+  const live = { id: "session.state-snapshot", kind: "observation" as const, source: "world" as const, summary: "position: 0,64,0", createdAt: 1 };
+  const handles = (version: string) => ({
+    id: "session.active-skill-handles", kind: "observation" as const,
+    summary: `skills ${version}: ${"h".repeat(900)}`, createdAt: 1,
+  });
+  const owner = { metadata: { runId: "run_1" } };
+  const appendPair = async (index: number) => {
+    await harness.manager.appendMessages(harness.session.id, [
+      assistantToolCall(`msg_pin_a${index}`, `call_pin_${index}`, undefined, owner),
+      toolResultMessage(`msg_pin_t${index}`, `call_pin_${index}`, undefined, {
+        ...owner,
+        content: "3".repeat(900),
+      }),
+    ]);
+  };
+
+  const call1 = await harness.build({ signals: [catalog, handles("v1"), live] });
+  const anchorIndex = call1.request.messages.length - 2;
+  const anchor = call1.request.messages[anchorIndex]!.content!;
+  assert.match(anchor, /skills v1/);
+
+  await appendPair(1);
+  const call2 = await harness.build({ signals: [catalog, handles("v2"), live] });
+  assert.match(call2.request.messages.at(-1)!.content!, /skills v2/);
+  assert.doesNotMatch(call2.request.messages.at(-1)!.content!, /skills v1/);
+
+  await appendPair(2);
+  const call3 = await harness.build({ signals: [catalog, handles("v2"), live] });
+  const pinMessage = call3.request.messages.find((message) => message.content?.includes("skills v2"));
+  assert.ok(pinMessage, "the repeated delta is pinned");
+  const pinIndex = call3.request.messages.indexOf(pinMessage);
+  assert.equal(pinIndex, call3.request.messages.length - 2);
+  assert.match(pinMessage.content!, /^<runtime_context>\nUpdated runtime context/);
+  assert.equal(call3.request.messages[anchorIndex]?.content, anchor);
+  assert.doesNotMatch(call3.request.messages.at(-1)!.content!, /active-skill-handles/);
+
+  await appendPair(3);
+  const call4 = await harness.build({ signals: [catalog, handles("v2"), live] });
+  const pin4 = call4.request.messages.find((message) => message.content?.includes("skills v2"));
+  assert.ok(pin4);
+  assert.equal(call4.request.messages.indexOf(pin4), pinIndex, "the pin keeps its wire position");
+  assert.doesNotMatch(call4.request.messages.at(-1)!.content!, /active-skill-handles/);
+  // The frozen pin is part of the reused prefix: only the appended history breaks.
+  assert.equal(call4.trace.cache?.previous?.firstDivergent, "history");
+  assert.equal(call4.trace.cache?.cacheablePrefixTokens, tokensBeforeTail(call3));
+  const call3History = call3.trace.cache!.segments.history;
+  assert.deepEqual(
+    call4.trace.cache!.segments.history.slice(0, call3History.length),
+    call3History
+  );
+
+  await appendPair(4);
+  const call5 = await harness.build({ signals: [catalog, handles("v3"), live] });
+  assert.match(call5.request.messages.at(-1)!.content!, /skills v3/);
 });

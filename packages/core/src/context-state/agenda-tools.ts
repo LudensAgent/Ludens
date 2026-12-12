@@ -36,7 +36,7 @@ export function createAgendaTools(options: { store: AgendaStore; limits?: Partia
   const name = CONTEXT_STATE_TOOL_NAMES.agenda;
   return [{
     name,
-    description: "Record future stage goals, ideas, and open questions. Operational rules and constraints belong in the workspace. Add a single text or batch of items. Use done or drop for explicit decisions.",
+    description: "Record future stage goals, ideas, and open questions. Observed facts, hazards, and blockers belong in workspace findings or memory. Add a single text or batch of items. Use done or drop for explicit decisions.",
     category: "memory", executionMode: "immediate", sideEffect: "session", metadata: { contextState: "agenda" },
     permissions: [], version: "1.0.0", availability: "available",
     parameters: {

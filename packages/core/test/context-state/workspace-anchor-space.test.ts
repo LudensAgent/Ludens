@@ -145,8 +145,8 @@ test("anchor space drives rendering instead of regex-parsing bare coordinates", 
 
   for (const [label, facts, expected, forbidden] of [
     ["foreign space tags instead of measuring", { currentSpace: "realm_a", currentPosition: position }, /\[space: realm_b\]/, /\[~\d+m/],
-    ["matching space measures distance", { currentSpace: "realm_b", currentPosition: position }, /\[~306m, dy=\+57\]/, /\[space:/],
-    ["namespace match measures distance", { currentSpace: "game:realm_b", currentPosition: position }, /\[~306m, dy=\+57\]/, /\[space:/],
+    ["matching space measures distance", { currentSpace: "realm_b", currentPosition: position }, /\[~306m, dx=-182, dy=\+57, dz=-239\]/, /\[space:/],
+    ["namespace match measures distance", { currentSpace: "game:realm_b", currentPosition: position }, /\[~306m, dx=-182, dy=\+57, dz=-239\]/, /\[space:/],
   ] as const) {
     const overview = renderWorkingContextOverview(stage, undefined, facts);
     assert.match(overview, expected, label);

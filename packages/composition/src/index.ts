@@ -29,6 +29,7 @@ export * from "@ludensagent/composition/peer-chat";
 export * from "@ludensagent/composition/profiles";
 export * from "@ludensagent/composition/prompts";
 export * from "@ludensagent/composition/reflex";
+export * from "@ludensagent/composition/reflex-design";
 export * from "@ludensagent/composition/session-runtime";
 export * from "@ludensagent/composition/session-service";
 export * from "@ludensagent/composition/session-state";

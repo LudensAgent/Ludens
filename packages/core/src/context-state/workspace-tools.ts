@@ -11,7 +11,6 @@ import {
   type WorkingContext,
   type WorkingContextAnchorInput,
   type WorkingContextChecklistOp,
-  type WorkingContextConstraintInput,
   type WorkingContextDetourInput,
   type WorkingContextFindingInput,
   type WorkingContextGoalKind,
@@ -37,8 +36,35 @@ export interface WorkspaceToolsOptions {
   readonly currentFacts?: (context: ToolCallContext) => WorkspaceRuntimeFacts | undefined;
 }
 
-function invalid(message: string): WorkingContextError {
-  return new WorkingContextError("invalid_request", message);
+function invalid(
+  message: string,
+  details?: Record<string, unknown>
+): WorkingContextError {
+  return new WorkingContextError(
+    "invalid_request",
+    message,
+    details === undefined ? undefined : { details }
+  );
+}
+
+async function requireExpectedRevision(
+  store: WorkingContextStore,
+  sessionId: string,
+  workspaceId: string,
+  args: Record<string, unknown>
+): Promise<number> {
+  const expectedRevision = optionalPositiveInteger(args, "expectedRevision");
+  if (expectedRevision !== undefined) {
+    return expectedRevision;
+  }
+  const existing = await store.get(sessionId, workspaceId);
+  if (existing !== null) {
+    throw invalid(
+      `expectedRevision is required (current revision for ${workspaceId} is ${existing.revision})`,
+      { workspaceId, currentRevision: existing.revision }
+    );
+  }
+  throw invalid("expectedRevision is required");
 }
 
 function requiredString(
@@ -134,42 +160,6 @@ function optionalFindings(
       ...(evidenceRefs === undefined ? {} : { evidenceRefs }),
       ...(assumptions === undefined ? {} : { assumptions }),
       ...(applicability === undefined ? {} : { applicability }),
-    };
-  });
-}
-
-function optionalConstraints(
-  args: Record<string, unknown>,
-  key: string
-): WorkingContextConstraintInput[] | undefined {
-  const value = args[key];
-  if (value === undefined) {
-    return undefined;
-  }
-  if (!Array.isArray(value)) {
-    throw invalid(`${key} must be an array`);
-  }
-  return value.map((candidate, index) => {
-    if (
-      typeof candidate !== "object" ||
-      candidate === null ||
-      Array.isArray(candidate)
-    ) {
-      throw invalid(`${key}[${index}] must be an object`);
-    }
-    const record = candidate as Record<string, unknown>;
-    const text = record.text;
-    if (typeof text !== "string" || text.length === 0) {
-      throw invalid(`${key}[${index}].text is invalid`);
-    }
-    const appliesWhen = optionalString(record, "appliesWhen");
-    const revisitWhen = optionalString(record, "revisitWhen");
-    const evidenceRefs = optionalStringArray(record, "evidenceRefs");
-    return {
-      text,
-      ...(appliesWhen === undefined ? {} : { appliesWhen }),
-      ...(revisitWhen === undefined ? {} : { revisitWhen }),
-      ...(evidenceRefs === undefined ? {} : { evidenceRefs }),
     };
   });
 }
@@ -430,10 +420,21 @@ async function reconcileCloseParent(
     throw invalid("promoteToParent must be a boolean");
   }
   const anchors = optionalAnchors(args, "anchors") ?? optionalAnchors(args, "addAnchors");
+  const removeAnchorIds = optionalStringArray(args, "removeAnchorIds");
   const addFindings = optionalFindings(args, "addFindings");
-  const addConstraints = optionalConstraints(args, "addConstraints");
-  if (!promote && (anchors !== undefined || addFindings !== undefined || addConstraints !== undefined)) {
-    throw invalid("close requires promoteToParent: true for anchors, addFindings or addConstraints");
+  const removeFindingIds = optionalStringArray(args, "removeFindingIds");
+  const removeConstraintIds = optionalStringArray(args, "removeConstraintIds");
+  if (
+    !promote &&
+    (anchors !== undefined ||
+      removeAnchorIds !== undefined ||
+      addFindings !== undefined ||
+      removeFindingIds !== undefined ||
+      removeConstraintIds !== undefined)
+  ) {
+    throw invalid(
+      "close requires promoteToParent: true for anchors, removeAnchorIds, addFindings, removeFindingIds or removeConstraintIds"
+    );
   }
 
   const stage = await store.get(close.sessionId, close.workspaceId);
@@ -463,7 +464,16 @@ async function reconcileCloseParent(
         ...(note === undefined ? {} : { note }),
       }));
   }
-  if (!milestoneOps && !promotedAnchors?.length && !addFindings?.length && !addConstraints?.length) return parent;
+  if (
+    !milestoneOps &&
+    !promotedAnchors?.length &&
+    removeAnchorIds === undefined &&
+    !addFindings?.length &&
+    removeFindingIds === undefined &&
+    removeConstraintIds === undefined
+  ) {
+    return parent;
+  }
 
   await validateWorkingContextClose(stage, close, limits);
   return store.update({
@@ -471,8 +481,10 @@ async function reconcileCloseParent(
     operationId: `${close.operationId}:parent`,
     ...(milestoneOps ? { milestoneOps, revisionReason: close.revisionReason } : {}),
     ...(promotedAnchors?.length ? { addAnchors: promotedAnchors } : {}),
+    ...(removeAnchorIds !== undefined ? { removeAnchorIds } : {}),
     ...(addFindings?.length ? { addFindings } : {}),
-    ...(addConstraints?.length ? { addConstraints } : {}),
+    ...(removeFindingIds !== undefined ? { removeFindingIds } : {}),
+    ...(removeConstraintIds !== undefined ? { removeConstraintIds } : {}),
   });
 }
 
@@ -497,22 +509,6 @@ function workspaceParameters(): Record<string, unknown> {
       },
       required: ["label", "location"],
     },
-  };
-  const constraintItem = {
-    type: "object",
-    properties: {
-      text: { type: "string" },
-      appliesWhen: {
-        type: "string", minLength: 1, maxLength: MAX_PLAN_TEXT_CHARS,
-        description: "Condition under which this constraint applies.",
-      },
-      revisitWhen: {
-        type: "string", minLength: 1, maxLength: MAX_PLAN_TEXT_CHARS,
-        description: "Observable change warranting reconsideration. Required for projects.",
-      },
-      evidenceRefs: stringArraySchema,
-    },
-    required: ["text"],
   };
   const planText = { type: "string", minLength: 1, maxLength: MAX_PLAN_TEXT_CHARS };
   const approach = {
@@ -649,7 +645,13 @@ function workspaceParameters(): Record<string, unknown> {
       anchors,
       addAnchors: anchors,
       promoteToParent: { type: "boolean" },
-      removeAnchorIds: stringArraySchema,
+      removeAnchorIds: {
+        type: "array",
+        minItems: 1,
+        items: { type: "string", minLength: 1 },
+        description:
+          "Retire disproven, obsolete, or wrongly-located anchors by ID on update or parent promotion on close. Unknown IDs are ignored.",
+      },
       needs: {
         type: "array",
         description: "Stage gathering/preparation or project standing reserve resource and target quantity, compared with carried and stored holdings.",
@@ -668,6 +670,7 @@ function workspaceParameters(): Record<string, unknown> {
       limit: { type: "integer" },
       addFindings: {
         type: "array",
+        description: "Record observed facts, site-specific hazards, failed preconditions, dead-ends, or localized setbacks (use factual findings instead of self-imposed capability bans).",
         items: {
           type: "object",
           properties: {
@@ -680,11 +683,16 @@ function workspaceParameters(): Record<string, unknown> {
           required: ["statement", "kind"],
         },
       },
-      constraints: { type: "array", items: constraintItem, description: "Initial constraints on create." },
-      addConstraints: { type: "array", items: constraintItem, description: "Append on update or promote on close. Projects require revisitWhen." },
+      removeFindingIds: {
+        type: "array",
+        minItems: 1,
+        items: { type: "string", minLength: 1 },
+        description:
+          "Retire disproven or outdated findings by ID on update or parent promotion on close. Unknown IDs are ignored.",
+      },
       removeConstraintIds: {
         type: "array", minItems: 1, items: { type: "string", minLength: 1 },
-        description: "Remove constraints by ID on update. Unknown IDs are ignored.",
+        description: "Retire legacy or outdated constraints by ID on update or parent promotion on close. Unknown IDs are ignored.",
       },
       addUncertainties: stringArraySchema,
       addConflicts: stringArraySchema,
@@ -834,7 +842,7 @@ export function createWorkspaceTools(
     {
       name: CONTEXT_STATE_TOOL_NAMES.workspace,
       description:
-        "Track long-horizon project milestones or a bounded execution stage. Activate to focus. Close accepts summary/checklistOps, plus milestoneOps or promoteToParent (anchors/addAnchors, addFindings, addConstraints) for an open parentWorkspaceId.",
+        "Track long-horizon project milestones or a bounded execution stage. Activate to focus. Close accepts summary/checklistOps, plus milestoneOps or promoteToParent (anchors/addAnchors, removeAnchorIds, addFindings, removeFindingIds, removeConstraintIds) for an open parentWorkspaceId.",
       parameters: workspaceParameters(),
       category: "memory",
       executionMode: "immediate",
@@ -852,8 +860,10 @@ export function createWorkspaceTools(
           if ((args.setApproach !== undefined || args.reaffirmApproach !== undefined) && operation !== "update") {
             throw invalid("setApproach and reaffirmApproach require update");
           }
-          if (args.constraints !== undefined && operation !== "create") {
-            throw invalid("Use constraints on create and addConstraints on update or parent promotion.");
+          if (args.constraints !== undefined || args.addConstraints !== undefined) {
+            throw invalid(
+              "Agent-authored workspace constraints are disabled; record hazards, preconditions, and setbacks as factual addFindings (or memory__record) instead. Use removeConstraintIds to retire legacy constraints."
+            );
           }
           if (args.promoteToParent !== undefined && operation !== "close") {
             throw invalid("promoteToParent requires operation: close");
@@ -891,7 +901,6 @@ export function createWorkspaceTools(
               const currentMethod = optionalString(args, "currentMethod");
               const anchors = optionalAnchors(args, "anchors");
               const needs = optionalNeeds(args, "needs");
-              const constraints = optionalConstraints(args, "constraints");
               const workspace = await store.create({
                 sessionId: context.sessionId,
                 ...(taskRef === undefined ? {} : { taskRef }),
@@ -915,7 +924,6 @@ export function createWorkspaceTools(
                 ...(currentMethod === undefined ? {} : { currentMethod }),
                 ...(anchors === undefined ? {} : { anchors }),
                 ...(needs === undefined ? {} : { needs }),
-                ...(constraints === undefined ? {} : { constraints }),
               });
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
@@ -989,13 +997,12 @@ export function createWorkspaceTools(
             }
             case "update": {
               const workspaceId = requiredString(args, "workspaceId");
-              const expectedRevision = optionalPositiveInteger(
-                args,
-                "expectedRevision"
+              const expectedRevision = await requireExpectedRevision(
+                store,
+                context.sessionId,
+                workspaceId,
+                args
               );
-              if (expectedRevision === undefined) {
-                throw invalid("expectedRevision is required");
-              }
               const summary = optionalString(args, "summary");
               const parentWorkspaceId =
                 args.parentWorkspaceId === undefined
@@ -1048,10 +1055,7 @@ export function createWorkspaceTools(
                 throw invalid("lifecycle must be open, suspended, or closed");
               }
               const addFindings = optionalFindings(args, "addFindings");
-              const addConstraints = optionalConstraints(
-                args,
-                "addConstraints"
-              );
+              const removeFindingIds = optionalStringArray(args, "removeFindingIds");
               const removeConstraintIds = optionalStringArray(args, "removeConstraintIds");
               const addUncertainties = optionalStringArray(
                 args,
@@ -1094,7 +1098,7 @@ export function createWorkspaceTools(
                 setNeeds !== undefined ||
                 lifecycle !== undefined ||
                 addFindings !== undefined ||
-                addConstraints !== undefined ||
+                removeFindingIds !== undefined ||
                 removeConstraintIds !== undefined ||
                 addUncertainties !== undefined ||
                 addConflicts !== undefined ||
@@ -1137,9 +1141,7 @@ export function createWorkspaceTools(
                 ...(setNeeds === undefined ? {} : { setNeeds }),
                 ...(lifecycle === undefined ? {} : { lifecycle }),
                 ...(addFindings === undefined ? {} : { addFindings }),
-                ...(addConstraints === undefined
-                  ? {}
-                  : { addConstraints }),
+                ...(removeFindingIds === undefined ? {} : { removeFindingIds }),
                 ...(removeConstraintIds === undefined ? {} : { removeConstraintIds }),
                 ...(addUncertainties === undefined
                   ? {}
@@ -1171,13 +1173,12 @@ export function createWorkspaceTools(
             case "suspend":
             case "close": {
               const workspaceId = requiredString(args, "workspaceId");
-              const expectedRevision = optionalPositiveInteger(
-                args,
-                "expectedRevision"
+              const expectedRevision = await requireExpectedRevision(
+                store,
+                context.sessionId,
+                workspaceId,
+                args
               );
-              if (expectedRevision === undefined) {
-                throw invalid("expectedRevision is required");
-              }
               const switchKind = optionalSwitchKind(args, "switchKind");
               const switchReason = optionalString(args, "switchReason");
               const revisionReason = optionalString(args, "revisionReason");
@@ -1254,7 +1255,7 @@ export function createContextManagementPackage({ workspace = true, agenda = fals
         ...(agenda ? ["context__agenda records future stage goals, ideas, and open questions."] : []),
         ...(workspace ? [
           "context__workspace projects active project/stage goals, milestones, checklist, detour, anchors, needs, and findings into runtime context.",
-          "Horizons: horizon:'project' (select:false if background) holds milestones; horizon:'stage' (parentWorkspaceId, null to unlink) scopes one current-stage objective or project slice to 3-6 steps — close the workspace when that stage finishes and advance the milestone.",
+          "Horizons: horizon:'project' (select:false if background) holds milestones; horizon:'stage' (parentWorkspaceId, null to unlink) scopes a current-stage objective or project slice (3-6 steps, or multi-leg exploration via anchors) — close the workspace when that stage finishes.",
           "update requires workspaceId + expectedRevision; use milestoneOps/checklistOps (revisionReason required to change goal or drop open items).",
           "Side work: use anchors + setDetour/clearDetour for brief detours; for multi-step prerequisites, create a horizon:'stage' workspace with switchKind, switchReason, and exitCriterion (suspends up to 3 stages; close when done and select prior workspace with reopen:true).",
           "Leaving an unfinished stage via create/select/suspend requires switchKind + switchReason; suspend/close never complete a goal.",

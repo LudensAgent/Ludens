@@ -19,6 +19,8 @@ test("spatial blueprint guidance delegates layout design while preserving agent 
   assert.equal(fast.match(/blueprint__\w+/)?.[0], "blueprint__design", "lead with delegated design");
   for (const [label, pattern] of [
     ["delegated layouts", /delegate layout geometry and phased build planning to blueprint__design for multi-block structures, enclosures, farms, portals, access stairs\/ramps\/bridges\/landing pads, and site grading/i],
+    ["temporary and half-built structures", /compact temporary shelters, walls, roofs, or half-built structures.*reconciles already-placed cells in siteBounds/i],
+    ["manual placement limits", /manual batch placement executes raw coordinates without solving clearance, body-overlap, visible support faces, or roof vantages/i],
     ["validated design", /validated 3D blueprint.*resumable route\.phases/i],
     ["background handoff", /saves a validated 3D blueprint.*in the background and notifies you/i],
     ["site grading", /siteBounds.*1[–-]2 cell horizontal margin.*pit depth below ground \(Math\.floor\(feet\.y\) - 1\).*headroom/i],
@@ -27,6 +29,10 @@ test("spatial blueprint guidance delegates layout design while preserving agent 
     ["verify cleanup", /Verify temporary support removal with operation:"reconcile"/i],
     ["optional isolated cells", /reconcile or next_batch reports canComplete: true.*operation:"complete".*isolated sealed or minor unreachable cells/],
     ["optional repair", /use next_batch to plan optional repairs/i],
+    ["farm layout limits", /farm irrigation alignment, fluid containment, and phase dependencies/i],
+    ["durable upkeep baseline", /durable spatial baselines for later upkeep.*damage patrol, repair.*harvest\/replant tracking.*ad-hoc manual plots/i],
+    ["verify blueprint doubts via knowledge", /already passed static domain validation.*verify exact mechanics via resource__query\(source:"knowledge"\) before recording an inferred finding against it/i],
+    ["handle material gaps without ad-hoc abandonment", /exceeds your carried materials, gather the gap or redesign with tighter material constraints rather than abandoning blueprint__plan for ad-hoc manual placement/i],
     ["agent autonomy", /You choose goals, methods, trade-offs, and when to continue, pause, or change direction\./],
   ] as const) {
     assert.match(fast, pattern, label);
@@ -81,7 +87,8 @@ test("stage guidance is stable and affect guidance follows the session switch", 
     const system = prompts.systemPrompt(fast);
     assert.match(system, /context__agenda/);
     assert.match(system, /parentWorkspaceId/);
-    assert.match(system, /context__workspace.*appliesWhen.*revisitWhen.*equipment, resources, or skills change/i);
+    assert.match(system, /addFindings in context__workspace.*rather than imposing blanket bans on general capabilities or base Skills/i);
+    assert.match(system, /dedicated bounded prerequisite stage/i);
     assert.match(system, /retire outdated constraints with removeConstraintIds/i);
     assert.match(system, /one bounded horizon:'stage' at a time/i);
     assert.match(system, /concrete, meaningful outcome rather than repeatedly opening and closing brief/i);
@@ -91,16 +98,19 @@ test("stage guidance is stable and affect guidance follows the session switch", 
     assert.match(system, /when closing a stage.*completed milestones.*reusable route or location anchors.*parent project/i);
     assert.match(system, /update or drop obsolete context__agenda items as appropriate/i);
     assert.match(system, /inspect the failure facts and try a concrete adjustment before abandoning/i);
-    assert.match(system, /promote_after_trial.*active release.*reflex__set/i);
+    assert.match(system, /Distinguish a local execution or capability blocker.*from a disproven goal.*returning to a previously blocked item.*oscillate between unfinished plans/i);
+    assert.doesNotMatch(system, /\b(?:minecraft|lava|obsidian|nether|pickaxe)\b/i);
+    assert.match(system, /promote_after_trial.*active release.*reflex__design/i);
     assert.doesNotMatch(system, /bounded event-triggered standing orders/i);
     for (const [guidance, pattern, expected] of [
-      ["reflex horizon neutrality and autonomy", /standing-response \(reflex\) tools are visible.*event-triggered standing orders \(referencing a base or promoted derived Skill, sized from short situational windows up to long-lived cross-stage rules via expiresInSeconds and maxTriggers\).*whether to set, renew, or clear reflexes is always your choice/i, true],
+      ["reflex horizon neutrality and autonomy", /standing-response \(reflex\) tools are visible.*reflex__design.*compiles an IR standing order.*whether to design, renew, or clear reflexes is always your choice/i, true],
       ["side-trips within a stage", /brief side-trips.*resupplying, unloading, tool upkeep, or short detours.*setDetour and anchors.*keep the current stage active.*clearDetour when resuming/i, true],
       ["autonomy", /You choose goals, methods, trade-offs, and when to continue, pause, or change direction\./, true],
       ["optional stage ledger", /horizon:'stage'.*optional goalKind.*exploration.*gathering.*construction.*production.*combat.*general.*<runtime_context>/i, true],
       ["mutually exclusive exploration vs gathering", /goalKind.*mutually exclusive.*exploration.*unknown.*gathering.*raw materials/i, true],
       ["carried supplies and commute tradeoff", /Carried supplies & gear fact.*Exploration drain fact.*revisited sectors.*duplicate.*circling/i, true],
       ["batch choice", /you can weigh round-trip travel time and distance.*Gathering burn-rate fact.*carry and stack headroom.*tool wear.*batch/i, true],
+      ["exact-version knowledge lookup", /version-sensitive mechanics.*you can verify exact-version facts via resource__query\(source:"knowledge"\).*rather than assuming cross-version memory/i, true],
       ["route choice", /you can record portals, junctions, bridges, tunnels, shafts, and frontier endpoints as anchors.*promoteToParent.*reuse.*frontier/i, true],
       ["exploration evidence", /Exploration drain fact.*revisited sectors.*duplicate.*circling/i, true],
       ["operator identity", /^Operator-provided identity:\nYou are a field researcher\.$/m, persona !== undefined],

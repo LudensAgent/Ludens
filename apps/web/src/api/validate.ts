@@ -59,6 +59,9 @@ import type {
   SkillRefView,
   SkillSummaryView,
   StandingOrderView,
+  StehETokBreakdownView,
+  StehEpochBalanceView,
+  StehPricingWeightsView,
   StreamTicketResponse,
   TimeIntervalView,
   TokenUsageBucketMinutesView,
@@ -75,6 +78,7 @@ import type {
   VoxelChunkTileView,
   VoxelDatabaseSummaryView,
   VoxelFactMarkerView,
+  VoxelPathHeatCellView,
   VoxelRegionDataView,
   VoxelRegionQueryView,
   VoxelScopeSummaryView,
@@ -1428,6 +1432,78 @@ function parseDriverStatus(value: unknown, path: string): DriverStatusView {
   };
 }
 
+function parseStehPricingWeights(
+  value: unknown,
+  path: string
+): StehPricingWeightsView {
+  const entry = object(value, path);
+  const hit = number(entry["hit"], `${path}.hit`);
+  const miss = number(entry["miss"], `${path}.miss`);
+  const out = number(entry["out"], `${path}.out`);
+  if (hit < 0) fail(`${path}.hit`, "a non-negative finite number");
+  if (miss <= 0) fail(`${path}.miss`, "a positive finite number");
+  if (out < 0) fail(`${path}.out`, "a non-negative finite number");
+  return {
+    hit,
+    miss,
+    out,
+    ...(entry["model"] === undefined
+      ? {}
+      : { model: text(entry["model"], `${path}.model`) }),
+  };
+}
+
+function parseStehBreakdown(
+  value: unknown,
+  path: string
+): StehETokBreakdownView {
+  const entry = object(value, path);
+  return {
+    hitBase: number(entry["hitBase"], `${path}.hitBase`),
+    hitGrowth: number(entry["hitGrowth"], `${path}.hitGrowth`),
+    missBreak: number(entry["missBreak"], `${path}.missBreak`),
+    missDelta: number(entry["missDelta"], `${path}.missDelta`),
+    missTail: number(entry["missTail"], `${path}.missTail`),
+    out: number(entry["out"], `${path}.out`),
+  };
+}
+
+const STEH_BALANCE_ZONES = [
+  "under_cached",
+  "balanced",
+  "over_retained",
+] as const;
+
+function parseStehEpochBalance(
+  value: unknown,
+  path: string
+): StehEpochBalanceView {
+  const entry = object(value, path);
+  return {
+    epochs: number(entry["epochs"], `${path}.epochs`),
+    observedLength: number(entry["observedLength"], `${path}.observedLength`),
+    optimalLength: number(entry["optimalLength"], `${path}.optimalLength`),
+    balanceIndex: number(entry["balanceIndex"], `${path}.balanceIndex`),
+    excessETokPerCall: number(
+      entry["excessETokPerCall"],
+      `${path}.excessETokPerCall`
+    ),
+    ...(entry["breakEvenVsShort5"] === undefined
+      ? {}
+      : {
+          breakEvenVsShort5: number(
+            entry["breakEvenVsShort5"],
+            `${path}.breakEvenVsShort5`
+          ),
+        }),
+    balanceZone: oneOf(
+      entry["balanceZone"],
+      `${path}.balanceZone`,
+      STEH_BALANCE_ZONES
+    ),
+  };
+}
+
 export function parseSessionDetail(value: unknown): SessionDetailView {
   const entry = object(value, "session");
   const counters = object(entry["counters"], "session.counters");
@@ -1609,6 +1685,38 @@ export function parseSessionDetail(value: unknown): SessionDetailView {
                     w["eTokPerCall"],
                     `session.steh.sealedWindows[${index}].eTokPerCall`
                   ),
+                  ...(w["callsPerHour"] === undefined
+                    ? {}
+                    : {
+                        callsPerHour: number(
+                          w["callsPerHour"],
+                          `session.steh.sealedWindows[${index}].callsPerHour`
+                        ),
+                      }),
+                  ...(w["runsPerHour"] === undefined
+                    ? {}
+                    : {
+                        runsPerHour: number(
+                          w["runsPerHour"],
+                          `session.steh.sealedWindows[${index}].runsPerHour`
+                        ),
+                      }),
+                  ...(w["eTokPerAction"] === undefined
+                    ? {}
+                    : {
+                        eTokPerAction: number(
+                          w["eTokPerAction"],
+                          `session.steh.sealedWindows[${index}].eTokPerAction`
+                        ),
+                      }),
+                  ...(w["breakdown"] === undefined
+                    ? {}
+                    : {
+                        breakdown: parseStehBreakdown(
+                          w["breakdown"],
+                          `session.steh.sealedWindows[${index}].breakdown`
+                        ),
+                      }),
                 };
               }),
               tailCalls: array(steh["tailCalls"], "session.steh.tailCalls").map(
@@ -1623,6 +1731,46 @@ export function parseSessionDetail(value: unknown): SessionDetailView {
                           operationId: text(
                             c["operationId"],
                             `session.steh.tailCalls[${index}].operationId`
+                          ),
+                        }),
+                    ...(c["runId"] === undefined
+                      ? {}
+                      : {
+                          runId: text(
+                            c["runId"],
+                            `session.steh.tailCalls[${index}].runId`
+                          ),
+                        }),
+                    ...(c["inputTokens"] === undefined
+                      ? {}
+                      : {
+                          inputTokens: number(
+                            c["inputTokens"],
+                            `session.steh.tailCalls[${index}].inputTokens`
+                          ),
+                        }),
+                    ...(c["cacheReadTokens"] === undefined
+                      ? {}
+                      : {
+                          cacheReadTokens: number(
+                            c["cacheReadTokens"],
+                            `session.steh.tailCalls[${index}].cacheReadTokens`
+                          ),
+                        }),
+                    ...(c["cacheMissTokens"] === undefined
+                      ? {}
+                      : {
+                          cacheMissTokens: number(
+                            c["cacheMissTokens"],
+                            `session.steh.tailCalls[${index}].cacheMissTokens`
+                          ),
+                        }),
+                    ...(c["outputTokens"] === undefined
+                      ? {}
+                      : {
+                          outputTokens: number(
+                            c["outputTokens"],
+                            `session.steh.tailCalls[${index}].outputTokens`
                           ),
                         }),
                   };
@@ -1646,6 +1794,30 @@ export function parseSessionDetail(value: unknown): SessionDetailView {
                       }),
                 };
               }),
+              ...(steh["weights"] === undefined
+                ? {}
+                : {
+                    weights: parseStehPricingWeights(
+                      steh["weights"],
+                      "session.steh.weights"
+                    ),
+                  }),
+              ...(steh["breakdown"] === undefined
+                ? {}
+                : {
+                    breakdown: parseStehBreakdown(
+                      steh["breakdown"],
+                      "session.steh.breakdown"
+                    ),
+                  }),
+              ...(steh["epochBalance"] === undefined
+                ? {}
+                : {
+                    epochBalance: parseStehEpochBalance(
+                      steh["epochBalance"],
+                      "session.steh.epochBalance"
+                    ),
+                  }),
             };
           })(),
         }),
@@ -2850,6 +3022,19 @@ function parseVoxelCell(value: unknown, path: string): VoxelCellView {
   };
 }
 
+const VOXEL_FACT_MARKER_TYPE_MAP = {
+  resource: true,
+  container: true,
+  portal: true,
+  place: true,
+  anchor: true,
+  entity: true,
+} as const satisfies Record<VoxelFactMarkerView["type"], true>;
+
+const VOXEL_FACT_MARKER_TYPES = Object.keys(
+  VOXEL_FACT_MARKER_TYPE_MAP
+) as readonly VoxelFactMarkerView["type"][];
+
 function parseVoxelFactMarker(
   value: unknown,
   path: string
@@ -2857,13 +3042,7 @@ function parseVoxelFactMarker(
   const entry = object(value, path);
   return {
     id: text(entry["id"], `${path}.id`),
-    type: oneOf(entry["type"], `${path}.type`, [
-      "resource",
-      "container",
-      "portal",
-      "place",
-      "anchor",
-    ] as const),
+    type: oneOf(entry["type"], `${path}.type`, VOXEL_FACT_MARKER_TYPES),
     kind: text(entry["kind"], `${path}.kind`),
     label: text(entry["label"], `${path}.label`),
     worldId: text(entry["worldId"], `${path}.worldId`),
@@ -2880,6 +3059,25 @@ function parseVoxelFactMarker(
     source: text(entry["source"], `${path}.source`),
     gone: boolean(entry["gone"], `${path}.gone`),
     data: parseRecord(entry["data"], `${path}.data`),
+  };
+}
+
+function parseVoxelPathHeatCell(
+  value: unknown,
+  path: string
+): VoxelPathHeatCellView {
+  const entry = object(value, path);
+  return {
+    bx: number(entry["bx"], `${path}.bx`),
+    by: number(entry["by"], `${path}.by`),
+    bz: number(entry["bz"], `${path}.bz`),
+    x: number(entry["x"], `${path}.x`),
+    y: number(entry["y"], `${path}.y`),
+    z: number(entry["z"], `${path}.z`),
+    outMask: number(entry["outMask"], `${path}.outMask`),
+    hits: number(entry["hits"], `${path}.hits`),
+    lastVisitedAt: number(entry["lastVisitedAt"], `${path}.lastVisitedAt`),
+    flags: number(entry["flags"], `${path}.flags`),
   };
 }
 
@@ -2915,6 +3113,15 @@ export function parseVoxelRegionData(value: unknown): VoxelRegionDataView {
       "voxelRegion.markers",
       parseVoxelFactMarker
     ),
+    ...(entry["pathHeatmap"] === undefined
+      ? {}
+      : {
+          pathHeatmap: parseArray(
+            entry["pathHeatmap"],
+            "voxelRegion.pathHeatmap",
+            parseVoxelPathHeatCell
+          ),
+        }),
     stats: {
       sections: number(stats["sections"], "voxelRegion.stats.sections"),
       observedCells: number(

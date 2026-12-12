@@ -41,11 +41,14 @@ import {
   SKILL_IR_FORMAT,
   type SkillCondition,
   type SkillIrDocument,
+  type SkillIrLimits,
+  type SkillIrNode,
   type SkillValueExpression,
 } from "@ludensagent/capabilities/ir/types";
 import { parseSkillIr } from "@ludensagent/capabilities/ir/parser";
 import {
   readContractDefinition,
+  readSkillDataSchema,
   type ContractDefinition,
   type SkillDataSchema,
 } from "@ludensagent/capabilities/validation/contracts";
@@ -140,6 +143,16 @@ export interface SkillResolver {
     plan: SequencePlan,
     env: TrustedResolveEnvironment,
   ): Promise<ResolveResult>;
+
+  /**
+   * Resolve a standalone L6.3 IR program (such as a standing-order reflex) with
+   * explicit root input/output schemas and validated runtime inputs into one
+   * fixed execution description backed by a synthetic root node.
+   */
+  resolveIrProgram(
+    plan: IrProgramPlan,
+    env: TrustedResolveEnvironment,
+  ): Promise<ResolveResult>;
 }
 
 export interface SequenceStepPlan {
@@ -152,6 +165,19 @@ export interface SequenceStepPlan {
 export interface SequencePlan {
   readonly planId: string;
   readonly steps: readonly SequenceStepPlan[];
+}
+
+export interface IrProgramLimits extends SkillIrLimits {
+  readonly maxInputBytes?: number;
+}
+
+export interface IrProgramPlan {
+  readonly planId: string;
+  readonly document: SkillIrDocument;
+  readonly inputSchema: Extract<SkillDataSchema, { readonly type: "object" }>;
+  readonly inputs: Readonly<Record<string, unknown>>;
+  readonly outputSchema?: SkillDataSchema;
+  readonly limits?: IrProgramLimits;
 }
 
 export const MAX_SEQUENCE_STEPS = 16;
@@ -1147,6 +1173,282 @@ export function createSkillResolver(
           ir: parsed.document,
           closures,
           inputs: {},
+          environment: {
+            actualGameVersion,
+            environmentRevision: env.environmentRevision,
+            allowedNamespaces: env.allowedNamespaces,
+          },
+          authorization: env.authorization,
+          budgetRequest,
+          budgetGrant: env.budget,
+          maxDepth: parsed.maxDepth,
+          callSites: parsed.callSites,
+        }),
+      };
+    },
+
+    async resolveIrProgram(
+      planValue: IrProgramPlan,
+      envValue: TrustedResolveEnvironment,
+    ): Promise<ResolveResult> {
+      let env: TrustedResolveEnvironment;
+      try {
+        env = readEnvironment(envValue);
+      } catch (error) {
+        return failureResult(
+          "invalid",
+          "invalid_input",
+          null,
+          "environment",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      if (env.actualGameVersion === undefined) {
+        return failureResult(
+          "unknown",
+          "version_unknown",
+          null,
+          "environment.actualGameVersion",
+          "game-version compatibility is unknown (no trusted actual game version)",
+        );
+      }
+      const actualGameVersion = env.actualGameVersion;
+
+      const plan: unknown = planValue;
+      if (!isRecord(plan)) {
+        return failureResult("invalid", "invalid_input", null, "plan", "must be an object");
+      }
+      const planId = plan.planId;
+      if (typeof planId !== "string" || !SEQUENCE_PLAN_ID_PATTERN.test(planId)) {
+        return failureResult(
+          "invalid",
+          "invalid_input",
+          null,
+          "plan.planId",
+          "must be 1-64 chars of letters, digits, dot, underscore or dash",
+        );
+      }
+      if (!isRecord(plan.document)) {
+        return failureResult("invalid", "invalid_input", null, "plan.document", "must be an object");
+      }
+      let inputSchema: SkillDataSchema;
+      let outputSchema: SkillDataSchema;
+      try {
+        inputSchema = readSkillDataSchema(plan.inputSchema, "plan.inputSchema");
+        if (inputSchema.type !== "object") {
+          throw failure("invalid_input", "plan.inputSchema", "must be an object schema");
+        }
+        outputSchema =
+          plan.outputSchema === undefined
+            ? { type: "object", fields: {}, additional: true }
+            : readSkillDataSchema(plan.outputSchema, "plan.outputSchema");
+      } catch (error) {
+        const diagnosed =
+          error instanceof SkillValidationFailure
+            ? error
+            : new SkillValidationFailure(
+                "invalid_input",
+                "plan.inputSchema",
+                error instanceof Error ? error.message : String(error),
+              );
+        return {
+          status: "invalid",
+          code: diagnosed.code,
+          root: null,
+          diagnostics: [diagnosed.diagnostic()],
+        };
+      }
+
+      let rawLimits: Record<string, unknown> | undefined;
+      if (plan.limits !== undefined) {
+        if (!isRecord(plan.limits)) {
+          return failureResult("invalid", "invalid_input", null, "plan.limits", "must be an object");
+        }
+        rawLimits = plan.limits;
+      }
+      const rawMaxBytes = rawLimits?.maxInputBytes;
+      const effectiveMaxInputBytes =
+        typeof rawMaxBytes === "number" &&
+        Number.isSafeInteger(rawMaxBytes) &&
+        rawMaxBytes > 0
+          ? Math.min(rawMaxBytes, maxInputBytes)
+          : maxInputBytes;
+      const irParseLimits: SkillIrLimits | undefined =
+        rawLimits === undefined
+          ? undefined
+          : (() => {
+              const { maxInputBytes: _ignored, ...rest } = rawLimits;
+              return rest as SkillIrLimits;
+            })();
+      let serializedIr: string;
+      try {
+        serializedIr = JSON.stringify(plan.document);
+      } catch (error) {
+        return failureResult(
+          "invalid",
+          "invalid_ir",
+          null,
+          "plan.document",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      if (Buffer.byteLength(serializedIr, "utf8") > effectiveMaxInputBytes) {
+        return failureResult(
+          "invalid",
+          "resolver_limit_exceeded",
+          null,
+          "plan.document",
+          "IR document exceeds the byte limit",
+        );
+      }
+      const parsed = parseSkillIr(serializedIr, irParseLimits);
+      if (!parsed.ok) {
+        return {
+          status: "invalid",
+          code: parsed.diagnostics[0]!.code,
+          root: null,
+          diagnostics: parsed.diagnostics,
+        };
+      }
+
+      const targets: SkillRef[] = [];
+      const seenTargets = new Set<string>();
+      const collectTargets = (node: SkillIrNode): number => {
+        switch (node.type) {
+          case "call": {
+            const key = skillRefKey(node.target);
+            if (!seenTargets.has(key)) {
+              seenTargets.add(key);
+              targets.push(node.target);
+            }
+            return 0;
+          }
+          case "sequence":
+            return node.steps.reduce((sum, step) => sum + collectTargets(step), 0);
+          case "if":
+            return (
+              collectTargets(node.then) +
+              (node.else === undefined ? 0 : collectTargets(node.else)) +
+              (node.unknown === undefined ? 0 : collectTargets(node.unknown))
+            );
+          case "foreach":
+            return node.maxItems + collectTargets(node.body);
+          case "repeat":
+            return node.maxIterations + collectTargets(node.body);
+        }
+      };
+      const irLoopIterations = collectTargets(parsed.document.root);
+      if (targets.length === 0) {
+        return failureResult(
+          "invalid",
+          "invalid_ir",
+          null,
+          "plan.document.root",
+          "IR program must contain at least one call target",
+        );
+      }
+
+      const closures: Extract<SkillClosureResult, { status: "valid" }>[] = [];
+      const callContracts = new Map<string, SkillCallContract>();
+      for (const target of targets) {
+        const closure = await buildSkillClosure(target, {
+          reader,
+          contractResolver: options.contractResolver,
+          limits: closureLimits,
+        });
+        if (closure.status !== "valid") {
+          return skillClosureFailure(closure, target);
+        }
+        const envFailure = closureEnvironmentFailure(closure, env);
+        if (envFailure !== undefined) {
+          return envFailure;
+        }
+        const rootNode = closure.nodes.find(
+          (node) => skillRefKey(node.ref) === skillRefKey(target),
+        )!;
+        closures.push(closure);
+        callContracts.set(skillRefKey(target), {
+          input: rootNode.analysis.inputContract,
+          output: rootNode.analysis.outputContract,
+        });
+      }
+
+      try {
+        validateIrDocument({
+          document: parsed.document,
+          input: inputSchema,
+          output: outputSchema,
+          callContracts,
+        });
+      } catch (error) {
+        const diagnosed =
+          error instanceof SkillValidationFailure
+            ? error
+            : new SkillValidationFailure(
+                "invalid_ir",
+                "ir",
+                error instanceof Error ? error.message : String(error),
+              );
+        return {
+          status: "invalid",
+          code: diagnosed.code,
+          root: targets[0]!,
+          diagnostics: [diagnosed.diagnostic()],
+        };
+      }
+
+      let inputs: unknown;
+      try {
+        const clone = cloneJsonValue(
+          plan.inputs,
+          "inputs",
+          0,
+          { nodes: 0 },
+          new Set<object>(),
+        );
+        if (Buffer.byteLength(JSON.stringify(clone), "utf8") > effectiveMaxInputBytes) {
+          throw failure("resolver_limit_exceeded", "inputs", "input exceeds the byte limit");
+        }
+        validateDataValue(inputSchema, clone, "inputs");
+        inputs = deepFreeze(clone);
+      } catch (error) {
+        const diagnosed =
+          error instanceof SkillValidationFailure
+            ? error
+            : new SkillValidationFailure(
+                "contract_mismatch",
+                "inputs",
+                error instanceof Error ? error.message : String(error),
+              );
+        return {
+          status: "invalid",
+          code: diagnosed.code,
+          root: targets[0]!,
+          diagnostics: [diagnosed.diagnostic()],
+        };
+      }
+
+      const requests = closures.map((entry) => computeStaticBudgetRequest(entry.nodes));
+      const budgetRequest = {
+        closureNodes: requests.reduce((sum, entry) => sum + entry.closureNodes, 0) + 1,
+        maxDepth: Math.max(1, parsed.maxDepth, ...requests.map((entry) => entry.maxDepth)),
+        maxCalls: requests.reduce((sum, entry) => sum + entry.maxCalls, 0) + parsed.callSites,
+        maxLoopIterations:
+          requests.reduce((sum, entry) => sum + entry.maxLoopIterations, 0) + irLoopIterations,
+        runtimeEnforcementRequired: true,
+      };
+      const exceeded = exceededBudget(budgetRequest, env.budget);
+      if (exceeded) {
+        return failureResult("denied", "budget_exceeded", targets[0]!, "budget", exceeded);
+      }
+
+      return {
+        status: "resolved",
+        description: buildSequenceFixedDescription({
+          planId,
+          ir: parsed.document,
+          closures,
+          inputs,
           environment: {
             actualGameVersion,
             environmentRevision: env.environmentRevision,

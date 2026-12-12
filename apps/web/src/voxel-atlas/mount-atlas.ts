@@ -15,6 +15,12 @@ import { createHeightSlider, type HeightRange } from "./height-slider";
 import { factIconImage, hydrateIcons } from "./icons";
 import { createNavigationPanel } from "./navigation-panel";
 import {
+  buildPathHeatEdges,
+  CORRIDOR_FLAG_DOORWAY,
+  countOutgoingCorridorDirections,
+  filterVisiblePathHeatCells,
+} from "./path-heatmap";
+import {
   DEFAULT_REGION_LIMIT_PRESET,
   REGION_LIMITS,
   type RegionLimitPreset,
@@ -64,6 +70,7 @@ function factName(type: FactMarker["type"]): string {
     case "portal": return tr("传送门", "Portal");
     case "place": return tr("记录点", "Place");
     case "anchor": return tr("工作区锚点", "Workspace Anchor");
+    case "entity": return tr("实体", "Entity");
   }
 }
 
@@ -149,8 +156,14 @@ export function mountVoxelAtlas(
               <label><input type="checkbox" data-role="layer-portals" checked /><i class="va-fact-icon" data-icon="portal" aria-hidden="true"></i>${tr("传送门", "Portals")}</label>
               <label><input type="checkbox" data-role="layer-places" checked /><i class="va-fact-icon" data-icon="place" aria-hidden="true"></i>${tr("记录点", "Places")}</label>
               <label><input type="checkbox" data-role="layer-anchors" checked /><i class="va-fact-icon" data-icon="anchor" aria-hidden="true"></i>${tr("工作区锚点", "Workspace Anchors")}</label>
+              <label><input type="checkbox" data-role="layer-entities" checked /><i class="va-fact-icon" data-icon="entity" aria-hidden="true"></i>${tr("实体", "Entities")}</label>
               <label><input type="checkbox" data-role="layer-air" /><i class="va-fact-icon" data-icon="air" aria-hidden="true"></i>${tr("已观测空气", "Observed Air")}</label>
               <label><input type="checkbox" data-role="layer-gone" /><i class="va-fact-icon" data-icon="gone" aria-hidden="true"></i>${tr("已消失 / 撤销", "Gone / Revoked")}</label>
+              <label><input type="checkbox" data-role="layer-heatmap" /><i class="va-fact-icon" data-icon="heatmap" aria-hidden="true"></i>${tr("路径热力图", "Path Heatmap")}</label>
+            </div>
+            <div class="va-heatmap-legend" data-role="heatmap-legend" hidden>
+              <div class="va-heatmap-gradient" aria-hidden="true"><span>${tr("冷", "Cool")}</span><span>${tr("热", "Hot")}</span></div>
+              <p class="va-heatmap-legend-count va-mono" data-role="heatmap-legend-count">${tr("当前选区暂无路径热度数据", "No path heatmap data in current region")}</p>
             </div>
             <div class="va-section-heading"><h2>${tr("本区记录", "Region Fact Markers")}</h2><span data-role="facts-count" class="va-mono">0</span></div>
             <div data-role="facts-list" class="va-facts-list"><p class="va-muted">${tr("加载区域后显示资源、容器和地点。", "Load a region to view resources, containers, and places.")}</p></div>
@@ -174,6 +187,7 @@ export function mountVoxelAtlas(
           </section>
         </div>
         <div class="va-view-actions">
+          <button type="button" data-role="toggle-voxels" class="va-button va-dark" aria-pressed="false" disabled title="${tr("隐藏体素方块，便于查看热点区域和路网", "Hide voxel blocks to inspect hotspots and corridors")}">${tr("隐藏体素", "Hide Voxels")}</button>
           <button type="button" data-role="fit-view" class="va-button va-dark" disabled>${tr("居中", "Center")}</button>
           <button type="button" data-role="top-view" class="va-button va-dark" disabled>${tr("俯视", "Top View")}</button>
         </div>
@@ -226,6 +240,7 @@ export function mountVoxelAtlas(
   const emptyView = el("empty-view");
   const busyOverlay = el("region-busy");
   const dropOverlay = el("drop-overlay");
+  const toggleVoxelsButton = el<HTMLButtonElement>("toggle-voxels");
   const fitButton = el<HTMLButtonElement>("fit-view");
   const topButton = el<HTMLButtonElement>("top-view");
 
@@ -234,10 +249,14 @@ export function mountVoxelAtlas(
     showContainers: el<HTMLInputElement>("layer-containers"),
     showPortals: el<HTMLInputElement>("layer-portals"),
     showPlaces: el<HTMLInputElement>("layer-places"),
+    showEntities: el<HTMLInputElement>("layer-entities"),
     showAnchors: el<HTMLInputElement>("layer-anchors"),
     showAir: el<HTMLInputElement>("layer-air"),
     showGone: el<HTMLInputElement>("layer-gone"),
+    showPathHeatmap: el<HTMLInputElement>("layer-heatmap"),
   };
+  const heatmapLegend = el("heatmap-legend");
+  const heatmapLegendCount = el("heatmap-legend-count");
 
   const panelNames = ["directory", "facts", "navigation", "observation"] as const;
   type PanelName = (typeof panelNames)[number];
@@ -258,6 +277,7 @@ export function mountVoxelAtlas(
   let boxSelected = false;
   let loaded: RegionData | null = null;
   let renderHeightRange: HeightRange | null = null;
+  let showVoxels = true;
   let fileBusy = false;
   let regionBusy = false;
   let generation = 0;
@@ -359,6 +379,7 @@ export function mountVoxelAtlas(
     scene?.setHeightRange(range);
     updateLoadedBoundsLabel();
     renderFacts();
+    renderHeatmapLegend();
   });
 
   for (const item of panels) {
@@ -411,6 +432,7 @@ export function mountVoxelAtlas(
     for (const input of [xInput, zInput, radiusInput, minYInput, maxYInput]) {
       input.disabled = fileBusy || !scope;
     }
+    toggleVoxelsButton.disabled = !loaded;
     fitButton.disabled = !loaded;
     topButton.disabled = !loaded;
     busyOverlay.hidden = !regionBusy;
@@ -453,6 +475,7 @@ export function mountVoxelAtlas(
     regionStatsEl.innerHTML = `<span><b>—</b> ${tr("体素格", "Voxels")}</span><span><b>—</b> ${tr("非空气", "Solid")}</span><span><b>—</b> ${tr("记录点", "Markers")}</span><span class="va-stat-note">${tr("未知位置不会补成空气或方块", "Unknown positions are never filled as air or blocks")}</span>`;
     showSelection(null);
     renderFacts();
+    renderHeatmapLegend();
     updateAvailability();
   }
 
@@ -718,6 +741,7 @@ export function mountVoxelAtlas(
       );
       regionStatsEl.append(note);
       renderFacts();
+      renderHeatmapLegend();
       showSelection(null);
       setPanel("directory", false);
       statusEl.textContent =
@@ -751,6 +775,7 @@ export function mountVoxelAtlas(
       container: layerInputs.showContainers,
       portal: layerInputs.showPortals,
       place: layerInputs.showPlaces,
+      entity: layerInputs.showEntities,
       anchor: layerInputs.showAnchors,
     }[fact.type].checked;
   }
@@ -795,6 +820,23 @@ export function mountVoxelAtlas(
       );
       factsListEl.append(note);
     }
+  }
+
+  function renderHeatmapLegend() {
+    const enabled = layerInputs.showPathHeatmap.checked;
+    heatmapLegend.hidden = !enabled;
+    if (!enabled) return;
+    const visible = filterVisiblePathHeatCells(
+      loaded?.pathHeatmap ?? [],
+      renderHeightRange
+    );
+    heatmapLegendCount.textContent =
+      visible.length === 0
+        ? tr("当前选区暂无路径热度数据", "No path heatmap data in current region")
+        : tr(
+            `${num(visible.length)} 个热点格 · ${num(buildPathHeatEdges(visible).length)} 条走廊连线`,
+            `${num(visible.length)} hotspot cells · ${num(buildPathHeatEdges(visible).length)} corridor links`
+          );
   }
 
   function showSelection(selection: ViewerSelection) {
@@ -844,6 +886,34 @@ export function mountVoxelAtlas(
       const note = document.createElement("p");
       note.className = "va-detail-note";
       note.textContent = tr("显示最后保存的观测，不等于当前世界状态或已验证可通行。", "Shows the last saved observation; does not guarantee current world state or verified passability.");
+      inspectorContentEl.append(note);
+    } else if (selection.type === "heat") {
+      const cell = selection.cell;
+      inspectorTitleEl.textContent = tr(`路径热点 (${cell.x}, ${cell.y}, ${cell.z})`, `Path Hotspot (${cell.x}, ${cell.y}, ${cell.z})`);
+      row(tr("落脚坐标 X / Y / Z", "Standable Coords X / Y / Z"), `${cell.x} / ${cell.y} / ${cell.z}`);
+      row(tr("走廊桶 bx / by / bz", "Corridor Bucket bx / by / bz"), `${cell.bx} / ${cell.by} / ${cell.bz}`);
+      row(tr("累计通行次数", "Total Traversals"), cell.hits);
+      row(tr("最近经过", "Last Visited"), timestamp(cell.lastVisitedAt));
+      row(
+        tr("走廊出边数", "Outgoing Directions"),
+        tr(
+          `${countOutgoingCorridorDirections(cell.outMask)} 方向 (0x${cell.outMask.toString(16)})`,
+          `${countOutgoingCorridorDirections(cell.outMask)} dirs (0x${cell.outMask.toString(16)})`
+        )
+      );
+      row(
+        tr("通道标记", "Passage Flag"),
+        (cell.flags & CORRIDOR_FLAG_DOORWAY) !== 0
+          ? tr("门/栅栏通道", "Door / Gate Passage")
+          : tr("普通通道", "Standard Passage")
+      );
+      inspectorContentEl.append(data);
+      const note = document.createElement("p");
+      note.className = "va-detail-note";
+      note.textContent = tr(
+        "来自走廊晶格的实测通行记录，仅反映历史热度，不代表当前时刻一定畅通。",
+        "Measured traversal history from the corridor lattice; reflects historical traffic only and does not guarantee current passability."
+      );
       inspectorContentEl.append(note);
     } else {
       const fact = selection.fact;
@@ -906,6 +976,28 @@ export function mountVoxelAtlas(
           typeof fact.data.note === "string" ? fact.data.note : tr("无", "None")
         );
       }
+      if (fact.type === "entity") {
+        const entityHost =
+          hostData !== null && typeof hostData === "object" && !Array.isArray(hostData)
+            ? hostData
+            : null;
+        const entityUuid =
+          entityHost !== null &&
+          "uuid" in entityHost &&
+          typeof entityHost.uuid === "string" &&
+          entityHost.uuid.length > 0
+            ? entityHost.uuid
+            : tr("未记录", "Not recorded");
+        row(tr("实体 UUID", "Entity UUID"), entityUuid);
+        if (
+          entityHost !== null &&
+          "note" in entityHost &&
+          typeof entityHost.note === "string" &&
+          entityHost.note.length > 0
+        ) {
+          row(tr("备注", "Note"), entityHost.note);
+        }
+      }
       if (fact.type === "container") {
         row(
           tr("容器身份", "Container Ref"),
@@ -928,9 +1020,11 @@ export function mountVoxelAtlas(
             ? tr("仅表示保存的传送门端点，不推断连接、目的地或返程有效性。", "Saved portal endpoint only; does not infer link, destination, or return validity.")
             : fact.type === "anchor"
               ? tr("此标记来自 Agent 记录的工作区锚点，坐标可以是尚未探索或仅估算的位置，不代表当前可达或已验证。", "Workspace anchor recorded by the Agent; coordinates may be unexplored or estimated and are not guaranteed reachable or verified.")
-              : fact.locationKind === "area"
-                ? tr("区域中心用于定位，不能视为精确交互位置。", "Area center is for orientation and should not be treated as an exact interaction point.")
-                : tr("事实点保留原始观测时间，不证明当前仍存在或可到达。", "Fact marker retains its original observation time and does not prove current existence or reachability.");
+              : fact.type === "entity"
+                ? tr("记录的移动实体最后观测位置，到达后需现场核实其当前位置。", "Last observed position of a mobile entity; verify its current position upon arrival.")
+                : fact.locationKind === "area"
+                  ? tr("区域中心用于定位，不能视为精确交互位置。", "Area center is for orientation and should not be treated as an exact interaction point.")
+                  : tr("事实点保留原始观测时间，不证明当前仍存在或可到达。", "Fact marker retains its original observation time and does not prove current existence or reachability.");
       inspectorContentEl.append(note);
       const raw = document.createElement("details");
       const title = document.createElement("summary");
@@ -1064,20 +1158,44 @@ export function mountVoxelAtlas(
   clearButton.addEventListener("click", () => {
     void clearAll();
   });
-  for (const input of Object.values(layerInputs)) {
-    input.addEventListener("change", () => {
-      scene?.setOptions({
-        showAir: layerInputs.showAir.checked,
-        showResources: layerInputs.showResources.checked,
-        showContainers: layerInputs.showContainers.checked,
-        showPortals: layerInputs.showPortals.checked,
-        showPlaces: layerInputs.showPlaces.checked,
-        showAnchors: layerInputs.showAnchors.checked,
-        showGone: layerInputs.showGone.checked,
-      });
-      renderFacts();
+  function syncVoxelsButton() {
+    const hidden = !showVoxels;
+    toggleVoxelsButton.setAttribute("aria-pressed", String(hidden));
+    toggleVoxelsButton.textContent = hidden
+      ? tr("显示体素", "Show Voxels")
+      : tr("隐藏体素", "Hide Voxels");
+    toggleVoxelsButton.title = hidden
+      ? tr("显示体素方块", "Show voxel blocks")
+      : tr("隐藏体素方块，便于查看热点区域和路网", "Hide voxel blocks to inspect hotspots and corridors");
+  }
+
+  function syncSceneOptions() {
+    scene?.setOptions({
+      showVoxels,
+      showAir: layerInputs.showAir.checked,
+      showResources: layerInputs.showResources.checked,
+      showContainers: layerInputs.showContainers.checked,
+      showPortals: layerInputs.showPortals.checked,
+      showPlaces: layerInputs.showPlaces.checked,
+      showEntities: layerInputs.showEntities.checked,
+      showAnchors: layerInputs.showAnchors.checked,
+      showGone: layerInputs.showGone.checked,
+      showPathHeatmap: layerInputs.showPathHeatmap.checked,
     });
   }
+
+  for (const input of Object.values(layerInputs)) {
+    input.addEventListener("change", () => {
+      syncSceneOptions();
+      renderFacts();
+      renderHeatmapLegend();
+    });
+  }
+  toggleVoxelsButton.addEventListener("click", () => {
+    showVoxels = !showVoxels;
+    syncVoxelsButton();
+    syncSceneOptions();
+  });
   fitButton.addEventListener("click", () => scene?.fit());
   topButton.addEventListener("click", () => scene?.top());
 
@@ -1109,6 +1227,7 @@ export function mountVoxelAtlas(
   root.addEventListener("dragover", onDragOver);
   root.addEventListener("drop", onDrop);
 
+  renderHeatmapLegend();
   updateAvailability();
 
   return {

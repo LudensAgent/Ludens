@@ -1,17 +1,32 @@
+import entityAtlasManifest from "./mc-entity-icons.json";
+import entityAtlasUrl from "./mc-entity-icons.webp";
+import resourceAtlasManifest from "./mc-resource-icons.json";
+import resourceAtlasUrl from "./mc-resource-icons.webp";
 import type { FactMarker } from "./types";
 
-/** Pixel-art stand-ins for recorded facts, drawn in the Minecraft icon style. */
+/** Pixel-art stand-ins for recorded facts, with Minecraft block & entity icons for mapped entries. */
 export type IconKind =
   | "resource"
   | "container"
   | "portal"
   | "place"
   | "anchor"
+  | "entity"
   | "air"
   | "gone"
-  | "redstone";
+  | "redstone"
+  | "heatmap";
 
 export type FactVisual = { key: string; canvas: HTMLCanvasElement };
+
+type SpriteSheetManifest = {
+  readonly cellSize: number;
+  readonly columns: number;
+  readonly icons: Readonly<Record<string, number>>;
+};
+
+const RESOURCE_ATLAS = resourceAtlasManifest as SpriteSheetManifest;
+const ENTITY_ATLAS = entityAtlasManifest as SpriteSheetManifest;
 
 const ICON_SIZE = 16;
 const ICON_SCALE = 4;
@@ -28,9 +43,11 @@ const ICON_KINDS: readonly IconKind[] = [
   "portal",
   "place",
   "anchor",
+  "entity",
   "air",
   "gone",
   "redstone",
+  "heatmap",
 ];
 
 const isIconKind = (value: string): value is IconKind =>
@@ -225,16 +242,168 @@ const REDSTONE: Sprite = {
   palette: { r: "#d9392b", R: "#8f1c14" },
 };
 
+const HEATMAP: Sprite = {
+  rows: [
+    "................",
+    "..........rr....",
+    ".........roor...",
+    "........oo......",
+    ".......oyy......",
+    "......yy........",
+    ".....yg.........",
+    "....gg..........",
+    "...gg...........",
+    "...cg...........",
+    "..cc............",
+    "..c.............",
+    ".bc.............",
+    ".b..............",
+    "................",
+    "................",
+  ],
+  palette: {
+    b: "#0ea5e9",
+    c: "#38bdf8",
+    g: "#22c55e",
+    y: "#f59e0b",
+    o: "#f97316",
+    r: "#ef4444",
+  },
+};
+
+const ENTITY_ROWS: readonly string[] = [
+  "................",
+  "................",
+  "....oo....oo....",
+  "...oEEo..oEEo...",
+  "...oEEooooEEo...",
+  "..oEEEEEEEEEEo..",
+  "..oEEhEEEEhEEo..",
+  "..oEEwKbbKwEEo..",
+  "..oEEwKbbKwEEo..",
+  "..oEEEEEEEEEEo..",
+  "..oEEEEmmEEEEo..",
+  "...oEEmmmmEEo...",
+  "....oEEEEEEo....",
+  ".....oooooo.....",
+  "................",
+  "................",
+];
+
+function entitySprite(primary: string, highlight: string, muzzle: string): Sprite {
+  return {
+    rows: ENTITY_ROWS,
+    palette: {
+      o: "#0f241c",
+      E: primary,
+      h: highlight,
+      w: "#f8fafc",
+      K: "#111827",
+      b: highlight,
+      m: muzzle,
+    },
+  };
+}
+
+const ENTITY: Sprite = entitySprite("#10b981", "#6ee7b7", "#047857");
+
+const ENTITY_PALETTES: readonly (readonly [RegExp, readonly [string, string, string]])[] = [
+  [/villager/, ["#10b981", "#6ee7b7", "#92400e"]],
+  [/iron_golem/, ["#cbd5e1", "#f1f5f9", "#64748b"]],
+  [/pig/, ["#f472b6", "#fbcfe8", "#db2777"]],
+  [/sheep/, ["#e2e8f0", "#ffffff", "#94a3b8"]],
+  [/cow|mooshroom|horse|donkey|mule|camel/, ["#a16207", "#d97706", "#713f12"]],
+  [/chicken|bee/, ["#eab308", "#fef08a", "#d97706"]],
+  [/fox|wolf|cat|llama|goat|rabbit/, ["#f97316", "#fed7aa", "#c2410c"]],
+];
+
+const ENTITY_ALIASES: Readonly<Record<string, string>> = {
+  mushroom_cow: "mooshroom",
+  snowman: "snow_golem",
+  zombie_pigman: "zombified_piglin",
+  villager_golem: "iron_golem",
+  enderdragon: "ender_dragon",
+};
+
+/** Normalizes an entity label or kind into a bare Minecraft entity icon key. */
+export function normalizeEntityIconId(raw: string): string {
+  const withoutNamespace = raw.trim().replace(/^minecraft:/i, "");
+  // Strip parenthetical annotations such as "villager (librarian)" or "[tag]".
+  const withoutNotes = withoutNamespace.split(/[([（]/, 1)[0] ?? withoutNamespace;
+  const normalized = withoutNotes
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  if (!normalized) return "";
+  if (normalized in ENTITY_ALIASES) return ENTITY_ALIASES[normalized]!;
+  if (normalized.endsWith("_chest_boat")) return "chest_boat";
+  if (normalized.endsWith("_boat") || normalized.endsWith("_raft")) {
+    return normalized.includes("chest") ? "chest_boat" : "boat";
+  }
+  return normalized;
+}
+
+/** Resolves an entity fact marker to its sprite-sheet entry, or null when unmapped. */
+export function resolveEntityIcon(
+  fact: Pick<FactMarker, "label" | "kind">
+): { readonly entityId: string; readonly index: number } | null {
+  for (const candidate of [fact.label, fact.kind]) {
+    const entityId = normalizeEntityIconId(candidate);
+    if (!entityId) continue;
+    const index = ENTITY_ATLAS.icons[entityId];
+    if (typeof index === "number") {
+      return { entityId, index };
+    }
+  }
+  return null;
+}
+
+function entityFallbackCanvas(fact: Pick<FactMarker, "label">): HTMLCanvasElement {
+  const label = fact.label.trim().toLowerCase();
+  for (const [pattern, [primary, highlight, muzzle]] of ENTITY_PALETTES) {
+    if (pattern.test(label)) {
+      const key = `entity:fallback:${pattern.source}`;
+      return cachedCanvas(key, () => paintSprite(entitySprite(primary, highlight, muzzle)));
+    }
+  }
+  return cachedCanvas("entity:fallback:default", () => paintSprite(ENTITY));
+}
+
+function entityVisualFor(fact: Pick<FactMarker, "label" | "kind">): FactVisual {
+  const matched = resolveEntityIcon(fact);
+  if (matched !== null) {
+    const key = `entity:mc:${matched.entityId}`;
+    return {
+      key,
+      canvas: entitySheet.createCanvas(key, matched.index, () =>
+        entityFallbackCanvas(fact)
+      ),
+    };
+  }
+  const label = fact.label.trim().toLowerCase();
+  for (const [pattern] of ENTITY_PALETTES) {
+    if (pattern.test(label)) {
+      return {
+        key: `entity:fallback:${pattern.source}`,
+        canvas: entityFallbackCanvas(fact),
+      };
+    }
+  }
+  return { key: "entity:fallback:default", canvas: entityFallbackCanvas(fact) };
+}
+
 const SPRITES: Record<
-  "container" | "portal" | "place" | "anchor" | "air" | "redstone",
+  "container" | "portal" | "place" | "anchor" | "entity" | "air" | "redstone" | "heatmap",
   Sprite
 > = {
   container: CHEST,
   portal: PORTAL,
   place: MAP,
   anchor: ANCHOR,
+  entity: ENTITY,
   air: GLASS,
   redstone: REDSTONE,
+  heatmap: HEATMAP,
 };
 
 /** Accent colors for an ore block, matched loosely against the recorded label. */
@@ -359,6 +528,156 @@ function paintBarrier(): HTMLCanvasElement {
 
 const canvasCache = new Map<string, HTMLCanvasElement>();
 const urlCache = new Map<string, string>();
+const iconUpdateListeners = new Set<() => void>();
+
+type AtlasState = "idle" | "loading" | "loaded" | "failed";
+
+type SpriteSheetLoader = {
+  createCanvas: (
+    key: string,
+    index: number,
+    createFallback: () => HTMLCanvasElement
+  ) => HTMLCanvasElement;
+  trackPendingImage: (img: HTMLImageElement, visual: FactVisual) => void;
+};
+
+function createSpriteSheetLoader(
+  manifest: SpriteSheetManifest,
+  url: string
+): SpriteSheetLoader {
+  const cellSize = manifest.cellSize;
+  const columns = manifest.columns;
+  let state: AtlasState = "idle";
+  let sheetImage: HTMLImageElement | null = null;
+  const pendingCanvases = new Map<
+    string,
+    { readonly canvas: HTMLCanvasElement; readonly index: number }
+  >();
+  const pendingImages = new Set<{
+    readonly img: HTMLImageElement;
+    readonly visual: FactVisual;
+  }>();
+
+  function paintCell(
+    canvas: HTMLCanvasElement,
+    source: HTMLImageElement,
+    index: number
+  ): void {
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    const col = index % columns;
+    const row = Math.floor(index / columns);
+    context.imageSmoothingEnabled = false;
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(
+      source,
+      col * cellSize,
+      row * cellSize,
+      cellSize,
+      cellSize,
+      0,
+      0,
+      canvas.width,
+      canvas.height
+    );
+  }
+
+  function ensureLoaded(): void {
+    if (state !== "idle" || typeof Image !== "function") return;
+    state = "loading";
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => {
+      sheetImage = img;
+      state = "loaded";
+      pendingCanvases.forEach(({ canvas, index }, key) => {
+        paintCell(canvas, img, index);
+        urlCache.delete(key);
+      });
+      pendingCanvases.clear();
+      pendingImages.forEach(({ img: element, visual }) => {
+        element.src = dataUrl(visual);
+      });
+      pendingImages.clear();
+      iconUpdateListeners.forEach((listener) => listener());
+    };
+    img.onerror = () => {
+      state = "failed";
+      pendingCanvases.clear();
+      pendingImages.clear();
+    };
+    img.src = url;
+  }
+
+  return {
+    createCanvas(key, index, createFallback) {
+      return cachedCanvas(key, () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = cellSize;
+        canvas.height = cellSize;
+        if (state === "loaded" && sheetImage) {
+          paintCell(canvas, sheetImage, index);
+          return canvas;
+        }
+        const fallback = createFallback();
+        const context = canvas.getContext("2d");
+        if (context) {
+          context.imageSmoothingEnabled = false;
+          context.drawImage(fallback, 0, 0, canvas.width, canvas.height);
+        }
+        if (state !== "failed") {
+          pendingCanvases.set(key, { canvas, index });
+          ensureLoaded();
+        }
+        return canvas;
+      });
+    },
+    trackPendingImage(img, visual) {
+      if (pendingCanvases.has(visual.key)) {
+        pendingImages.add({ img, visual });
+      }
+    },
+  };
+}
+
+const resourceSheet = createSpriteSheetLoader(RESOURCE_ATLAS, resourceAtlasUrl);
+const entitySheet = createSpriteSheetLoader(ENTITY_ATLAS, entityAtlasUrl);
+
+/** Normalizes a resource label or kind to a bare Minecraft block identifier. */
+export function normalizeResourceBlockId(raw: string): string {
+  const withoutNamespace = raw.trim().replace(/^minecraft:/i, "");
+  const withoutState = withoutNamespace.split("[", 1)[0] ?? withoutNamespace;
+  return withoutState
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+}
+
+/** Resolves a resource fact marker to its sprite-sheet entry, or null when unmapped. */
+export function resolveResourceBlockIcon(
+  fact: Pick<FactMarker, "label" | "kind">
+): { readonly blockId: string; readonly index: number } | null {
+  for (const candidate of [fact.label, fact.kind]) {
+    const blockId = normalizeResourceBlockId(candidate);
+    if (!blockId) continue;
+    const index = RESOURCE_ATLAS.icons[blockId];
+    if (typeof index === "number") {
+      return { blockId, index };
+    }
+  }
+  return null;
+}
+
+/**
+ * Subscribes to asynchronous resource/entity icon sheet completion so WebGL
+ * textures can refresh and trigger a re-render once authentic icons finish loading.
+ */
+export function onFactIconsUpdated(listener: () => void): () => void {
+  iconUpdateListeners.add(listener);
+  return () => {
+    iconUpdateListeners.delete(listener);
+  };
+}
 
 function cachedCanvas(
   key: string,
@@ -371,16 +690,41 @@ function cachedCanvas(
   return canvas;
 }
 
+function createAtlasResourceCanvas(
+  key: string,
+  index: number,
+  fallbackAccent: Rgb
+): HTMLCanvasElement {
+  return resourceSheet.createCanvas(key, index, () => paintOre(fallbackAccent));
+}
+
 function canvasForKind(kind: IconKind): HTMLCanvasElement {
   if (kind === "resource") {
+    const legendIndex = RESOURCE_ATLAS.icons["diamond_ore"];
+    if (typeof legendIndex === "number") {
+      return createAtlasResourceCanvas(
+        "resource:mc:diamond_ore",
+        legendIndex,
+        DEFAULT_ORE_ACCENT
+      );
+    }
     return cachedCanvas("resource:default", () => paintOre(DEFAULT_ORE_ACCENT));
+  }
+  if (kind === "entity") {
+    const legendIndex = ENTITY_ATLAS.icons["villager"];
+    if (typeof legendIndex === "number") {
+      return entitySheet.createCanvas("entity:mc:villager", legendIndex, () =>
+        paintSprite(ENTITY)
+      );
+    }
+    return cachedCanvas("entity:default", () => paintSprite(ENTITY));
   }
   if (kind === "gone") return cachedCanvas("gone", paintBarrier);
   const sprite = SPRITES[kind];
   return cachedCanvas(kind, () => paintSprite(sprite));
 }
 
-function materialFor(fact: FactMarker): { key: string; accent: Rgb } {
+function materialFor(fact: Pick<FactMarker, "label" | "kind">): { key: string; accent: Rgb } {
   const text = `${fact.label} ${fact.kind}`.toLowerCase();
   for (const [pattern, accent] of ORE_ACCENTS) {
     if (pattern.test(text)) return { key: pattern.source, accent };
@@ -390,11 +734,22 @@ function materialFor(fact: FactMarker): { key: string; accent: Rgb } {
 
 export function factVisual(fact: FactMarker): FactVisual {
   if (fact.type === "resource") {
+    const matched = resolveResourceBlockIcon(fact);
     const material = materialFor(fact);
+    if (matched !== null) {
+      const key = `resource:mc:${matched.blockId}`;
+      return {
+        key,
+        canvas: createAtlasResourceCanvas(key, matched.index, material.accent),
+      };
+    }
     return {
       key: `resource:${material.key}`,
       canvas: cachedCanvas(`resource:${material.key}`, () => paintOre(material.accent)),
     };
+  }
+  if (fact.type === "entity") {
+    return entityVisualFor(fact);
   }
   return { key: fact.type, canvas: canvasForKind(fact.type) };
 }
@@ -418,10 +773,12 @@ function image(visual: FactVisual): HTMLImageElement {
   img.alt = "";
   img.draggable = false;
   img.setAttribute("aria-hidden", "true");
+  resourceSheet.trackPendingImage(img, visual);
+  entitySheet.trackPendingImage(img, visual);
   return img;
 }
 
-/** Icon for one particular fact, including the material accent on resource ores. */
+/** Icon for one particular fact, using the in-game block or entity icon when mapped. */
 export function factIconImage(fact: FactMarker): HTMLImageElement {
   const img = image(factVisual(fact));
   img.className = "va-fact-icon";
@@ -430,7 +787,14 @@ export function factIconImage(fact: FactMarker): HTMLImageElement {
 
 /** Type-level icon used by the layer legend and the route panel. */
 export function iconImage(kind: IconKind): HTMLImageElement {
-  return image({ key: kind, canvas: canvasForKind(kind) });
+  const canvas = canvasForKind(kind);
+  const key =
+    kind === "resource" && typeof RESOURCE_ATLAS.icons["diamond_ore"] === "number"
+      ? "resource:mc:diamond_ore"
+      : kind === "entity" && typeof ENTITY_ATLAS.icons["villager"] === "number"
+        ? "entity:mc:villager"
+        : kind;
+  return image({ key, canvas });
 }
 
 /** Fills every `data-icon` slot inside the given root with its pixel icon. */

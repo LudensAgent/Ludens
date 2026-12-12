@@ -5,9 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
+import type { SkillIrDocument } from "@ludensagent/capabilities/ir/types";
 import type { GameSignal } from "@ludensagent/core/events";
 
 import {
+  MAX_ACTIVE_STANDING_ORDERS,
   REFLEX_TOOL_NAMES,
   ReflexError,
   createReflexEngine,
@@ -16,6 +18,8 @@ import {
   isAllowedSignalField,
   matchesOrder,
   resolveOrderInputs,
+  signalToIrInputs,
+  standingOrderSkillLabel,
   validateConditions,
   validateOrderInputs,
   type StandingOrder,
@@ -79,6 +83,7 @@ describe("reflex store", () => {
       await store.create(session, order(), "agent_tool");
       const [first] = await store.list(session);
       assert.ok(first);
+      assert.ok(first.inputs);
       Reflect.set(first.inputs, "target", "mutated by reader");
       const read = t.mock.method(fs, "readFile");
       syncBuiltinESMExports();
@@ -355,179 +360,101 @@ describe("reflex conditions", () => {
 });
 
 describe("reflex tools and engine", () => {
-  const entityBinding = { $event: "payload.entityId" };
-  for (const [label, inputs, checks, status] of [
-    ["missing a static target", { distance: 8 }, 1, "failed"],
-    ["valid static target", { target: "entity-1", tags: [null, "$event"] }, 1, "completed"],
-    ["event-bound target", { target: entityBinding }, 0, "completed"],
-    ["nested object binding", { options: { target: entityBinding } }, 0, "completed"],
-    ["nested array binding", { targets: ["entity-1", [entityBinding]] }, 0, "completed"],
-    ["binding at the nesting limit", { path: [[[[[entityBinding]]]]] }, 0, "completed"],
-    ["static object at the nesting limit", { target: "entity-1", path: [[[[[{}]]]]] }, 1, "completed"],
-    ["whole input record binding", { $event: "payload.inputs" }, 0, "completed"],
-  ] as const) {
-    it(`checks standing-order inputs before storing them: ${label}`, async () => {
-      await withDir(async (dataDir) => {
-        const store = createReflexStore({ dataDir });
-        let validationCalls = 0;
-        const [set] = createReflexTools({
-          store,
-          sessionKey: "session-1",
-          resolveSkill: () => SKILL,
-          async validateStaticInputs(skill, values) {
-            validationCalls++;
-            assert.deepEqual(skill, SKILL);
-            assert.deepEqual(values, inputs);
-            return typeof values.target === "string"
-              ? { ok: true }
-              : { ok: false, message: "target is required" };
-          },
-        });
-        const result = await set.handler(
-          { eventType: "entity.approached", conditions: [], skill: SKILL.skillId, inputs },
-          { signal: new AbortController().signal } as never
-        );
-        assert.equal(result.status, status);
-        assert.equal(validationCalls, checks);
-        const orders = await store.list("session-1");
-        assert.deepEqual(orders.map((entry) => entry.inputs), status === "completed" ? [inputs] : []);
-        if (status === "failed") {
-          assert.equal(result.metadata?.errorCode, "invalid_arguments");
-          assert.equal(
-            result.content,
-            `invalid static inputs for ${SKILL.skillId}: target is required (if a required input comes from the triggering event, bind it with { "$event": "payload.<field>" })`
-          );
-        }
-      });
-    });
+  const IR_SKILL = {
+    ...SKILL,
+    contentHash:
+      "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  };
+  const sampleIrProgram: SkillIrDocument = {
+    format: "ludens.skill-ir",
+    schemaVersion: 1,
+    root: {
+      type: "call",
+      callId: "step_1",
+      target: IR_SKILL,
+      inputs: {
+        target: { type: "ref", source: "input", path: ["payload", "direction"] },
+      },
+    },
+    outputs: {
+      ok: { type: "literal", value: true },
+    },
+  };
+
+  const sampleEventInputSchema = {
+    type: "object" as const,
+    fields: {
+      eventType: { type: "string" as const },
+      urgency: { type: "string" as const },
+      payload: {
+        type: "object" as const,
+        fields: {
+          direction: { type: "string" as const },
+        },
+        optional: [] as readonly string[],
+      },
+    },
+    optional: [] as readonly string[],
+  };
+
+  function irOrder(overrides: Partial<StandingOrder> = {}): StandingOrder {
+    return {
+      id: "order-ir-1",
+      eventType: "entity_entered",
+      conditions: [{ field: "urgency", op: "eq", value: "high" }],
+      program: sampleIrProgram,
+      eventInputSchema: sampleEventInputSchema,
+      summarySkills: ["grid.move_step"],
+      createdAt: 1_000,
+      expiresAt: 100_000,
+      maxTriggers: 5,
+      triggerCount: 0,
+      cooldownSeconds: 5,
+      note: "Step away when threat approaches",
+      ...overrides,
+    };
   }
 
-  it("reports a validator exception before storing the order", async () => {
+  it("exposes only reflex__clear and reflex__list (no reflex__set) and renders IR and legacy orders", async () => {
     await withDir(async (dataDir) => {
       const store = createReflexStore({ dataDir });
-      const [set] = createReflexTools({
-        store,
-        sessionKey: "session-1",
-        validateStaticInputs() { throw new Error("validation interrupted"); },
-      });
-      const result = await set.handler(
-        { eventType: "entity.approached", conditions: [], skill: SKILL, inputs: {} },
-        { signal: new AbortController().signal } as never
-      );
-      assert.equal(result.status, "failed");
-      assert.equal(result.metadata?.errorCode, "handler_error");
-      assert.match(result.content, /validation interrupted/);
-      assert.deepEqual(await store.list("session-1"), []);
-    });
-  });
-
-  it("publishes the event source, condition schema and input bindings for standing orders", async () => {
-    await withDir(async (dataDir) => {
-      const [set] = createReflexTools({
-        store: createReflexStore({ dataDir }),
-        sessionKey: "session-1",
-      });
-      assert.match(set.description, /event ingress without waiting for a model turn/);
-      assert.match(set.description, /expiry, cooldown, and maxTriggers.*never chains/);
-      assert.match(JSON.stringify(set.parameters.properties), /interruptActive[^]*preempt/i);
-      const wrongField = await set.handler({ eventType: "sample", conditions: [{ field: "payload.summary", op: "eq", value: "changed" }], skill: SKILL, inputs: {} }, { signal: new AbortController().signal } as never);
-      assert.equal(wrongField.status, "failed");
-      assert.match(wrongField.content, /top-level.*summary/i);
-      assert.partialDeepStrictEqual(set.parameters, {
-        properties: {
-          eventType: {
-            type: "string",
-            description:
-              "Exact game event type string observed in event signals (for example from trigger=game_event:<type>).",
-          },
-          conditions: {
-            type: "array",
-            maxItems: 8,
-            items: {
-              type: "object",
-              properties: {
-                field: { type: "string" },
-                op: { type: "string", enum: ["eq", "ne", "lt", "gt", "in", "exists"] },
-                value: {
-                  oneOf: [
-                    { type: "string" },
-                    { type: "number" },
-                    { type: "boolean" },
-                    { type: "array", items: { type: "string" } },
-                  ],
-                },
-              },
-              required: ["field", "op", "value"],
-            },
-          },
-            inputs: {
-            type: "object",
-            description:
-              'Skill inputs with static values or { "$event": "payload.<field>" } bindings resolved from the triggering event (skipped if the bound field is absent).',
-          },
-          expiresInSeconds: {
-            type: "integer",
-            minimum: 1,
-            maximum: 86_400,
-          },
-          maxTriggers: {
-            type: "integer",
-            minimum: 1,
-            maximum: 100,
-          },
-          cooldownSeconds: {
-            type: "integer",
-            minimum: 0,
-            maximum: 3_600,
-          },
-        },
-      });
-      const props = set.parameters.properties as Record<string, { description?: string }>;
-      assert.match(props.expiresInSeconds?.description ?? "", /wall-clock.*1[–-]86400.*default 3600.*86400s/i);
-      assert.match(props.maxTriggers?.description ?? "", /1[–-]100.*default 5.*rejected attempts do not spend.*100/i);
-      assert.match(props.cooldownSeconds?.description ?? "", /0[–-]3600.*default 5/i);
-    });
-  });
-
-  it("creates, lists and clears orders through the Agent tools", async () => {
-    await withDir(async (dataDir) => {
-      const store = createReflexStore({ dataDir });
-      let now = 10_000;
       const tools = createReflexTools({
         store,
         sessionKey: "session-1",
-        clock: () => now,
-        generateId: () => "order-x",
       });
-      const [set, clear, list] = tools;
-      assert.equal(set.name, REFLEX_TOOL_NAMES.set);
-      const created = await set.handler(
-        {
-          eventType: "entity_entered",
-          conditions: [{ field: "urgency", op: "eq", value: "high" }],
-          skill: SKILL,
-          inputs: { target: "east" },
-          expiresInSeconds: 60,
-          maxTriggers: 3,
-          cooldownSeconds: 0,
-        },
-        { signal: new AbortController().signal } as never
+      assert.deepEqual(
+        tools.map((tool) => tool.name),
+        [REFLEX_TOOL_NAMES.clear, REFLEX_TOOL_NAMES.list]
       );
-      assert.equal(created.status, "completed");
-      const orders = await store.list("session-1");
-      assert.equal(orders.length, 1);
-      assert.equal(orders[0].id, "order-x");
+      const [clear, list] = tools;
+      await store.create("session-1", order({ id: "order-legacy" }), "agent_tool");
+      await store.create("session-1", irOrder({ id: "order-ir" }), "agent_tool");
+
       const listed = await list.handler({}, {
         signal: new AbortController().signal,
       } as never);
-      assert.match(String(listed.content), /order-x/);
+      assert.equal(listed.status, "completed");
+      const parsed = JSON.parse(listed.content) as {
+        orders: Array<{ id: string; skillLabel?: string; summarySkills?: string[]; note?: string }>;
+      };
+      assert.equal(parsed.orders.length, 2);
+      assert.equal(parsed.orders[0]?.id, "order-legacy");
+      assert.equal(parsed.orders[0]?.skillLabel, "grid.move_step");
+      assert.equal(parsed.orders[1]?.id, "order-ir");
+      assert.equal(parsed.orders[1]?.skillLabel, "grid.move_step");
+      assert.deepEqual(parsed.orders[1]?.summarySkills, ["grid.move_step"]);
+      assert.equal(parsed.orders[1]?.note, "Step away when threat approaches");
+      assert.equal(standingOrderSkillLabel(irOrder({ summarySkills: ["a", "b"] })), "a+b");
+
       const removed = await clear.handler(
-        { orderId: "order-x" },
+        { orderId: "order-legacy" },
         { signal: new AbortController().signal } as never
       );
       assert.equal(removed.status, "completed");
+      assert.deepEqual((await store.list("session-1")).map((entry) => entry.id), ["order-ir"]);
+
       const missing = await clear.handler(
-        { orderId: "order-x" },
+        { orderId: "order-legacy" },
         { signal: new AbortController().signal } as never
       );
       assert.equal(missing.status, "failed");
@@ -536,61 +463,107 @@ describe("reflex tools and engine", () => {
         { signal: new AbortController().signal } as never
       );
       assert.equal(invalidClear.status, "failed");
+
+      const clearedSecond = await clear.handler(
+        { orderId: "order-ir" },
+        { signal: new AbortController().signal } as never
+      );
+      assert.equal(clearedSecond.status, "completed");
+      assert.deepEqual(await store.list("session-1"), []);
     });
   });
 
-  it("rejects invalid tool arguments", async () => {
+  it("atomically replaces orders and enforces origin and active standing-order cap", async () => {
     await withDir(async (dataDir) => {
-      const [set] = createReflexTools({
-        store: createReflexStore({ dataDir }),
-        sessionKey: "session-1",
-      });
-      const cases: readonly Record<string, unknown>[] = [
-        { eventType: "", conditions: [], skill: SKILL, inputs: {} },
-        { eventType: "x", conditions: "no", skill: SKILL, inputs: {} },
-        { eventType: "x", conditions: [], skill: null, inputs: {} },
+      const store = createReflexStore({ dataDir, clock: () => 2_000 });
+      await assert.rejects(
+        store.replaceOrders(
+          "session-1",
+          { removeIds: [], createOrders: [irOrder()] },
+          "operator" as never
+        ),
+        (error: unknown) => error instanceof ReflexError && error.code === "non_agent_source"
+      );
+
+      await store.create("session-1", order({ id: "keep-1" }), "agent_tool");
+      await store.create("session-1", order({ id: "old-1" }), "agent_tool");
+      const replaced = await store.replaceOrders(
+        "session-1",
         {
-          eventType: "x",
-          conditions: [],
-          skill: { ...SKILL, contentHash: "" },
-          inputs: {},
+          removeIds: ["old-1", "nonexistent"],
+          createOrders: [irOrder({ id: "new-ir-1" })],
         },
-        { eventType: "x", conditions: [], skill: SKILL, inputs: [] },
-        {
-          eventType: "x",
-          conditions: [],
-          skill: SKILL,
-          inputs: {},
-          expiresInSeconds: 0,
-        },
-        {
-          eventType: "x",
-          conditions: [],
-          skill: SKILL,
-          inputs: {},
-          maxTriggers: 0,
-        },
-        {
-          eventType: "x",
-          conditions: [],
-          skill: SKILL,
-          inputs: {},
-          cooldownSeconds: -1,
-        },
-        {
-          eventType: "x",
-          conditions: [],
-          skill: SKILL,
-          inputs: {},
-          interruptActive: "yes",
-        },
-      ];
-      for (const [index, args] of cases.entries()) {
-        const result = await set.handler(args as never, {
-          signal: new AbortController().signal,
-        } as never);
-        assert.equal(result.status, "failed", `invalid args[${index}]`);
+        "agent_tool"
+      );
+      assert.deepEqual(replaced.removedIds, ["old-1"]);
+      assert.deepEqual(replaced.createdOrders.map((entry) => entry.id), ["new-ir-1"]);
+      assert.deepEqual(
+        (await store.list("session-1")).map((entry) => entry.id),
+        ["keep-1", "new-ir-1"]
+      );
+
+      // Fill up to MAX_ACTIVE_STANDING_ORDERS and verify overflow fails atomically.
+      const fill: StandingOrder[] = [];
+      for (let i = 0; i < MAX_ACTIVE_STANDING_ORDERS - 2; i += 1) {
+        fill.push(irOrder({ id: `fill-${i}` }));
       }
+      await store.replaceOrders("session-1", { removeIds: [], createOrders: fill }, "agent_tool");
+      assert.equal((await store.list("session-1")).length, MAX_ACTIVE_STANDING_ORDERS);
+
+      await assert.rejects(
+        store.replaceOrders(
+          "session-1",
+          { removeIds: [], createOrders: [irOrder({ id: "overflow" })] },
+          "agent_tool"
+        ),
+        (error: unknown) => error instanceof ReflexError && error.code === "limit"
+      );
+      assert.equal((await store.list("session-1")).length, MAX_ACTIVE_STANDING_ORDERS);
+    });
+  });
+
+  it("executes an IR standing order with signalToIrInputs and records trigger evidence", async () => {
+    await withDir(async (dataDir) => {
+      const store = createReflexStore({ dataDir });
+      await store.create(
+        "session-1",
+        irOrder({ id: "ir-exec-1", cooldownSeconds: 0, maxTriggers: 2 }),
+        "agent_tool"
+      );
+      const received: { order: StandingOrder; inputs: Readonly<Record<string, unknown>> }[] = [];
+      const notices: StandingOrderTriggerNotice[] = [];
+      const engine = createReflexEngine({
+        sessionKey: "session-1",
+        store,
+        clock: () => 2_000,
+        async execute(matchedOrder, _triggerIndex, resolvedInputs) {
+          received.push({ order: matchedOrder, inputs: resolvedInputs });
+          return { kind: "accepted", executionId: "exec-ir-1", status: "completed" };
+        },
+        onNotice: (notice) => notices.push(notice),
+      });
+      const sig = signal({
+        id: "evt-ir-1",
+        type: "entity_entered",
+        urgency: "high",
+        payload: { direction: "north", distance: 4 },
+      });
+      assert.deepEqual(signalToIrInputs(sig), {
+        type: "entity_entered",
+        source: "gridworld-events",
+        category: "movement",
+        urgency: "high",
+        summary: "an entity entered a cell",
+        timestamp: 1_500,
+        payload: { direction: "north", distance: 4 },
+      });
+      await engine.handleSignal(sig);
+      assert.equal(received.length, 1);
+      assert.deepEqual(received[0]?.order.program, sampleIrProgram);
+      assert.deepEqual(received[0]?.inputs, signalToIrInputs(sig));
+      assert.equal(notices[0]?.outcome, "started");
+      assert.match(notices[0]?.summary ?? "", /"orderId":"ir-exec-1"/);
+      assert.equal((await store.list("session-1"))[0]?.triggerCount, 1);
     });
   });
 
@@ -643,7 +616,7 @@ describe("reflex tools and engine", () => {
         order({ interruptActive: true, cooldownSeconds: 0, maxTriggers: 10 }),
         order({ id: "other", eventType: "other-event", triggerCount: 2, maxTriggers: 4 }),
       ]));
-      const [, , list] = createReflexTools({ store: createReflexStore({ dataDir }), sessionKey: "s" });
+      const [, list] = createReflexTools({ store: createReflexStore({ dataDir }), sessionKey: "s" });
       const notices: StandingOrderTriggerNotice[] = [];
       const cases = [
         { label: "idle start", at: 2_000, result: { kind: "accepted" }, triggers: 1, preemptions: 0, lastPreemptedAt: undefined, confirmed: false },
@@ -687,7 +660,7 @@ describe("reflex tools and engine", () => {
   it("reports a confirmed interruption if the Agent clears the order during dispatch", async () => {
     await withDir(async dataDir => {
       const store = createReflexStore({ dataDir });
-      const [, clear] = createReflexTools({ store, sessionKey: "s" });
+      const [clear] = createReflexTools({ store, sessionKey: "s" });
       const notices: StandingOrderTriggerNotice[] = [];
       const engine = createReflexEngine({
         sessionKey: "s", store, clock: () => 2_000,
@@ -842,29 +815,9 @@ describe("reflex tools and engine", () => {
     });
   });
 
-  it("resolves readable skill identifiers, dynamic $event input bindings, and interruptActive", async () => {
+  it("resolves dynamic $event input bindings, persists note on disk reload, and fails closed on missing or null event fields", async () => {
     await withDir(async (dataDir) => {
       const store = createReflexStore({ dataDir });
-      const [set] = createReflexTools({
-        store,
-        sessionKey: "session-1",
-        clock: () => 10_000,
-        generateId: () => "order-dyn",
-        resolveSkill: (id) =>
-          id === "grid.move_step" || id === "sk_grid_move" ? SKILL : undefined,
-      });
-
-      // Rejects unknown skill identifier and malformed $event bindings.
-      const unknownSkill = await set.handler(
-        {
-          eventType: "entity_entered",
-          conditions: [],
-          skill: "grid.nonexistent",
-          inputs: {},
-        },
-        { signal: new AbortController().signal } as never
-      );
-      assert.equal(unknownSkill.status, "failed");
 
       assert.throws(
         () => validateOrderInputs({ target: { $event: "payload.__proto__" } }),
@@ -878,14 +831,14 @@ describe("reflex tools and engine", () => {
         ReflexError
       );
 
-      // Creates order via readable skillId with dynamic $event binding & interruptActive.
-      const created = await set.handler(
-        {
+      await store.create(
+        "session-1",
+        order({
+          id: "order-dyn",
           eventType: "entity_entered",
           conditions: [
             { field: "payload.actorId", op: "exists", value: true },
           ],
-          skill: "grid.move_step",
           inputs: {
             targetId: { $event: "payload.actorId" },
             nested: [{ source: { $event: "source" } }],
@@ -893,33 +846,30 @@ describe("reflex tools and engine", () => {
           },
           interruptActive: true,
           cooldownSeconds: 0,
-        },
-        { signal: new AbortController().signal } as never
+          note: "Retreat from nearby hostile",
+        }),
+        "agent_tool"
       );
-      assert.equal(created.status, "completed");
-      const [stored] = await store.list("session-1");
-      assert.deepEqual(stored.skill, SKILL);
-      assert.equal(stored.interruptActive, true);
 
-      // Also accepts { skillId } object shorthand.
-      const [set2] = createReflexTools({
-        store,
-        sessionKey: "session-1",
-        clock: () => 10_000,
-        generateId: () => "order-shorthand",
-        resolveSkill: (id) => (id === "grid.move_step" ? SKILL : undefined),
-      });
-      const created2 = await set2.handler(
-        {
+      await store.create(
+        "session-1",
+        order({
+          id: "order-missing-binding",
           eventType: "other_event",
           conditions: [],
-          skill: { skillId: "grid.move_step" },
           inputs: { targetId: { $event: "payload.missingField" } },
           cooldownSeconds: 0,
-        },
-        { signal: new AbortController().signal } as never
+          note: "Second standing rule",
+        }),
+        "agent_tool"
       );
-      assert.equal(created2.status, "completed");
+
+      // Reload from disk using a fresh store instance to verify persistence validation.
+      const reloaded = await createReflexStore({ dataDir }).list("session-1");
+      assert.deepEqual(
+        reloaded.map((entry) => entry.note),
+        ["Retreat from nearby hostile", "Second standing rule"]
+      );
 
       const receivedInputs: Readonly<Record<string, unknown>>[] = [];
       const notices: { outcome: string; summary: string }[] = [];
@@ -980,6 +930,151 @@ describe("reflex tools and engine", () => {
       assert.equal(notices[1]?.outcome, "not_started");
       assert.match(notices[1]?.summary ?? "", /missing_event_field/);
       assert.match(notices[1]?.summary ?? "", /payload\.missingField/);
+    });
+  });
+
+  it("emits rate-limited factual coverage notices for unhandled urgent declared events without acting autonomously", async () => {
+    await withDir(async (dataDir) => {
+      const store = createReflexStore({ dataDir });
+      let now = 1_000_000;
+      let executions = 0;
+      const notices: Array<{ id: string; outcome: string; summary: string }> = [];
+
+      const engine = createReflexEngine({
+        sessionKey: "session-cov",
+        store,
+        clock: () => now,
+        observableEventTypes: new Set(["entity.fuse", "world.hazard_exposed"]),
+        unhandledEventNoticeCooldownMs: 60_000,
+        async execute() {
+          executions += 1;
+          return { kind: "accepted", executionId: "exec-cov", status: "completed" };
+        },
+        onNotice: (notice) =>
+          notices.push({
+            id: notice.id,
+            outcome: notice.outcome,
+            summary: notice.summary,
+          }),
+      });
+
+      const cases: readonly {
+        readonly label: string;
+        readonly advanceMs: number;
+        readonly signal: Partial<GameSignal>;
+        readonly expectOutcome?: string;
+        readonly expectCountDelta: number;
+      }[] = [
+        {
+          label: "normal urgency declared event is ignored",
+          advanceMs: 0,
+          signal: { id: "cov-1", type: "entity.fuse", urgency: "normal" },
+          expectCountDelta: 0,
+        },
+        {
+          label: "high urgency undeclared event is ignored",
+          advanceMs: 1_000,
+          signal: { id: "cov-2", type: "chat.received", urgency: "high" },
+          expectCountDelta: 0,
+        },
+        {
+          label: "high urgency declared event emits unhandled_urgent fact",
+          advanceMs: 1_000,
+          signal: { id: "cov-3", type: "entity.fuse", urgency: "high" },
+          expectOutcome: "unhandled_urgent",
+          expectCountDelta: 1,
+        },
+        {
+          label: "repeat within cooldown for same eventType is suppressed",
+          advanceMs: 10_000,
+          signal: { id: "cov-4", type: "entity.fuse", urgency: "critical" },
+          expectCountDelta: 0,
+        },
+        {
+          label: "different declared eventType fires independently during cooldown",
+          advanceMs: 1_000,
+          signal: { id: "cov-5", type: "world.hazard_exposed", urgency: "critical" },
+          expectOutcome: "unhandled_urgent",
+          expectCountDelta: 1,
+        },
+        {
+          label: "same eventType fires again once cooldown elapses",
+          advanceMs: 60_000,
+          signal: { id: "cov-6", type: "entity.fuse", urgency: "high" },
+          expectOutcome: "unhandled_urgent",
+          expectCountDelta: 1,
+        },
+      ];
+
+      for (const testCase of cases) {
+        now += testCase.advanceMs;
+        const before = notices.length;
+        await engine.handleSignal(signal(testCase.signal));
+        assert.equal(
+          notices.length - before,
+          testCase.expectCountDelta,
+          `${testCase.label}: unexpected notice count delta`,
+        );
+        if (testCase.expectOutcome !== undefined) {
+          const latest = notices.at(-1);
+          assert.equal(latest?.outcome, testCase.expectOutcome, testCase.label);
+          assert.equal(latest?.id, `reflex:coverage:${testCase.signal.type}:${now}`, testCase.label);
+          assert.match(latest?.summary ?? "", /ludens\.reflex\.unhandled_urgent_event/, testCase.label);
+          assert.match(latest?.summary ?? "", /reflex__design/, testCase.label);
+        }
+      }
+
+      // Autonomy check: coverage notices never execute skills or auto-mount standing orders.
+      assert.equal(executions, 0);
+      assert.equal((await store.list("session-cov")).length, 0);
+
+      // Active standing order for the eventType suppresses unhandled_urgent even if conditions don't match.
+      await store.create(
+        "session-cov",
+        order({
+          id: "order-active-fuse",
+          eventType: "entity.fuse",
+          conditions: [{ field: "payload.source", op: "eq", value: "visual" }],
+          createdAt: now,
+          expiresAt: now + 30_000,
+          note: "guard creeper",
+        }),
+        "agent_tool",
+      );
+      now += 70_000; // past both cooldown and order expiry -> expiry notice fires, no duplicate unhandled_urgent on same signal
+      const beforeExpiry = notices.length;
+      await engine.handleSignal(
+        signal({ id: "cov-7", type: "entity.fuse", urgency: "high", payload: { source: "sound" } }),
+      );
+      assert.equal(notices.length - beforeExpiry, 1, "expiry notice suppresses duplicate unhandled_urgent on same signal");
+      assert.equal(notices.at(-1)?.outcome, "expired");
+      assert.match(notices.at(-1)?.summary ?? "", /renewalHint.*reflex__design/);
+      assert.match(notices.at(-1)?.summary ?? "", /"note":"guard creeper"/);
+
+      // Mounting an active order suppresses unhandled_urgent completely.
+      await store.create(
+        "session-cov",
+        order({
+          id: "order-still-active",
+          eventType: "world.hazard_exposed",
+          conditions: [{ field: "payload.blockName", op: "eq", value: "lava" }],
+          createdAt: now,
+          expiresAt: now + 120_000,
+        }),
+        "agent_tool",
+      );
+      now += 70_000;
+      const beforeActive = notices.length;
+      await engine.handleSignal(
+        signal({
+          id: "cov-8",
+          type: "world.hazard_exposed",
+          urgency: "high",
+          payload: { blockName: "water" },
+        }),
+      );
+      assert.equal(notices.length - beforeActive, 0, "active order for eventType suppresses coverage notice");
+      assert.equal(executions, 0);
     });
   });
 });

@@ -65,7 +65,7 @@ export function SessionSettingsModal({
     String(spec?.driver.idleHeartbeatSeconds ?? 120)
   );
   const [reflexEnabled, setReflexEnabled] = useState(
-    spec?.driver.reflexEnabled ?? false
+    spec?.driver.reflexEnabled ?? true
   );
   const [llmTrace, setLlmTrace] = useState(spec?.debug?.llmTrace ?? false);
   const [skillMetrics, setSkillMetrics] = useState(
@@ -342,8 +342,8 @@ export function SessionSettingsModal({
           </dd>
           <dt>{tr("常备响应（reflex）", "Reflex Mode")}</dt>
           <dd>
-            <Badge tone={spec.driver.reflexEnabled ? "info" : "neutral"}>
-              {spec.driver.reflexEnabled ? tr("已启用", "Enabled") : tr("关闭", "Off")}
+            <Badge tone={spec.driver.reflexEnabled !== false ? "info" : "neutral"}>
+              {spec.driver.reflexEnabled !== false ? tr("已启用", "Enabled") : tr("关闭", "Off")}
             </Badge>
           </dd>
           <dt>{tr("LLM 调试追踪", "LLM Trace")}</dt>
