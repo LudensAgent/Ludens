@@ -36,6 +36,11 @@ import type {
   ProviderCheckResultWire,
   ProviderWireView,
   ReasoningTemplateView,
+  ReflexActivityResponse,
+  ReflexConditionView,
+  ReflexDesignJobStatusView,
+  ReflexDesignJobView,
+  ReflexOperatorView,
   RunDetailView,
   RunView,
   SessionAffectConfigView,
@@ -48,6 +53,11 @@ import type {
   SkillActivityResponse,
   SkillAuthorJobView,
   SkillFailedInvocationView,
+  SkillIrComparisonOperatorView,
+  SkillIrConditionView,
+  SkillIrDocumentView,
+  SkillIrNodeView,
+  SkillIrValueExpressionView,
   SkillLearningTriggerView,
   SkillManageCallView,
   SkillMetricCountsView,
@@ -2497,14 +2507,324 @@ export function parseWorkspace(value: unknown): {
   return { workspace, workspaces: workspaces ?? (workspace ? [workspace] : []) };
 }
 
+const REFLEX_OPERATORS: readonly ReflexOperatorView[] = [
+  "eq",
+  "ne",
+  "lt",
+  "gt",
+  "in",
+  "exists",
+];
+
+const IR_CMP_OPERATORS: readonly SkillIrComparisonOperatorView[] = [
+  "eq",
+  "neq",
+  "lt",
+  "lte",
+  "gt",
+  "gte",
+];
+
+const REFLEX_DESIGN_JOB_STATUSES: readonly ReflexDesignJobStatusView[] = [
+  "running",
+  "completed",
+  "cannot_fulfill",
+  "failed",
+  "cancelled",
+];
+
+function parseReflexCondition(
+  value: unknown,
+  path: string
+): ReflexConditionView {
+  const entry = object(value, path);
+  const field = text(entry["field"], `${path}.field`);
+  const op = oneOf(entry["op"], `${path}.op`, REFLEX_OPERATORS);
+  const rawVal = entry["value"];
+  if (rawVal === undefined) return { field, op };
+  if (
+    typeof rawVal === "string" ||
+    (typeof rawVal === "number" && Number.isFinite(rawVal)) ||
+    typeof rawVal === "boolean"
+  ) {
+    return { field, op, value: rawVal };
+  }
+  if (Array.isArray(rawVal)) {
+    return { field, op, value: parseArray(rawVal, `${path}.value`, text) };
+  }
+  return fail(`${path}.value`, "a scalar or string array");
+}
+
+function parseSkillIrValue(
+  value: unknown,
+  path: string
+): SkillIrValueExpressionView {
+  const entry = object(value, path);
+  const kind = text(entry["type"], `${path}.type`);
+  switch (kind) {
+    case "literal": {
+      const v = entry["value"];
+      if (
+        v === null ||
+        typeof v === "string" ||
+        typeof v === "boolean" ||
+        (typeof v === "number" && Number.isFinite(v))
+      ) {
+        return { type: "literal", value: v };
+      }
+      return fail(`${path}.value`, "a JSON literal");
+    }
+    case "ref": {
+      const source = oneOf(entry["source"], `${path}.source`, [
+        "input",
+        "item",
+        "call",
+      ] as const);
+      const refPath = parseArray(entry["path"], `${path}.path`, text);
+      if (source === "call") {
+        return {
+          type: "ref",
+          source: "call",
+          callId: text(entry["callId"], `${path}.callId`),
+          path: refPath,
+        };
+      }
+      return { type: "ref", source, path: refPath };
+    }
+    case "object": {
+      const rawFields = object(entry["fields"], `${path}.fields`);
+      const fields: Record<string, SkillIrValueExpressionView> = {};
+      for (const [k, val] of Object.entries(rawFields)) {
+        fields[k] = parseSkillIrValue(val, `${path}.fields.${k}`);
+      }
+      return { type: "object", fields };
+    }
+    case "array":
+      return {
+        type: "array",
+        items: parseArray(entry["items"], `${path}.items`, parseSkillIrValue),
+      };
+    default:
+      return fail(`${path}.type`, "one of literal, ref, object, array");
+  }
+}
+
+function parseSkillIrCondition(
+  value: unknown,
+  path: string
+): SkillIrConditionView {
+  const entry = object(value, path);
+  const op = text(entry["op"], `${path}.op`);
+  switch (op) {
+    case "compare":
+      return {
+        op: "compare",
+        cmp: oneOf(entry["cmp"], `${path}.cmp`, IR_CMP_OPERATORS),
+        left: parseSkillIrValue(entry["left"], `${path}.left`),
+        right: parseSkillIrValue(entry["right"], `${path}.right`),
+      };
+    case "exists":
+      return {
+        op: "exists",
+        value: parseSkillIrValue(entry["value"], `${path}.value`),
+      };
+    case "not":
+      return {
+        op: "not",
+        value: parseSkillIrCondition(entry["value"], `${path}.value`),
+      };
+    case "and":
+    case "or":
+      return {
+        op,
+        values: parseArray(
+          entry["values"],
+          `${path}.values`,
+          parseSkillIrCondition
+        ),
+      };
+    default:
+      return fail(`${path}.op`, "one of compare, exists, not, and, or");
+  }
+}
+
+function parseSkillTargetRef(value: unknown, path: string) {
+  const entry = object(value, path);
+  const contentHash = optionalText(entry["contentHash"], `${path}.contentHash`);
+  return {
+    namespace: text(entry["namespace"], `${path}.namespace`),
+    skillId: text(entry["skillId"], `${path}.skillId`),
+    version: text(entry["version"], `${path}.version`),
+    ...(contentHash === undefined ? {} : { contentHash }),
+  };
+}
+
+function parseSkillIrNode(value: unknown, path: string): SkillIrNodeView {
+  const entry = object(value, path);
+  const kind = text(entry["type"], `${path}.type`);
+  switch (kind) {
+    case "sequence":
+      return {
+        type: "sequence",
+        steps: parseArray(entry["steps"], `${path}.steps`, parseSkillIrNode),
+      };
+    case "call": {
+      const rawInputs = object(entry["inputs"], `${path}.inputs`);
+      const inputs: Record<string, SkillIrValueExpressionView> = {};
+      for (const [k, val] of Object.entries(rawInputs)) {
+        inputs[k] = parseSkillIrValue(val, `${path}.inputs.${k}`);
+      }
+      return {
+        type: "call",
+        callId: text(entry["callId"], `${path}.callId`),
+        target: parseSkillTargetRef(entry["target"], `${path}.target`),
+        inputs,
+      };
+    }
+    case "if": {
+      const elseBranch = optional(
+        entry["else"],
+        `${path}.else`,
+        parseSkillIrNode
+      );
+      const unknownBranch = optional(
+        entry["unknown"],
+        `${path}.unknown`,
+        parseSkillIrNode
+      );
+      const onFalse = optional(entry["onFalse"], `${path}.onFalse`, (v, p) =>
+        oneOf(v, p, ["continue", "stop"] as const)
+      );
+      const onUnknown = optional(
+        entry["onUnknown"],
+        `${path}.onUnknown`,
+        (v, p) => oneOf(v, p, ["continue", "stop"] as const)
+      );
+      return {
+        type: "if",
+        condition: parseSkillIrCondition(
+          entry["condition"],
+          `${path}.condition`
+        ),
+        then: parseSkillIrNode(entry["then"], `${path}.then`),
+        ...(elseBranch === undefined ? {} : { else: elseBranch }),
+        ...(unknownBranch === undefined ? {} : { unknown: unknownBranch }),
+        ...(onFalse === undefined ? {} : { onFalse }),
+        ...(onUnknown === undefined ? {} : { onUnknown }),
+      };
+    }
+    case "foreach":
+      return {
+        type: "foreach",
+        over: parseSkillIrValue(entry["over"], `${path}.over`),
+        itemAs: text(entry["itemAs"], `${path}.itemAs`),
+        maxItems: number(entry["maxItems"], `${path}.maxItems`),
+        body: parseSkillIrNode(entry["body"], `${path}.body`),
+      };
+    case "repeat": {
+      const until = optional(
+        entry["until"],
+        `${path}.until`,
+        parseSkillIrCondition
+      );
+      return {
+        type: "repeat",
+        maxIterations: number(entry["maxIterations"], `${path}.maxIterations`),
+        body: parseSkillIrNode(entry["body"], `${path}.body`),
+        ...(until === undefined ? {} : { until }),
+      };
+    }
+    default:
+      return fail(
+        `${path}.type`,
+        "one of sequence, call, if, foreach, repeat"
+      );
+  }
+}
+
+function parseSkillIrDocument(
+  value: unknown,
+  path: string
+): SkillIrDocumentView {
+  const entry = object(value, path);
+  const format = text(entry["format"], `${path}.format`);
+  if (format !== "ludens.skill-ir") {
+    fail(`${path}.format`, '"ludens.skill-ir"');
+  }
+  const schemaVersion = number(entry["schemaVersion"], `${path}.schemaVersion`);
+  if (schemaVersion !== 1) {
+    fail(`${path}.schemaVersion`, "1");
+  }
+  let outputs: Record<string, SkillIrValueExpressionView> | undefined;
+  if (entry["outputs"] !== undefined) {
+    const rawOutputs = object(entry["outputs"], `${path}.outputs`);
+    outputs = {};
+    for (const [k, val] of Object.entries(rawOutputs)) {
+      outputs[k] = parseSkillIrValue(val, `${path}.outputs.${k}`);
+    }
+  }
+  return {
+    format: "ludens.skill-ir",
+    schemaVersion: 1,
+    root: parseSkillIrNode(entry["root"], `${path}.root`),
+    ...(outputs === undefined ? {} : { outputs }),
+  };
+}
+
 export function parseReflex(value: unknown, path = "reflex"): StandingOrderView {
   const entry = object(value, path);
+  const conditions = optionalArray(
+    entry["conditions"],
+    `${path}.conditions`,
+    parseReflexCondition
+  );
+  const skill = optional(entry["skill"], `${path}.skill`, parseSkillTargetRef);
+  const inputs = optional(entry["inputs"], `${path}.inputs`, object);
+  const program = optional(
+    entry["program"],
+    `${path}.program`,
+    parseSkillIrDocument
+  );
+  const summarySkills = optionalStringArray(
+    entry["summarySkills"],
+    `${path}.summarySkills`
+  );
+  const interruptActive = optional(
+    entry["interruptActive"],
+    `${path}.interruptActive`,
+    boolean
+  );
+  const note = optionalText(entry["note"], `${path}.note`);
+  const preemptedCount = optional(
+    entry["preemptedCount"],
+    `${path}.preemptedCount`,
+    number
+  );
+  const lastPreemptedAt = optional(
+    entry["lastPreemptedAt"],
+    `${path}.lastPreemptedAt`,
+    number
+  );
+  const rejectedCount = optional(
+    entry["rejectedCount"],
+    `${path}.rejectedCount`,
+    number
+  );
+  const lastTriggeredAt = optional(
+    entry["lastTriggeredAt"],
+    `${path}.lastTriggeredAt`,
+    number
+  );
   return {
     id: text(entry["id"], `${path}.id`),
     eventType: text(entry["eventType"], `${path}.eventType`),
-    ...(entry["skill"] === undefined
-      ? {}
-      : { skill: object(entry["skill"], `${path}.skill`) as never }),
+    ...(conditions === undefined ? {} : { conditions }),
+    ...(skill === undefined ? {} : { skill }),
+    ...(inputs === undefined ? {} : { inputs }),
+    ...(program === undefined ? {} : { program }),
+    ...(summarySkills === undefined ? {} : { summarySkills }),
+    ...(interruptActive === undefined ? {} : { interruptActive }),
+    ...(note === undefined ? {} : { note }),
     createdAt: number(entry["createdAt"], `${path}.createdAt`),
     expiresAt: number(entry["expiresAt"], `${path}.expiresAt`),
     maxTriggers: number(entry["maxTriggers"], `${path}.maxTriggers`),
@@ -2513,14 +2833,73 @@ export function parseReflex(value: unknown, path = "reflex"): StandingOrderView 
       `${path}.cooldownSeconds`
     ),
     triggerCount: number(entry["triggerCount"], `${path}.triggerCount`),
-    ...(entry["lastTriggeredAt"] === undefined
-      ? {}
-      : {
-          lastTriggeredAt: number(
-            entry["lastTriggeredAt"],
-            `${path}.lastTriggeredAt`
-          ),
-        }),
+    ...(preemptedCount === undefined ? {} : { preemptedCount }),
+    ...(lastPreemptedAt === undefined ? {} : { lastPreemptedAt }),
+    ...(rejectedCount === undefined ? {} : { rejectedCount }),
+    ...(lastTriggeredAt === undefined ? {} : { lastTriggeredAt }),
+  };
+}
+
+function parseReflexDesignJob(
+  value: unknown,
+  path: string
+): ReflexDesignJobView {
+  const entry = object(value, path);
+  const completedAt = optional(
+    entry["completedAt"],
+    `${path}.completedAt`,
+    number
+  );
+  const summary = optionalText(entry["summary"], `${path}.summary`);
+  const mountedOrderIds = optionalStringArray(
+    entry["mountedOrderIds"],
+    `${path}.mountedOrderIds`
+  );
+  const reusedOrderIds = optionalStringArray(
+    entry["reusedOrderIds"],
+    `${path}.reusedOrderIds`
+  );
+  const replacedOrderIds = optionalStringArray(
+    entry["replacedOrderIds"],
+    `${path}.replacedOrderIds`
+  );
+  const missingFacts = optionalStringArray(
+    entry["missingFacts"],
+    `${path}.missingFacts`
+  );
+  const errorMessage = optionalText(
+    entry["errorMessage"],
+    `${path}.errorMessage`
+  );
+  return {
+    jobId: text(entry["jobId"], `${path}.jobId`),
+    sessionId: text(entry["sessionId"], `${path}.sessionId`),
+    intent: text(entry["intent"], `${path}.intent`),
+    status: oneOf(entry["status"], `${path}.status`, REFLEX_DESIGN_JOB_STATUSES),
+    attempts: number(entry["attempts"], `${path}.attempts`),
+    createdAt: number(entry["createdAt"], `${path}.createdAt`),
+    updatedAt: number(entry["updatedAt"], `${path}.updatedAt`),
+    ...(completedAt === undefined ? {} : { completedAt }),
+    ...(summary === undefined ? {} : { summary }),
+    ...(mountedOrderIds === undefined ? {} : { mountedOrderIds }),
+    ...(reusedOrderIds === undefined ? {} : { reusedOrderIds }),
+    ...(replacedOrderIds === undefined ? {} : { replacedOrderIds }),
+    ...(missingFacts === undefined ? {} : { missingFacts }),
+    ...(errorMessage === undefined ? {} : { errorMessage }),
+  };
+}
+
+export function parseReflexActivity(
+  value: unknown,
+  path = "reflexActivity"
+): ReflexActivityResponse {
+  const entry = object(value, path);
+  return {
+    designJobs: parseArray(
+      entry["designJobs"],
+      `${path}.designJobs`,
+      parseReflexDesignJob
+    ),
   };
 }
 

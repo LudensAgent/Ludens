@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -5439,6 +5439,33 @@ describe("SessionService", () => {
         });
         assert.equal(escalated.ok, false);
         assert.equal(escalated.code, "not_authorized");
+
+        const persistedJobsPath = join(
+          fx.dataDir,
+          "sessions",
+          "session-1",
+          "reflex-design-jobs.json"
+        );
+        await writeFile(
+          persistedJobsPath,
+          JSON.stringify([
+            {
+              jobId: "rflxdes_test1",
+              sessionId: "ses_1",
+              intent: "Retreat east on entity entry",
+              status: "completed",
+              attempts: 1,
+              createdAt: 100,
+              updatedAt: 200,
+              completedAt: 200,
+              mountedOrderIds: [orders[0].id],
+            },
+          ]),
+          "utf8"
+        );
+        const jobs = await fx.service.reflexDesignJobs?.("session-1");
+        assert.equal(jobs?.length, 1);
+        assert.equal(jobs?.[0]?.jobId, "rflxdes_test1");
       } finally {
         await fx.cleanup();
       }

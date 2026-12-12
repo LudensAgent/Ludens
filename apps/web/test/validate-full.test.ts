@@ -16,6 +16,7 @@ import {
   parseProvider,
   parseProviderCheck,
   parseReflex,
+  parseReflexActivity,
   parseRemoved,
   parseRun,
   parseRunDetail,
@@ -554,6 +555,110 @@ describe("validator full paths", () => {
       }).lastTriggeredAt
     ).toBe(1);
 
+    const parsedIrReflex = parseReflex({
+      id: "ord_ir",
+      eventType: "player.hurt",
+      conditions: [
+        { field: "payload.health", op: "lt", value: 16 },
+        { field: "payload.sourceName", op: "in", value: ["skeleton"] },
+        { field: "payload.sourceEntityId", op: "exists", value: true },
+      ],
+      program: {
+        format: "ludens.skill-ir",
+        schemaVersion: 1,
+        root: {
+          type: "sequence",
+          steps: [
+            {
+              type: "call",
+              callId: "step_1",
+              target: skillRef,
+              inputs: {
+                from: { type: "ref", source: "input", path: ["payload", "sourceEntityId"] },
+                prev: { type: "ref", source: "call", callId: "step_0", path: ["out"] },
+                cfg: { type: "object", fields: { flag: { type: "literal", value: true } } },
+                list: { type: "array", items: [{ type: "literal", value: 1 }] },
+              },
+            },
+            {
+              type: "if",
+              condition: {
+                op: "and",
+                values: [
+                  {
+                    op: "compare",
+                    cmp: "lt",
+                    left: { type: "literal", value: 1 },
+                    right: { type: "literal", value: 2 },
+                  },
+                  {
+                    op: "not",
+                    value: { op: "exists", value: { type: "literal", value: null } },
+                  },
+                ],
+              },
+              onFalse: "stop",
+              onUnknown: "continue",
+              then: {
+                type: "foreach",
+                over: { type: "array", items: [] },
+                itemAs: "x",
+                maxItems: 2,
+                body: {
+                  type: "repeat",
+                  maxIterations: 2,
+                  until: {
+                    op: "or",
+                    values: [{ op: "exists", value: { type: "ref", source: "item", path: [] } }],
+                  },
+                  body: { type: "sequence", steps: [] },
+                },
+              },
+            },
+          ],
+        },
+        outputs: { ok: { type: "literal", value: true } },
+      },
+      summarySkills: ["item.equip", "move.retreat"],
+      interruptActive: true,
+      note: "Low-health retreat",
+      createdAt: 10,
+      expiresAt: 20,
+      maxTriggers: 30,
+      cooldownSeconds: 8,
+      triggerCount: 5,
+      preemptedCount: 1,
+      lastPreemptedAt: 15,
+      rejectedCount: 2,
+      lastTriggeredAt: 15,
+    });
+    expect(parsedIrReflex.note).toBe("Low-health retreat");
+    expect(parsedIrReflex.summarySkills).toEqual(["item.equip", "move.retreat"]);
+    expect(parsedIrReflex.program?.root.type).toBe("sequence");
+    expect(parsedIrReflex.preemptedCount).toBe(1);
+    expect(parsedIrReflex.rejectedCount).toBe(2);
+
+    const parsedReflexActivity = parseReflexActivity({
+      designJobs: [
+        {
+          jobId: "rflxdes_1",
+          sessionId: "ses_1",
+          intent: "Retreat when hurt",
+          status: "completed",
+          attempts: 2,
+          createdAt: 100,
+          updatedAt: 200,
+          completedAt: 200,
+          summary: "Compiled order",
+          mountedOrderIds: ["ord_ir"],
+          reusedOrderIds: [],
+          replacedOrderIds: ["ord_old"],
+          missingFacts: [],
+        },
+      ],
+    });
+    expect(parsedReflexActivity.designJobs[0]?.mountedOrderIds).toEqual(["ord_ir"]);
+
     expect(
       parseAuditPage({
         items: [
@@ -582,9 +687,72 @@ describe("validator full paths", () => {
   });
 
   it("covers union error branches", () => {
+    const baseOrder = {
+      id: "r",
+      eventType: "e",
+      createdAt: 1,
+      expiresAt: 2,
+      maxTriggers: 1,
+      cooldownSeconds: 1,
+      triggerCount: 0,
+    };
+    const baseProg = {
+      format: "ludens.skill-ir",
+      schemaVersion: 1,
+    };
     const cases: readonly (() => unknown)[] = [
       () => parsePlanResponse({ plan: { ok: "yes" } }),
       () => parseProviderCheck({ ok: "yes" }),
+      () =>
+        parseReflex({
+          ...baseOrder,
+          conditions: [{ field: "payload.x", op: "eq", value: {} }],
+        }),
+      () =>
+        parseReflex({
+          ...baseOrder,
+          program: { ...baseProg, format: "other", root: { type: "sequence", steps: [] } },
+        }),
+      () =>
+        parseReflex({
+          ...baseOrder,
+          program: { ...baseProg, schemaVersion: 2, root: { type: "sequence", steps: [] } },
+        }),
+      () =>
+        parseReflex({
+          ...baseOrder,
+          program: { ...baseProg, root: { type: "unknown_node" } },
+        }),
+      () =>
+        parseReflex({
+          ...baseOrder,
+          program: {
+            ...baseProg,
+            root: {
+              type: "if",
+              condition: { op: "unknown_op" },
+              then: { type: "sequence", steps: [] },
+            },
+          },
+        }),
+      () =>
+        parseReflex({
+          ...baseOrder,
+          program: {
+            ...baseProg,
+            root: { type: "sequence", steps: [] },
+            outputs: { bad: { type: "literal", value: {} } },
+          },
+        }),
+      () =>
+        parseReflex({
+          ...baseOrder,
+          program: {
+            ...baseProg,
+            root: { type: "sequence", steps: [] },
+            outputs: { bad: { type: "unknown_expr" } },
+          },
+        }),
     ];
     for (const parse of cases) {
       expect(parse).toThrow();

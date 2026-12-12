@@ -29,6 +29,7 @@ import type {
   ProviderCheckResultWire,
   ProviderDraftWireView,
   ProviderWireView,
+  ReflexActivityResponse,
   RunDetailView,
   RunView,
   SessionAffectStatusView,
@@ -74,6 +75,7 @@ import {
   parseProvider,
   parseProviderCheck,
   parseReflex,
+  parseReflexActivity,
   parseRemoved,
   parseRun,
   parseRunDetail,
@@ -417,6 +419,10 @@ export interface ApiClient {
     page?: PageOptions,
     options?: RequestOptions
   ): Promise<Paginated<StandingOrderView>>;
+  getReflexActivity(
+    sessionKey: string,
+    options?: RequestOptions
+  ): Promise<ReflexActivityResponse>;
   getSessionVoxelSummary(
     sessionKey: string,
     options?: RequestOptions
@@ -1075,6 +1081,14 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/reflexes`,
         parsePaginated(parseReflex),
         { ...readOptions(options), query: pageQuery(page) }
+      );
+    },
+    getReflexActivity(sessionKey, options) {
+      return request<ReflexActivityResponse>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/reflex-activity`,
+        parseReflexActivity,
+        readOptions(options)
       );
     },
     getSessionVoxelSummary(sessionKey, options) {

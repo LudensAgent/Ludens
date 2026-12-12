@@ -600,6 +600,7 @@ export function sampleBodyFor(url: string, method: string): unknown {
   if (path.endsWith("/skill-activity")) return skillActivitySample;
   if (path.endsWith("/skill-metrics")) return skillMetricsSample;
   if (path.endsWith("/reflexes")) return { items: [] };
+  if (path.endsWith("/reflex-activity")) return { designJobs: [] };
   if (path.endsWith("/blueprints")) return blueprintListSample;
   if (path.endsWith("/blueprints/gate")) return blueprintDetailSample;
   if (path.endsWith("/blueprints/east%20arch")) return {

@@ -29,6 +29,7 @@
     "./pages/adapter-summary": "./src/pages/adapter-summary.ts",
     "./pages/connection-schema": "./src/pages/connection-schema.ts",
     "./pages/llm-cost": "./src/pages/llm-cost.ts",
+    "./pages/reflex-format": "./src/pages/reflex-format.ts",
     "./pages/session-draft": "./src/pages/session-draft.ts",
     "./pages/session-selectors": "./src/pages/session-selectors.ts",
     "./pages/use-action": "./src/pages/use-action.ts",

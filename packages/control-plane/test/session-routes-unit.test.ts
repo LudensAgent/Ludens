@@ -78,6 +78,7 @@ function build(options: {
   readonly driverStatus?: Record<string, unknown> | null;
   readonly workspaceValue?: unknown;
   readonly skillAuthorJobs?: readonly Record<string, unknown>[];
+  readonly reflexDesignJobs?: readonly Record<string, unknown>[];
   readonly debugConfig?: { readonly llmTrace?: boolean; readonly skillMetrics?: boolean };
   readonly flushSkillMetrics?: () => Promise<void>;
   readonly stateOverride?: Partial<SessionStateRecord> | null;
@@ -232,6 +233,13 @@ function build(options: {
     async skillAuthorJobs() {
       return options.skillAuthorJobs ?? [];
     },
+    ...(options.reflexDesignJobs === undefined
+      ? {}
+      : {
+          async reflexDesignJobs() {
+            return options.reflexDesignJobs ?? [];
+          },
+        }),
     ...(options.flushSkillMetrics === undefined
       ? {}
       : { flushSkillMetrics: options.flushSkillMetrics }),
@@ -1568,6 +1576,136 @@ describe("LLM trace routes", () => {
       const missingRoute = missing.handler(
         "GET",
         "/api/v1/sessions/s1/skill-metrics"
+      );
+      await assert.rejects(
+        async () => missingRoute.handler(context(missingRoute.params, undefined, "GET")),
+        (err: unknown) =>
+          err instanceof HttpError &&
+          err.status === 404 &&
+          err.code === "session_not_found"
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("serves GET /sessions/:sessionKey/reflex-activity sorted newest-first with error sanitization and file-store fallback", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-cp-reflex-activity-"));
+    try {
+      const sessionDir = join(dir, "sessions", "s1");
+      await mkdir(sessionDir, { recursive: true });
+      await writeFile(
+        join(sessionDir, "reflex-design-jobs.json"),
+        JSON.stringify([
+          {
+            jobId: "rflxdes_older",
+            sessionId: "ses_1",
+            intent: "Seal exposed lava",
+            status: "cannot_fulfill",
+            attempts: 1,
+            createdAt: 1_000,
+            updatedAt: 1_500,
+            completedAt: 1_500,
+            missingFacts: ["no solid blocks in inventory"],
+          },
+          {
+            jobId: "rflxdes_newer",
+            sessionId: "ses_1",
+            intent: "Retreat on low health",
+            status: "completed",
+            attempts: 2,
+            createdAt: 2_000,
+            updatedAt: 2_800,
+            completedAt: 2_800,
+            summary: "Mounted player.hurt reflex",
+            mountedOrderIds: ["ord_1"],
+            reusedOrderIds: ["ord_0"],
+            replacedOrderIds: ["ord_old"],
+          },
+        ]),
+        "utf8"
+      );
+
+      // Fallback to persisted reflex-design-jobs.json when service.reflexDesignJobs is omitted
+      const fileBacked = build({ dataDir: dir });
+      const fileRoute = fileBacked.handler(
+        "GET",
+        "/api/v1/sessions/s1/reflex-activity"
+      );
+      const fileResp = await fileRoute.handler(
+        context(fileRoute.params, undefined, "GET")
+      );
+      assert.equal(fileResp.status, 200);
+      assert.deepEqual(fileResp.body, {
+        designJobs: [
+          {
+            jobId: "rflxdes_newer",
+            sessionId: "ses_1",
+            intent: "Retreat on low health",
+            status: "completed",
+            attempts: 2,
+            createdAt: 2_000,
+            updatedAt: 2_800,
+            completedAt: 2_800,
+            summary: "Mounted player.hurt reflex",
+            mountedOrderIds: ["ord_1"],
+            reusedOrderIds: ["ord_0"],
+            replacedOrderIds: ["ord_old"],
+          },
+          {
+            jobId: "rflxdes_older",
+            sessionId: "ses_1",
+            intent: "Seal exposed lava",
+            status: "cannot_fulfill",
+            attempts: 1,
+            createdAt: 1_000,
+            updatedAt: 1_500,
+            completedAt: 1_500,
+            missingFacts: ["no solid blocks in inventory"],
+          },
+        ],
+      });
+
+      // Uses service.reflexDesignJobs when present and sanitizes local filesystem paths & newlines
+      const serviceBacked = build({
+        dataDir: dir,
+        reflexDesignJobs: [
+          {
+            jobId: "rflxdes_fail",
+            sessionId: "ses_1",
+            intent: "Broken compile",
+            status: "failed",
+            attempts: 3,
+            createdAt: 3_000,
+            updatedAt: 3_500,
+            errorMessage:
+              "ENOENT reading E:\\LudensAgent\\secret\\contract.json\nextra line",
+          },
+        ],
+      });
+      const svcRoute = serviceBacked.handler(
+        "GET",
+        "/api/v1/sessions/s1/reflex-activity"
+      );
+      const svcResp = await svcRoute.handler(
+        context(svcRoute.params, undefined, "GET")
+      );
+      assert.equal(svcResp.status, 200);
+      const svcBody = svcResp.body as {
+        designJobs: { jobId: string; errorMessage?: string }[];
+      };
+      assert.equal(svcBody.designJobs.length, 1);
+      assert.equal(svcBody.designJobs[0]?.jobId, "rflxdes_fail");
+      assert.equal(
+        svcBody.designJobs[0]?.errorMessage,
+        "ENOENT reading [path] extra line"
+      );
+
+      // 404 when session does not exist
+      const missing = build({ dataDir: dir, stateOverride: null });
+      const missingRoute = missing.handler(
+        "GET",
+        "/api/v1/sessions/s1/reflex-activity"
       );
       await assert.rejects(
         async () => missingRoute.handler(context(missingRoute.params, undefined, "GET")),

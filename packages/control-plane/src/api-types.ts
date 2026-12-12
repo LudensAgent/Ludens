@@ -1049,20 +1049,165 @@ export interface WorkingContextView {
   readonly updatedAt?: number;
 }
 
+export type ReflexOperatorView = "eq" | "ne" | "lt" | "gt" | "in" | "exists";
+
+export interface ReflexConditionView {
+  readonly field: string;
+  readonly op: ReflexOperatorView;
+  readonly value?: string | number | boolean | readonly string[];
+}
+
+export type SkillIrValueExpressionView =
+  | {
+      readonly type: "literal";
+      readonly value: string | number | boolean | null;
+    }
+  | {
+      readonly type: "ref";
+      readonly source: "input" | "item";
+      readonly path: readonly string[];
+    }
+  | {
+      readonly type: "ref";
+      readonly source: "call";
+      readonly callId: string;
+      readonly path: readonly string[];
+    }
+  | {
+      readonly type: "object";
+      readonly fields: Readonly<Record<string, SkillIrValueExpressionView>>;
+    }
+  | {
+      readonly type: "array";
+      readonly items: readonly SkillIrValueExpressionView[];
+    };
+
+export type SkillIrComparisonOperatorView =
+  | "eq"
+  | "neq"
+  | "lt"
+  | "lte"
+  | "gt"
+  | "gte";
+
+export type SkillIrConditionView =
+  | {
+      readonly op: "compare";
+      readonly cmp: SkillIrComparisonOperatorView;
+      readonly left: SkillIrValueExpressionView;
+      readonly right: SkillIrValueExpressionView;
+    }
+  | {
+      readonly op: "exists";
+      readonly value: SkillIrValueExpressionView;
+    }
+  | {
+      readonly op: "not";
+      readonly value: SkillIrConditionView;
+    }
+  | {
+      readonly op: "and" | "or";
+      readonly values: readonly SkillIrConditionView[];
+    };
+
+export type SkillIrNodeView =
+  | {
+      readonly type: "sequence";
+      readonly steps: readonly SkillIrNodeView[];
+    }
+  | {
+      readonly type: "call";
+      readonly callId: string;
+      readonly target: {
+        readonly namespace: string;
+        readonly skillId: string;
+        readonly version: string;
+        readonly contentHash?: string;
+      };
+      readonly inputs: Readonly<Record<string, SkillIrValueExpressionView>>;
+    }
+  | {
+      readonly type: "if";
+      readonly condition: SkillIrConditionView;
+      readonly then: SkillIrNodeView;
+      readonly else?: SkillIrNodeView;
+      readonly unknown?: SkillIrNodeView;
+      readonly onFalse?: "continue" | "stop";
+      readonly onUnknown?: "continue" | "stop";
+    }
+  | {
+      readonly type: "foreach";
+      readonly over: SkillIrValueExpressionView;
+      readonly itemAs: string;
+      readonly maxItems: number;
+      readonly body: SkillIrNodeView;
+    }
+  | {
+      readonly type: "repeat";
+      readonly maxIterations: number;
+      readonly body: SkillIrNodeView;
+      readonly until?: SkillIrConditionView;
+    };
+
+export interface SkillIrDocumentView {
+  readonly format: "ludens.skill-ir";
+  readonly schemaVersion: 1;
+  readonly root: SkillIrNodeView;
+  readonly outputs?: Readonly<Record<string, SkillIrValueExpressionView>>;
+}
+
 export interface StandingOrderView {
   readonly id: string;
   readonly eventType: string;
+  readonly conditions?: readonly ReflexConditionView[];
   readonly skill?: {
     readonly namespace: string;
     readonly skillId: string;
     readonly version: string;
+    readonly contentHash?: string;
   };
+  readonly inputs?: Readonly<Record<string, unknown>>;
+  readonly program?: SkillIrDocumentView;
+  readonly summarySkills?: readonly string[];
+  readonly interruptActive?: boolean;
+  readonly note?: string;
   readonly createdAt: number;
   readonly expiresAt: number;
   readonly maxTriggers: number;
   readonly cooldownSeconds: number;
   readonly triggerCount: number;
+  readonly preemptedCount?: number;
+  readonly lastPreemptedAt?: number;
+  readonly rejectedCount?: number;
   readonly lastTriggeredAt?: number;
+}
+
+export type ReflexDesignJobStatusView =
+  | "running"
+  | "completed"
+  | "cannot_fulfill"
+  | "failed"
+  | "cancelled";
+
+export interface ReflexDesignJobView {
+  readonly jobId: string;
+  readonly sessionId: string;
+  readonly intent: string;
+  readonly status: ReflexDesignJobStatusView;
+  readonly attempts: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly completedAt?: number;
+  readonly summary?: string;
+  readonly mountedOrderIds?: readonly string[];
+  readonly reusedOrderIds?: readonly string[];
+  readonly replacedOrderIds?: readonly string[];
+  readonly missingFacts?: readonly string[];
+  readonly errorMessage?: string;
+}
+
+export interface ReflexActivityResponse {
+  readonly designJobs: readonly ReflexDesignJobView[];
 }
 
 export type ControlEventTypeView =

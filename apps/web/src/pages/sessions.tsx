@@ -1,7 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type FormEvent,
+} from "react";
 import type {
   AgentProfileView,
   CatalogEntryView,
+  ReflexDesignJobView,
   RunDetailView,
   SessionAffectStatusView,
   SessionStateView,
@@ -50,8 +59,18 @@ import {
   formatCurrency,
   loadSavedPricing,
 } from "@ludensagent/web/pages/llm-cost";
+import {
+  describeReflexCondition,
+  describeStandingOrderAction,
+  summarizeReflexDesignJob,
+} from "@ludensagent/web/pages/reflex-format";
 import { SessionLlmPanel } from "@ludensagent/web/pages/session-llm-panel";
-import { SessionMindPanel } from "@ludensagent/web/pages/session-mind-panel";
+import {
+  PaginationBar,
+  SessionMindPanel,
+  WorkspaceCard,
+  classifyWorkspaceEntries,
+} from "@ludensagent/web/pages/session-mind-panel";
 import { SessionUsagePanel } from "@ludensagent/web/pages/session-usage-panel";
 import {
   ExecutionJournalView,
@@ -493,6 +512,18 @@ export function SessionPage({
         : Promise.resolve(null),
     [sessionKey, shouldLoadReflexes]
   );
+  const reflexActivityRes = useResource(
+    (signal) =>
+      shouldLoadReflexes
+        ? api.getReflexActivity(sessionKey, { signal }).catch((err: unknown) => {
+            if (isApiError(err) && err.status === 404) {
+              return { designJobs: [] };
+            }
+            throw err;
+          })
+        : Promise.resolve(null),
+    [sessionKey, shouldLoadReflexes]
+  );
   const agendaRes = useResource(
     (signal) =>
       shouldLoadMind
@@ -529,7 +560,10 @@ export function SessionPage({
       setSkillMetricsReload((current) => current + 1);
     }
     workspaceRes.reload();
-    if (shouldLoadReflexes) reflexesRes.reload();
+    if (shouldLoadReflexes) {
+      reflexesRes.reload();
+      reflexActivityRes.reload();
+    }
     if (shouldLoadMind) {
       agendaRes.reload();
       affectRes.reload();
@@ -546,6 +580,7 @@ export function SessionPage({
     workspaceRes.reload,
     shouldLoadReflexes,
     reflexesRes.reload,
+    reflexActivityRes.reload,
     shouldLoadMind,
     agendaRes.reload,
     affectRes.reload,
@@ -1483,13 +1518,26 @@ export function SessionPage({
         </div>
       ) : activeTab === "workspace" ? (
         <WorkspaceTab
+          sessionKey={sessionKey}
           workspace={workspace}
+          workspaces={workspaceRes.data?.workspaces ?? (workspace !== null ? [workspace] : [])}
+          workspaceLoading={workspaceRes.loading}
           error={workspaceRes.error}
           brief={detail.data?.spec?.brief}
           driver={detail.data?.driver ?? null}
+          reflexEnabled={detail.data?.spec?.driver.reflexEnabled !== false}
           counters={detail.data?.counters}
           heartbeats={live.heartbeats}
           reflexes={reflexes}
+          reflexesError={reflexesRes.error}
+          designJobs={reflexActivityRes.data?.designJobs ?? []}
+          designJobsError={reflexActivityRes.error}
+          onRefresh={() => {
+            detail.reload();
+            workspaceRes.reload();
+            reflexesRes.reload();
+            reflexActivityRes.reload();
+          }}
         />
       ) : activeTab === "mind" ? (
         <SessionMindPanel
@@ -1941,15 +1989,26 @@ function ExecutionPanel({
 }
 
 function WorkspaceTab({
+  sessionKey,
   workspace,
+  workspaces,
+  workspaceLoading,
   error,
   brief,
   driver,
+  reflexEnabled,
   counters,
   heartbeats,
   reflexes,
+  reflexesError,
+  designJobs,
+  designJobsError,
+  onRefresh,
 }: {
+  readonly sessionKey: string;
   readonly workspace: WorkingContextView | null;
+  readonly workspaces: readonly WorkingContextView[];
+  readonly workspaceLoading: boolean;
   readonly error: unknown;
   readonly brief:
     | { readonly goal?: { readonly description: string }; readonly note?: string }
@@ -1961,20 +2020,190 @@ function WorkspaceTab({
     readonly runsThisWindow: number;
     readonly lastError: string | null;
   } | null;
+  readonly reflexEnabled: boolean;
   readonly counters:
     | { readonly runsThisWindow: number; readonly openExecutions: number }
     | undefined;
   readonly heartbeats: SessionLiveModel["heartbeats"];
   readonly reflexes: readonly StandingOrderView[];
+  readonly reflexesError: unknown;
+  readonly designJobs: readonly ReflexDesignJobView[];
+  readonly designJobsError: unknown;
+  readonly onRefresh: () => void;
 }) {
+  const [wsFilter, setWsFilter] = useState<"current" | "suspended" | "all">(
+    "current"
+  );
+  const [wsPage, setWsPage] = useState(1);
+  const [wsPageSize, setWsPageSize] = useState(10);
+
+  const [reflexFilter, setReflexFilter] = useState<"all" | "active" | "inactive">(
+    "all"
+  );
+  const [reflexPage, setReflexPage] = useState(1);
+  const [reflexPageSize, setReflexPageSize] = useState(10);
+
+  const [jobFilter, setJobFilter] = useState<
+    "all" | "running" | "completed" | "unfulfilled"
+  >("all");
+  const [jobPage, setJobPage] = useState(1);
+  const [jobPageSize, setJobPageSize] = useState(10);
+
+  useEffect(() => {
+    setWsPage(1);
+  }, [wsFilter, sessionKey]);
+
+  useEffect(() => {
+    setReflexPage(1);
+  }, [reflexFilter, sessionKey]);
+
+  useEffect(() => {
+    setJobPage(1);
+  }, [jobFilter, sessionKey]);
+
+  const activeWorkspaceId = workspace?.workspaceId;
+  const wsEntries = useMemo(
+    () => classifyWorkspaceEntries(workspaces, activeWorkspaceId),
+    [workspaces, activeWorkspaceId]
+  );
+
+  const visibleWorkspaces = useMemo(
+    () =>
+      wsEntries.filter(({ status }) => {
+        if (wsFilter === "all") return true;
+        if (wsFilter === "suspended") return status === "suspended";
+        return status !== "closed" && status !== "unknown";
+      }),
+    [wsEntries, wsFilter]
+  );
+
+  const safeWsPage = Math.min(
+    wsPage,
+    Math.max(1, Math.ceil(visibleWorkspaces.length / wsPageSize))
+  );
+  const pagedWorkspaces = visibleWorkspaces.slice(
+    (safeWsPage - 1) * wsPageSize,
+    safeWsPage * wsPageSize
+  );
+
+  const now = Date.now();
+  const isOrderActive = (order: StandingOrderView): boolean =>
+    order.triggerCount < order.maxTriggers && order.expiresAt > now;
+
+  const activeReflexCount = reflexes.filter(isOrderActive).length;
+  const filteredReflexes =
+    reflexFilter === "active"
+      ? reflexes.filter(isOrderActive)
+      : reflexFilter === "inactive"
+        ? reflexes.filter((order) => !isOrderActive(order))
+        : reflexes;
+
+  const safeReflexPage = Math.min(
+    reflexPage,
+    Math.max(1, Math.ceil(filteredReflexes.length / reflexPageSize))
+  );
+  const pagedReflexes = filteredReflexes.slice(
+    (safeReflexPage - 1) * reflexPageSize,
+    safeReflexPage * reflexPageSize
+  );
+
+  const filteredDesignJobs = useMemo(() => {
+    if (jobFilter === "running") {
+      return designJobs.filter((job) => job.status === "running");
+    }
+    if (jobFilter === "completed") {
+      return designJobs.filter((job) => job.status === "completed");
+    }
+    if (jobFilter === "unfulfilled") {
+      return designJobs.filter(
+        (job) =>
+          job.status === "cannot_fulfill" ||
+          job.status === "failed" ||
+          job.status === "cancelled"
+      );
+    }
+    return designJobs;
+  }, [designJobs, jobFilter]);
+
+  const safeJobPage = Math.min(
+    jobPage,
+    Math.max(1, Math.ceil(filteredDesignJobs.length / jobPageSize))
+  );
+  const pagedDesignJobs = filteredDesignJobs.slice(
+    (safeJobPage - 1) * jobPageSize,
+    safeJobPage * jobPageSize
+  );
+
   return (
-    <div className={`${styles.bottomGrid} view-enter`}>
-      <section className="panel stack" aria-label={tr("Agent 工作区", "Agent Workspace")}>
+    <div className="stack view-enter">
+      {/* 1. Agent Workspace (Top) */}
+      <section
+        className="panel stack"
+        aria-label={tr("Agent 工作区", "Agent Workspace")}
+      >
         <div className={styles.sectionHead}>
-          <h2>{tr("Agent 工作区", "Agent Workspace")}</h2>
-          <Badge>{tr("只读", "Read-only")}</Badge>
+          <div className={styles.traceRow}>
+            <h2>{tr("Agent 工作区", "Agent Workspace")}</h2>
+            <Badge>{tr("只读", "Read-only")}</Badge>
+            {workspaces.length > 0 && (
+              <>
+                <Badge>
+                  {tr("长期项目", "Projects")}{" "}
+                  {workspaces.filter((w) => w.horizon === "project").length}
+                </Badge>
+                <Badge tone="positive">
+                  {tr("进行中", "Active")}{" "}
+                  {
+                    wsEntries.filter(
+                      ({ status }) => status === "current" || status === "open"
+                    ).length
+                  }
+                </Badge>
+                <Badge tone="warning">
+                  {tr("已挂起", "Suspended")}{" "}
+                  {
+                    wsEntries.filter(({ status }) => status === "suspended")
+                      .length
+                  }
+                </Badge>
+              </>
+            )}
+          </div>
+          <div className="toolbar">
+            {workspaces.length > 0 && (
+              <div
+                className="filter-pills"
+                role="group"
+                aria-label={tr("按状态筛选工作区", "Filter workspaces by status")}
+              >
+                {(
+                  [
+                    ["current", tr("活跃与挂起", "Active & Suspended")],
+                    ["suspended", tr("已挂起", "Suspended")],
+                    ["all", tr("全部", "All")],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className="filter-pill"
+                    aria-pressed={wsFilter === key}
+                    onClick={() => setWsFilter(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+            <button className="button sm" type="button" onClick={onRefresh}>
+              <IconRefresh size={13} />
+              <span>{tr("刷新", "Refresh")}</span>
+            </button>
+          </div>
         </div>
+
         <ErrorNote error={error} />
+
         {brief?.goal !== undefined && (
           <p className="note">
             {tr("初始目标建议（来源 ", "Initial goal suggestion (source ")}
@@ -1984,84 +2213,69 @@ function WorkspaceTab({
           </p>
         )}
         {brief?.note !== undefined && (
-          <p className="muted">{tr("操作员备注：", "Operator note: ")}{brief.note}</p>
+          <p className="muted">
+            {tr("操作员备注：", "Operator note: ")}
+            {brief.note}
+          </p>
         )}
-        {workspace === null ? (
+
+        {workspaceLoading && workspaces.length === 0 ? (
+          <p className="muted" role="status">
+            {tr("正在读取工作区记录…", "Loading workspace records…")}
+          </p>
+        ) : workspaces.length === 0 ? (
           <EmptyState
             icon={<IconLayers size={18} />}
             title={tr("没有活动的 Agent 工作区", "No active Agent Workspace")}
             description={tr(
-              "Agent 创建或更新工作区后，其摘要、发现、约束与冲突将在此只读展示。",
-              "Once the Agent creates or updates a workspace, its summary, findings, constraints, and conflicts appear here read-only."
+              "Agent 创建或更新工作区后，其目标、阶段清单、发现、约束与冲突将在此只读展示。",
+              "Once the Agent creates or updates a workspace, its goals, checklists, findings, constraints, and conflicts appear here read-only."
             )}
           />
+        ) : visibleWorkspaces.length === 0 ? (
+          <p className="muted">
+            {tr("当前筛选条件下没有工作区。", "No workspaces match this filter.")}
+          </p>
         ) : (
           <>
-            <p>{workspace.summary ?? tr("工作区暂无摘要。", "Workspace has no summary yet.")}</p>
-            <dl className={styles.facts}>
-              <dt>Workspace</dt>
-              <dd className="mono">{workspace.workspaceId}</dd>
-              <dt>Revision</dt>
-              <dd className="mono">{workspace.revision}</dd>
-              <dt>{tr("生命周期", "Lifecycle")}</dt>
-              <dd>{workspace.lifecycle ?? tr("未知", "Unknown")}</dd>
-              <dt>{tr("任务引用", "Task Ref")}</dt>
-              <dd className="mono">{workspace.taskRef ?? "—"}</dd>
-            </dl>
-            {workspace.findings !== undefined && workspace.findings.length > 0 && (
-              <details className={styles.disclosure} open>
-                <summary>{tr(`发现 (${workspace.findings.length})`, `Findings (${workspace.findings.length})`)}</summary>
-                <ul className={styles.recordList}>
-                  {workspace.findings.map((finding, index) => (
-                    <li key={index}>
-                      <span>{finding.statement}</span>
-                      <Badge>{finding.kind ?? "unknown"}</Badge>
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            )}
-            {workspace.constraints !== undefined &&
-              workspace.constraints.length > 0 && (
-                <details className={styles.disclosure} open>
-                  <summary>{tr(`约束 (${workspace.constraints.length})`, `Constraints (${workspace.constraints.length})`)}</summary>
-                  <ul className={styles.recordList}>
-                    {workspace.constraints.map((constraint, index) => (
-                      <li key={index}>{constraint.text}</li>
-                    ))}
-                  </ul>
-                </details>
-              )}
-            {workspace.uncertainties !== undefined &&
-              workspace.uncertainties.length > 0 && (
-                <details className={styles.disclosure}>
-                  <summary>{tr(`不确定项 (${workspace.uncertainties.length})`, `Uncertainties (${workspace.uncertainties.length})`)}</summary>
-                  <ul className={styles.recordList}>
-                    {workspace.uncertainties.map((item) => (
-                      <li key={item}>{item}</li>
-                    ))}
-                  </ul>
-                </details>
-              )}
-            {workspace.conflicts !== undefined &&
-              workspace.conflicts.length > 0 && (
-                <details className={styles.disclosure}>
-                  <summary>{tr(`冲突 (${workspace.conflicts.length})`, `Conflicts (${workspace.conflicts.length})`)}</summary>
-                  <ul className={styles.recordList}>
-                    {workspace.conflicts.map((item) => (
-                      <li key={item}>{item}</li>
-                    ))}
-                  </ul>
-                </details>
-              )}
+            <div className="stack">
+              {pagedWorkspaces.map(({ workspace: item, status }) => (
+                <WorkspaceCard
+                  key={item.workspaceId}
+                  workspace={item}
+                  status={status}
+                />
+              ))}
+            </div>
+            <PaginationBar
+              total={visibleWorkspaces.length}
+              page={safeWsPage}
+              pageSize={wsPageSize}
+              onPageChange={setWsPage}
+              onPageSizeChange={setWsPageSize}
+              unit={tr("个工作区", "workspaces")}
+            />
           </>
         )}
       </section>
 
-      <section className="panel stack" aria-label={tr("Driver 与常备响应", "Driver & Reflexes")}>
+      {/* 2. Compact Driver Runtime Strip */}
+      <section
+        className="panel stack-sm"
+        aria-label={tr("Driver 运行状态", "Driver Runtime")}
+      >
         <div className={styles.sectionHead}>
-          <h2>{tr("Driver 与常备响应", "Driver & Reflexes")}</h2>
-          <Badge dot tone={driver?.limited ? "warning" : driver?.active ? "positive" : "neutral"}>
+          <h2>{tr("Driver 运行状态", "Driver Runtime")}</h2>
+          <Badge
+            dot
+            tone={
+              driver?.limited
+                ? "warning"
+                : driver?.active
+                  ? "positive"
+                  : "neutral"
+            }
+          >
             {driver?.limited
               ? tr("限速中", "Rate-limited")
               : driver?.active
@@ -2071,52 +2285,541 @@ function WorkspaceTab({
         </div>
         {driver?.lastError !== null && driver?.lastError !== undefined && (
           <p className="note" role="alert">
-            {tr("Driver 最近错误：", "Latest Driver error: ")}{driver.lastError}
+            {tr("Driver 最近错误：", "Latest Driver error: ")}
+            {driver.lastError}
           </p>
         )}
-        <dl className={styles.facts}>
-          <dt>{tr("本次观察心跳", "Observed Heartbeats")}</dt>
-          <dd>{tr(`${heartbeats.length} 次`, `${heartbeats.length}`)}</dd>
-          <dt>{tr("最近心跳", "Last Heartbeat")}</dt>
-          <dd className="mono">{shortTime(heartbeats.at(-1)?.at)}</dd>
-          <dt>{tr("最近限额窗口 Run", "Window Runs")}</dt>
-          <dd className="mono">{counters?.runsThisWindow ?? "—"}</dd>
-          <dt>{tr("未处理执行", "Open Executions")}</dt>
-          <dd className="mono">{counters?.openExecutions ?? "—"}</dd>
-          <dt>{tr("待处理唤醒", "Pending Wakeups")}</dt>
-          <dd className="mono">{driver?.pendingMissedWakeups ?? "—"}</dd>
-          <dt>{tr("限速状态", "Rate Limited")}</dt>
-          <dd>{driver?.limited === true ? tr("是", "Yes") : tr("否", "No")}</dd>
-        </dl>
-        <div className="stack-sm">
-          <h3>{tr("常备响应（Reflex）", "Standing Orders (Reflex)")}</h3>
-          {reflexes.length === 0 ? (
-            <p className="muted">{tr("当前无已登记的常备响应。", "No standing orders registered.")}</p>
-          ) : (
-            <ul className={styles.recordList}>
-              {reflexes.map((order) => (
-                <li key={order.id}>
-                  <div>
-                    <code>{order.id}</code>
-                    <div className="muted">{tr("事件", "Event")} {order.eventType}</div>
-                  </div>
-                  <Badge>
-                    {tr(
-                      `触发 ${order.triggerCount}/${order.maxTriggers}`,
-                      `Triggered ${order.triggerCount}/${order.maxTriggers}`
-                    )}
-                  </Badge>
-                </li>
-              ))}
-            </ul>
-          )}
+        <div className={styles.driverStripGrid}>
+          <div className={styles.driverStripTile}>
+            <span>{tr("本次观察心跳", "Observed Heartbeats")}</span>
+            <strong>{tr(`${heartbeats.length} 次`, `${heartbeats.length}`)}</strong>
+          </div>
+          <div className={styles.driverStripTile}>
+            <span>{tr("最近心跳", "Last Heartbeat")}</span>
+            <strong className="mono">{shortTime(heartbeats.at(-1)?.at)}</strong>
+          </div>
+          <div className={styles.driverStripTile}>
+            <span>{tr("窗口内 Run 数", "Window Runs")}</span>
+            <strong className="mono">{counters?.runsThisWindow ?? "—"}</strong>
+          </div>
+          <div className={styles.driverStripTile}>
+            <span>{tr("未处理执行", "Open Executions")}</span>
+            <strong className="mono">{counters?.openExecutions ?? "—"}</strong>
+          </div>
+          <div className={styles.driverStripTile}>
+            <span>{tr("待处理唤醒", "Pending Wakeups")}</span>
+            <strong className="mono">{driver?.pendingMissedWakeups ?? "—"}</strong>
+          </div>
+          <div className={styles.driverStripTile}>
+            <span>{tr("限速状态", "Rate Limited")}</span>
+            <strong>{driver?.limited === true ? tr("是", "Yes") : tr("否", "No")}</strong>
+          </div>
         </div>
         <small className="muted">
           {tr(
-            "心跳计数仅统计本次观察实际收到的事件；断流缺口不补造。常备响应由 Agent 登记、系统代为执行；默认关闭。",
-            "Heartbeat count reflects events actually received in this observation; stream gaps are not backfilled. Standing orders are registered by the Agent and executed by the runtime; disabled by default."
+            "心跳计数仅统计本次观察实际收到的事件；断流缺口不补造。",
+            "Heartbeat count reflects events actually received in this observation; stream gaps are not backfilled."
           )}
         </small>
+      </section>
+
+      {/* 3. Standing Orders (Reflex) — Moved Below Workspace */}
+      <section
+        className="panel stack"
+        aria-label={tr("常备响应（Reflex）", "Standing Orders (Reflex)")}
+      >
+        <div className={styles.sectionHead}>
+          <div className={styles.traceRow}>
+            <IconZap size={15} className={styles.accentIcon} />
+            <h2>{tr("常备响应（Reflex）", "Standing Orders (Reflex)")}</h2>
+            <Badge tone={reflexEnabled ? "info" : "neutral"} dot>
+              {reflexEnabled
+                ? tr("常备响应已启用", "Reflex Enabled")
+                : tr("常备响应已关闭", "Reflex Disabled")}
+            </Badge>
+            <Badge tone={activeReflexCount > 0 ? "positive" : "neutral"}>
+              {tr(
+                `${activeReflexCount} 生效中 / 共 ${reflexes.length} 条`,
+                `${activeReflexCount} active / ${reflexes.length} total`
+              )}
+            </Badge>
+          </div>
+          <div className="toolbar">
+            {reflexes.length > 0 && (
+              <div
+                className="filter-pills"
+                role="group"
+                aria-label={tr("筛选常备响应", "Filter standing orders")}
+              >
+                {(
+                  [
+                    ["all", tr("全部", "All")],
+                    ["active", tr("生效中", "Active")],
+                    ["inactive", tr("已耗尽或过期", "Exhausted / Expired")],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className="filter-pill"
+                    aria-pressed={reflexFilter === key}
+                    onClick={() => setReflexFilter(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+            <button className="button sm" type="button" onClick={onRefresh}>
+              <IconRefresh size={13} />
+              <span>{tr("刷新", "Refresh")}</span>
+            </button>
+          </div>
+        </div>
+
+        <ErrorNote error={reflexesError} />
+
+        {reflexes.length === 0 ? (
+          <EmptyState
+            icon={<IconZap size={18} />}
+            title={tr("当前无已登记的常备响应", "No standing orders registered")}
+            description={tr(
+              "当 Agent 通过 reflex__design 编译登记反应策略后，会在匹配的游戏事件到达时由运行时按有界 IR 步骤自动执行，并在此展示完整触发条件与动作说明。",
+              "Once the Agent compiles and mounts a standing reaction via reflex__design, the runtime executes its bounded IR steps on matching game events and displays the conditions and steps here."
+            )}
+          />
+        ) : filteredReflexes.length === 0 ? (
+          <p className="muted">
+            {tr(
+              "当前筛选条件下没有常备响应记录。",
+              "No standing orders match the current filter."
+            )}
+          </p>
+        ) : (
+          <>
+            <div className={styles.authorJobList}>
+              {pagedReflexes.map((order) => {
+                const active = isOrderActive(order);
+                const exhausted = order.triggerCount >= order.maxTriggers;
+                const irSteps = describeStandingOrderAction(order);
+                const conditions = order.conditions ?? [];
+
+                return (
+                  <article
+                    key={order.id}
+                    className={styles.reflexCard}
+                    data-state={active ? "active" : "inactive"}
+                  >
+                    <header className={styles.authorJobHead}>
+                      <div className={styles.authorJobTitle}>
+                        <Badge
+                          tone={
+                            active
+                              ? "positive"
+                              : exhausted
+                                ? "neutral"
+                                : "warning"
+                          }
+                          dot={active}
+                        >
+                          {active
+                            ? tr("生效中", "Active")
+                            : exhausted
+                              ? tr("触发次数已用尽", "Budget Exhausted")
+                              : tr("已过期", "Expired")}
+                        </Badge>
+                        {order.interruptActive === true && (
+                          <Badge tone="warning">
+                            {tr("可打断当前动作", "Interrupts Active Action")}
+                          </Badge>
+                        )}
+                        {order.interruptActive === false && (
+                          <Badge tone="neutral">
+                            {tr("不打断当前动作", "Non-Interrupting")}
+                          </Badge>
+                        )}
+                        <strong>
+                          {order.note !== undefined && order.note.length > 0
+                            ? order.note
+                            : tr(
+                                `响应事件 ${order.eventType}`,
+                                `React to ${order.eventType}`
+                              )}
+                        </strong>
+                      </div>
+                      <div className={styles.authorJobMeta}>
+                        <code>{order.id}</code>
+                        <Badge tone="info">
+                          {tr(
+                            `触发 ${order.triggerCount}/${order.maxTriggers}`,
+                            `Triggered ${order.triggerCount}/${order.maxTriggers}`
+                          )}
+                        </Badge>
+                      </div>
+                    </header>
+
+                    {/* Trigger Conditions in Plain Language */}
+                    <div className={styles.reflexBlock}>
+                      <span className={styles.reflexBlockTitle}>
+                        {tr("触发时机与过滤条件", "Trigger Event & Filter Conditions")}
+                      </span>
+                      <div className={styles.traceRow}>
+                        <span>
+                          {tr("当收到事件 ", "When event ")}
+                          <code>{order.eventType}</code>
+                          {conditions.length > 0
+                            ? tr(" 且同时满足：", " arrives and all hold:")
+                            : tr(
+                                " 时立即触发（无额外过滤条件）",
+                                " arrives (no extra filter conditions)"
+                              )}
+                        </span>
+                      </div>
+                      {conditions.length > 0 && (
+                        <ul className={styles.reflexConditionList}>
+                          {conditions.map((cond, idx) => (
+                            <li
+                              key={`${cond.field}-${cond.op}-${idx}`}
+                              className={styles.reflexConditionPill}
+                            >
+                              {describeReflexCondition(cond)}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+
+                    {/* Human-Readable IR Execution Steps */}
+                    <div className={styles.reflexBlock}>
+                      <span className={styles.reflexBlockTitle}>
+                        {tr(
+                          "触发后自动执行的动作流程（IR 人话解析）",
+                          "Automatic Action Sequence (Human-Readable IR)"
+                        )}
+                      </span>
+                      <ol className={styles.reflexIrSteps}>
+                        {irSteps.map((step) => (
+                          <li
+                            key={step.key}
+                            className={styles.reflexIrStep}
+                            style={
+                              step.depth > 0
+                                ? { marginInlineStart: `${step.depth * 18}px` }
+                                : undefined
+                            }
+                          >
+                            <div className={styles.reflexIrStepHead}>
+                              <Badge tone="info">{step.badge}</Badge>
+                              <span>{step.text}</span>
+                            </div>
+                            {step.params !== undefined &&
+                              step.params.length > 0 && (
+                                <div className={styles.reflexParamList}>
+                                  {step.params.map((param) => (
+                                    <span
+                                      key={param.name}
+                                      className={styles.reflexParamChip}
+                                    >
+                                      <code>{param.name}</code>
+                                      <span>=</span>
+                                      <span>{param.value}</span>
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                          </li>
+                        ))}
+                      </ol>
+                    </div>
+
+                    {/* Runtime Counters & Timestamps */}
+                    <div className={styles.authorJobSkills}>
+                      <Badge tone="neutral">
+                        {tr(
+                          `冷却 ${order.cooldownSeconds} 秒`,
+                          `Cooldown ${order.cooldownSeconds}s`
+                        )}
+                      </Badge>
+                      {order.preemptedCount !== undefined && (
+                        <Badge tone="neutral">
+                          {tr(
+                            `抢占打断 ${order.preemptedCount} 次`,
+                            `Preempted ${order.preemptedCount}`
+                          )}
+                        </Badge>
+                      )}
+                      {order.rejectedCount !== undefined && (
+                        <Badge tone="neutral">
+                          {tr(
+                            `条件/冷却跳过 ${order.rejectedCount} 次`,
+                            `Skipped/Rejected ${order.rejectedCount}`
+                          )}
+                        </Badge>
+                      )}
+                      {order.summarySkills !== undefined &&
+                        order.summarySkills.map((skill) => (
+                          <Badge key={skill} tone="neutral">
+                            <code>{skill}</code>
+                          </Badge>
+                        ))}
+                      <span className="mono muted">
+                        {order.lastTriggeredAt !== undefined
+                          ? tr(
+                              `最近触发 ${formatTime(order.lastTriggeredAt)}`,
+                              `Last triggered ${formatTime(order.lastTriggeredAt)}`
+                            )
+                          : tr("尚未触发", "Not triggered yet")}
+                      </span>
+                      <span className="mono muted">
+                        {tr(
+                          `有效至 ${formatTime(order.expiresAt)}`,
+                          `Expires ${formatTime(order.expiresAt)}`
+                        )}
+                      </span>
+                    </div>
+
+                    {(order.program !== undefined ||
+                      order.inputs !== undefined) && (
+                      <details className={styles.authorJobDetails}>
+                        <summary>
+                          {tr(
+                            "查看原始 IR 指令结构（JSON）",
+                            "View raw IR program (JSON)"
+                          )}
+                        </summary>
+                        <div className={styles.authorJobRawGrid}>
+                          <div className={styles.authorJobRawBlock}>
+                            <pre className="mono">
+                              {JSON.stringify(
+                                order.program ?? {
+                                  skill: order.skill,
+                                  inputs: order.inputs,
+                                },
+                                null,
+                                2
+                              )}
+                            </pre>
+                          </div>
+                        </div>
+                      </details>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+            <PaginationBar
+              total={filteredReflexes.length}
+              page={safeReflexPage}
+              pageSize={reflexPageSize}
+              onPageChange={setReflexPage}
+              onPageSizeChange={setReflexPageSize}
+              unit={tr("条常备响应", "standing orders")}
+            />
+          </>
+        )}
+        <small className="muted">
+          {tr(
+            "常备响应由 Agent 自主委托 reflex__design 编译登记，事件到达时由运行时按已验证的有界 IR 代为执行；默认开启。",
+            "Standing orders are registered by the Agent via reflex__design and executed by the runtime using validated bounded IR; enabled by default."
+          )}
+        </small>
+      </section>
+
+      {/* 4. Async Reflex Compiler Subagent Jobs (reflex__design) */}
+      <section
+        className="panel stack"
+        aria-label={tr("后台反射编译任务", "Background Reflex Compiler Jobs")}
+      >
+        <div className={styles.sectionHead}>
+          <div className={styles.traceRow}>
+            <h2>
+              {tr(
+                "后台反射编译任务（reflex__design）",
+                "Background Reflex Compiler Jobs (reflex__design)"
+              )}
+            </h2>
+            <Badge
+              tone={
+                designJobs.some((job) => job.status === "running")
+                  ? "info"
+                  : "neutral"
+              }
+            >
+              {tr(
+                `${designJobs.filter((j) => j.status === "running").length} 编译中 / 共 ${designJobs.length} 条`,
+                `${designJobs.filter((j) => j.status === "running").length} compiling / ${designJobs.length} total`
+              )}
+            </Badge>
+          </div>
+          <div className="toolbar">
+            {designJobs.length > 0 && (
+              <div
+                className="filter-pills"
+                role="group"
+                aria-label={tr("筛选反射编译任务", "Filter reflex compiler jobs")}
+              >
+                {(
+                  [
+                    ["all", tr("全部", "All")],
+                    ["running", tr("进行中", "In Progress")],
+                    ["completed", tr("已编译挂载", "Mounted")],
+                    ["unfulfilled", tr("未满足或失败", "Unfulfilled / Failed")],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className="filter-pill"
+                    aria-pressed={jobFilter === key}
+                    onClick={() => setJobFilter(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+            <button className="button sm" type="button" onClick={onRefresh}>
+              <IconRefresh size={13} />
+              <span>{tr("刷新", "Refresh")}</span>
+            </button>
+          </div>
+        </div>
+
+        <ErrorNote error={designJobsError} />
+
+        {designJobs.length === 0 ? (
+          <EmptyState
+            icon={<IconWrench size={18} />}
+            title={tr(
+              "尚无后台反射编译记录",
+              "No background reflex compiler jobs yet"
+            )}
+            description={tr(
+              "当 Agent 调用 reflex__design 描述反应需求时，独立编译子 Agent 会在后台核对当前状态、能力与事件契约，编译生成有界 IR 常备响应并记录在此。",
+              "When the Agent delegates a reaction requirement to reflex__design, the isolated compiler subagent checks state, capabilities, and event schemas, compiles bounded IR standing orders, and records the job here."
+            )}
+          />
+        ) : filteredDesignJobs.length === 0 ? (
+          <p className="muted">
+            {tr(
+              "当前筛选条件下没有反射编译任务。",
+              "No reflex compiler jobs match the current filter."
+            )}
+          </p>
+        ) : (
+          <>
+            <div className={styles.authorJobList}>
+              {pagedDesignJobs.map((job) => {
+                const summary = summarizeReflexDesignJob(job);
+                const durationMs =
+                  job.completedAt !== undefined &&
+                  job.completedAt >= job.createdAt
+                    ? job.completedAt - job.createdAt
+                    : job.updatedAt >= job.createdAt
+                      ? job.updatedAt - job.createdAt
+                      : undefined;
+                const dataStatus =
+                  job.status === "completed"
+                    ? "completed"
+                    : job.status === "running"
+                      ? "running"
+                      : job.status === "cannot_fulfill"
+                        ? "warning"
+                        : "failed";
+
+                return (
+                  <article
+                    key={job.jobId}
+                    className={styles.authorJobCard}
+                    data-status={dataStatus}
+                  >
+                    <header className={styles.authorJobHead}>
+                      <div className={styles.authorJobTitle}>
+                        <Badge
+                          tone={summary.statusTone}
+                          dot={job.status === "running"}
+                          live={job.status === "running"}
+                        >
+                          {summary.statusLabel}
+                        </Badge>
+                        <strong>{summary.headline}</strong>
+                      </div>
+                      <div className={styles.authorJobMeta}>
+                        <span className="mono">{shortTime(job.updatedAt)}</span>
+                        {durationMs !== undefined && durationMs > 0 && (
+                          <span className="mono">
+                            {tr(
+                              `耗时 ${formatDuration(durationMs)}`,
+                              `Duration ${formatDuration(durationMs)}`
+                            )}
+                          </span>
+                        )}
+                        <span className="mono">
+                          {tr(
+                            `编译尝试 ${job.attempts} 次`,
+                            `${job.attempts} attempt(s)`
+                          )}
+                        </span>
+                        <code className="muted">{job.jobId}</code>
+                      </div>
+                    </header>
+
+                    <div className={styles.reflexBlock}>
+                      <span className={styles.reflexBlockTitle}>
+                        {tr("Agent 原始反应诉求（Intent）", "Agent Reaction Intent")}
+                      </span>
+                      <p className={styles.authorJobSummary}>{job.intent}</p>
+                    </div>
+
+                    <p className={styles.authorJobSummary}>
+                      {summary.plainSummary}
+                    </p>
+
+                    {job.missingFacts !== undefined &&
+                      job.missingFacts.length > 0 && (
+                        <ul className={styles.reflexConditionList}>
+                          {job.missingFacts.map((fact, idx) => (
+                            <li key={idx} className={styles.reflexConditionPill}>
+                              {tr(`缺少条件：${fact}`, `Missing: ${fact}`)}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+
+                    <div className={styles.authorJobSkills}>
+                      {job.mountedOrderIds?.map((id) => (
+                        <Badge key={`m-${id}`} tone="positive">
+                          {tr("新挂载 ", "Mounted ")}
+                          <code>{id}</code>
+                        </Badge>
+                      ))}
+                      {job.reusedOrderIds?.map((id) => (
+                        <Badge key={`r-${id}`} tone="info">
+                          {tr("复用 ", "Reused ")}
+                          <code>{id}</code>
+                        </Badge>
+                      ))}
+                      {job.replacedOrderIds?.map((id) => (
+                        <Badge key={`x-${id}`} tone="neutral">
+                          {tr("已替换 ", "Replaced ")}
+                          <code>{id}</code>
+                        </Badge>
+                      ))}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+            <PaginationBar
+              total={filteredDesignJobs.length}
+              page={safeJobPage}
+              pageSize={jobPageSize}
+              onPageChange={setJobPage}
+              onPageSizeChange={setJobPageSize}
+              unit={tr("条编译任务", "compiler jobs")}
+            />
+          </>
+        )}
       </section>
     </div>
   );
@@ -2364,80 +3067,6 @@ function summarizeAuthorJobInChinese(job: SkillAuthorJobView): {
       : tr(`${parts.join("，")}。`, `${parts.join("; ")}.`);
 
   return { headline, plainSummary };
-}
-
-function PaginationBar({
-  total,
-  page,
-  pageSize,
-  onPageChange,
-  onPageSizeChange,
-  unit,
-}: {
-  readonly total: number;
-  readonly page: number;
-  readonly pageSize: number;
-  readonly onPageChange: (nextPage: number) => void;
-  readonly onPageSizeChange: (nextSize: number) => void;
-  readonly unit?: string;
-}) {
-  const resolvedUnit = unit ?? tr("条", "items");
-  if (total <= 10 && pageSize === 10) return null;
-  const totalPages = Math.max(1, Math.ceil(total / pageSize));
-  const safePage = Math.min(Math.max(1, page), totalPages);
-  const start = total === 0 ? 0 : (safePage - 1) * pageSize + 1;
-  const end = Math.min(total, safePage * pageSize);
-
-  return (
-    <div className={styles.paginationBar} role="navigation" aria-label={tr("列表分页", "Pagination")}>
-      <span className={styles.paginationInfo}>
-        {tr("显示第 ", "Showing ")}
-        <strong className="mono">{start}–{end}</strong> {resolvedUnit}
-        {tr("，共 ", " of ")}
-        <strong className="mono">{total}</strong> {resolvedUnit}
-        {tr("（第 ", " (Page ")}
-        <span className="mono">{safePage} / {totalPages}</span>
-        {tr(" 页）", ")")}
-      </span>
-      <div className={styles.paginationControls}>
-        <label className={styles.pageSizeLabel}>
-          <span>{tr("每页", "Per page")}</span>
-          <select
-            className={styles.pageSizeSelect}
-            value={pageSize}
-            onChange={(event) => {
-              onPageSizeChange(Number(event.currentTarget.value));
-              onPageChange(1);
-            }}
-          >
-            {[10, 20, 50].map((size) => (
-              <option key={size} value={size}>
-                {size} {resolvedUnit}
-              </option>
-            ))}
-          </select>
-        </label>
-        <div className={styles.paginationButtons}>
-          <button
-            type="button"
-            className="button sm"
-            disabled={safePage <= 1}
-            onClick={() => onPageChange(safePage - 1)}
-          >
-            {tr("上一页", "Previous")}
-          </button>
-          <button
-            type="button"
-            className="button sm"
-            disabled={safePage >= totalPages}
-            onClick={() => onPageChange(safePage + 1)}
-          >
-            {tr("下一页", "Next")}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
 }
 
 function SkillsTab({
