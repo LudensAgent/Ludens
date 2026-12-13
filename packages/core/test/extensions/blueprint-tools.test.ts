@@ -5402,6 +5402,7 @@ describe("blueprint__plan", () => {
       const res = parseBody<{
         candidateVantages?: Array<{ y: number; reachableTargets: number }>;
         stepReachableVantage?: { x: number; y: number; z: number; reachableTargets: number };
+        hint: string;
       }>(await tool!.handler({
         operation: "next_batch", blueprintId: "elevated_vantages", observed,
         actorPosition: { x: 0.5, y: 70, z: 10.5 }, actorEyePosition: { x: 0.5, y: 71.62, z: 10.5 },
@@ -5409,6 +5410,7 @@ describe("blueprint__plan", () => {
       assert.equal(res.candidateVantages?.length, 3);
       assert.ok(res.candidateVantages!.every((v) => v.y === 74));
       assert.partialDeepStrictEqual(res.stepReachableVantage, { x: 9, y: 70, z: 10, reachableTargets: 1 });
+      assert.match(res.hint, /stepReachableVantage/);
     });
 
     await t.test("does not cap a horizontally enclosed lower-layer floor solid in the same phase", async () => {
@@ -5527,6 +5529,305 @@ describe("blueprint__plan", () => {
       );
       assert.equal(audit.degraded, true);
       assert.equal(audit.breachedSolidCount, 1);
+    });
+
+    await t.test("DAG-ordered next_batch sequences clear_then_place via clearFirst, chains Wave-1 clear unlocks, enforces adjacent lower-layer barrier, and filters unplaceable vantages", async (st) => {
+      await st.test("clear_then_place returns near-to-far clearFirst and far-to-near batch with verified supports", async () => {
+        const store = createInMemorySpatialBlueprintStore();
+        const cells = [
+          { x: 0, y: 80, z: 1, expect: "cobble" },
+          { x: 0, y: 80, z: 2, expect: "cobble" },
+        ];
+        await store.save({
+          blueprintId: "ctp_order", revision: 1, status: "planned", title: "Replace row",
+          ...buildBlueprintMetadata(cells), cells, updatedAt: 1,
+        });
+        const [tool] = createBlueprintTools({ store });
+        const observed = [
+          { x: 0, y: 79, z: 1, actual: "soil" },
+          { x: 0, y: 79, z: 2, actual: "soil" },
+          { x: 0, y: 80, z: 1, actual: "soil" },
+          { x: 0, y: 80, z: 2, actual: "soil" },
+        ];
+        const res = parseBody<{
+          batch: Array<{ x: number; y: number; z: number; action: string; support?: { x: number; y: number; z: number }; face?: string }>;
+          clearFirst?: Array<{ x: number; y: number; z: number; actual: string }>;
+          hint: string;
+        }>(await tool!.handler({
+          operation: "next_batch", blueprintId: "ctp_order", observed,
+          actorPosition: { x: 0.5, y: 80, z: 0.3 }, actorEyePosition: { x: 0.5, y: 81.62, z: 0.3 },
+        }, CTX));
+        assert.deepEqual(res.clearFirst?.map(({ z }) => z), [1, 2], "clearFirst mines near-to-far");
+        assert.deepEqual(res.batch.map(({ z, action, face, support }) => ({ z, action, face, sy: support?.y })), [
+          { z: 2, action: "clear_then_place", face: "up", sy: 79 },
+          { z: 1, action: "clear_then_place", face: "up", sy: 79 },
+        ], "batch places far-to-near with verified up supports");
+        assert.match(res.hint, /clearFirst.*far-to-near/i);
+      });
+
+      await st.test("Wave-1 pure clear unlocks occluded missing placement in the same batch", async () => {
+        const store = createInMemorySpatialBlueprintStore();
+        const cells = [
+          { x: 0, y: 81, z: 2, expect: "empty" },
+          { x: 0, y: 80, z: 2, expect: "cobble" },
+        ];
+        await store.save({
+          blueprintId: "clear_unlock", revision: 1, status: "planned", title: "Clear then fill",
+          ...buildBlueprintMetadata(cells), cells, updatedAt: 1,
+        });
+        const [tool] = createBlueprintTools({ store });
+        // Solid cover at (0,81,2) blocks eye at (0.5,82.62,0.5) from seeing (0,79,2)'s up face;
+        // surrounding solids block side faces of (0,80,2).
+        const observed = [
+          { x: 0, y: 79, z: 2, actual: "soil" },
+          { x: 0, y: 80, z: 1, actual: "soil" },
+          { x: 0, y: 80, z: 3, actual: "soil" },
+          { x: -1, y: 80, z: 2, actual: "soil" },
+          { x: 1, y: 80, z: 2, actual: "soil" },
+          { x: 0, y: 80, z: 2, actual: "empty" },
+          { x: 0, y: 81, z: 2, actual: "cover_block" },
+        ];
+        const res = parseBody<{
+          batch: Array<{ y: number; action: string; chainedFromBatch?: boolean; support?: { x: number; y: number; z: number }; face?: string }>;
+        }>(await tool!.handler({
+          operation: "next_batch", blueprintId: "clear_unlock", observed,
+          actorPosition: { x: 0.5, y: 81, z: 0.5 }, actorEyePosition: { x: 0.5, y: 82.62, z: 0.5 },
+        }, CTX));
+        assert.deepEqual(res.batch.map(({ y, action, chainedFromBatch, face, support }) => ({
+          y, action, chainedFromBatch, face, support,
+        })), [
+          { y: 81, action: "clear", chainedFromBatch: undefined, face: undefined, support: undefined },
+          { y: 80, action: "place_or_set", chainedFromBatch: true, face: "north", support: { x: 0, y: 80, z: 3 } },
+        ]);
+      });
+
+      await st.test("adjacent lower-layer barrier defers nearby upper edging while allowing distant walls and avoiding deadlock", async () => {
+        const cases = [
+          {
+            label: "defers y=81 edging adjacent to unfinished y=80 when lower vantage exists",
+            upperX: 1,
+            includeLowerVantage: true,
+            expectUpperScheduled: false,
+            expectCandidateVantages: true,
+          },
+          {
+            label: "allows distant y=81 wall (>2 horizontal blocks away from unfinished y=80)",
+            upperX: 10,
+            includeLowerVantage: true,
+            expectUpperScheduled: true,
+            expectCandidateVantages: false,
+          },
+          {
+            label: "deadlock fail-safe releases y=81 edging when lower y=80 has no reachable vantage",
+            upperX: 1,
+            includeLowerVantage: false,
+            expectUpperScheduled: true,
+            expectCandidateVantages: false,
+          },
+        ] as const;
+
+        for (const row of cases) {
+          const store = createInMemorySpatialBlueprintStore();
+          const cells = [
+            { x: 1, y: 80, z: 2, expect: "cobble" }, // unfinished lower cell (out of reach / occluded from actor)
+            { x: row.upperX, y: 81, z: 1, expect: "cobble" }, // upper edging/wall cell right next to actor
+          ];
+          await store.save({
+            blueprintId: `barrier_${row.upperX}_${row.includeLowerVantage}`, revision: 1, status: "planned", title: "Barrier check",
+            ...buildBlueprintMetadata(cells), cells,
+            route: { phases: [{ phaseId: "p1", title: "Site", cells }] },
+            updatedAt: 1,
+          });
+          const [tool] = createBlueprintTools({ store });
+          // Actor stands at (row.upperX, 81, -1): upper cell at z=1 is 2m away and readyNow;
+          // lower cell (1,80,2) is blocked from actor by wall (1,80,1) + (1,81,2) occlusion or distance.
+          const observed = [
+            { x: row.upperX, y: 80, z: 1, actual: "cobble" },
+            { x: row.upperX, y: 81, z: 1, actual: "empty" },
+            { x: 1, y: 79, z: 2, actual: "soil" },
+            { x: 1, y: 80, z: 2, actual: "empty" },
+            // Block sightline from actor at (upperX, 82.62, -0.5) to (1,79,2) up-face
+            { x: 1, y: 81, z: 2, actual: "stone" },
+            ...(row.includeLowerVantage
+              ? [
+                  // Valid stance at (1, 80, 4) overlooking (1,80,2) side face of (1,79,2) or (1,80,3)? Make (1,79,2) visible from (1,81,4)!
+                  { x: 1, y: 80, z: 4, actual: "stone" },
+                  { x: 1, y: 81, z: 4, actual: "empty" },
+                  { x: 1, y: 82, z: 4, actual: "empty" },
+                  { x: 1, y: 80, z: 3, actual: "empty" },
+                ]
+              : []),
+          ];
+          const res = parseBody<{
+            batch: Array<{ x: number; y: number; z: number }>;
+            candidateVantages?: Array<{ x: number; y: number; z: number }>;
+          }>(await tool!.handler({
+            operation: "next_batch", blueprintId: `barrier_${row.upperX}_${row.includeLowerVantage}`, observed,
+            actorPosition: { x: row.upperX + 0.5, y: 81, z: -0.5 },
+            actorEyePosition: { x: row.upperX + 0.5, y: 82.62, z: -0.5 },
+          }, CTX));
+          assert.equal(
+            res.batch.some((c) => c.x === row.upperX && c.y === 81 && c.z === 1),
+            row.expectUpperScheduled,
+            row.label,
+          );
+          if (row.expectCandidateVantages) {
+            assert.ok((res.candidateVantages?.length ?? 0) > 0, `${row.label}: surfaces lower vantage`);
+          }
+        }
+      });
+
+      await st.test("findCandidateVantages excludes below-eye pit vantage for clear_then_place and prefers level stance", async () => {
+        const store = createInMemorySpatialBlueprintStore();
+        const cells = [{ x: 10, y: 80, z: 10, expect: "cobble" }];
+        await store.save({
+          blueprintId: "pit_vantage", revision: 1, status: "planned", title: "Pit vantage filter",
+          ...buildBlueprintMetadata(cells), cells, updatedAt: 1,
+        });
+        const [tool] = createBlueprintTools({ store });
+        const observed = [
+          // Target at (10,80,10) is soil -> cobble, sitting ONLY on (10,79,10) solid footing
+          { x: 10, y: 79, z: 10, actual: "soil" },
+          { x: 10, y: 80, z: 10, actual: "soil" },
+          // Pit stance at (10, 78, 12): eye.y = 79.62 < 80.0 (can see side of (10,80,10), CANNOT see up face of (10,79,10))
+          { x: 10, y: 77, z: 12, actual: "stone" },
+          { x: 10, y: 78, z: 12, actual: "empty" },
+          { x: 10, y: 79, z: 12, actual: "empty" },
+          // Level stance at (10, 81, 12): eye.y = 82.62 > 80.0 (can both mine and place on up face of (10,79,10))
+          { x: 10, y: 80, z: 12, actual: "stone" },
+          { x: 10, y: 81, z: 12, actual: "empty" },
+          { x: 10, y: 82, z: 12, actual: "empty" },
+        ];
+        const res = parseBody<{
+          candidateVantages?: Array<{ x: number; y: number; z: number }>;
+        }>(await tool!.handler({
+          operation: "next_batch", blueprintId: "pit_vantage", observed,
+          actorPosition: { x: 0.5, y: 81, z: 10.5 }, actorEyePosition: { x: 0.5, y: 82.62, z: 10.5 },
+        }, CTX));
+        assert.deepEqual(res.candidateVantages?.map(({ x, y, z }) => [x, y, z]), [[10, 81, 12]]);
+      });
+
+      await st.test("maxCells truncation does not mark remaining clear_then_place cells occluded, and post-clear support excludes same-batch pure clears", async () => {
+        const store = createInMemorySpatialBlueprintStore();
+        const cells = [
+          { x: 0, y: 80, z: 1, expect: "cobble" },
+          { x: 0, y: 80, z: 2, expect: "cobble" },
+          { x: 0, y: 80, z: 3, expect: "cobble" },
+        ];
+        await store.save({
+          blueprintId: "ctp_max_cells", revision: 1, status: "planned", title: "Truncated replace",
+          ...buildBlueprintMetadata(cells), cells, updatedAt: 1,
+        });
+        const [tool] = createBlueprintTools({ store });
+        // Unobserved footing beneath (0,80,1..3), eye.y=81.62 > 80 -> all 3 are placeable, capped to maxCells=1.
+        const observed = cells.map((c) => ({ ...c, actual: "soil" }));
+        const truncated = parseBody<{
+          batch: Array<{ z: number; action: string }>;
+          needsVantageCount?: number;
+        }>(await tool!.handler({
+          operation: "next_batch", blueprintId: "ctp_max_cells", observed, maxCells: 1,
+          actorPosition: { x: 0.5, y: 80, z: 0.3 }, actorEyePosition: { x: 0.5, y: 81.62, z: 0.3 },
+        }, CTX));
+        assert.deepEqual(truncated.batch.map(({ z, action }) => ({ z, action })), [{ z: 1, action: "clear_then_place" }]);
+        assert.equal(truncated.needsVantageCount, undefined, "maxCells-truncated replacements must not be marked occluded");
+
+        // Multi-Y clear_then_place + adjacent pure clear: replacement must not bind the pure-cleared neighbor as support,
+        // and batch orders placements bottom-up (y=80 before y=81).
+        const mixedCells = [
+          { x: 0, y: 81, z: 1, expect: "empty" },
+          { x: 0, y: 80, z: 1, expect: "cobble" },
+          { x: 0, y: 81, z: 2, expect: "cobble" },
+        ];
+        await store.save({
+          blueprintId: "ctp_post_clear_support", revision: 1, status: "planned", title: "Post-clear support",
+          ...buildBlueprintMetadata(mixedCells), cells: mixedCells, updatedAt: 1,
+        });
+        const mixedObserved = [
+          { x: 0, y: 79, z: 1, actual: "soil" },
+          { x: 0, y: 80, z: 1, actual: "soil" },
+          { x: 0, y: 81, z: 1, actual: "temp_block" },
+          { x: 0, y: 80, z: 2, actual: "soil" },
+          { x: 0, y: 81, z: 2, actual: "soil" },
+        ];
+        const mixed = parseBody<{
+          batch: Array<{ y: number; z: number; action: string; support?: { x: number; y: number; z: number }; face?: string }>;
+          clearFirst?: Array<{ y: number; z: number }>;
+        }>(await tool!.handler({
+          operation: "next_batch", blueprintId: "ctp_post_clear_support", observed: mixedObserved,
+          actorPosition: { x: 0.5, y: 81, z: -0.5 }, actorEyePosition: { x: 0.5, y: 82.62, z: -0.5 },
+        }, CTX));
+        const replSteps = mixed.batch.filter((s) => s.action === "clear_then_place");
+        assert.deepEqual(replSteps.map(({ y, z }) => [y, z]), [[80, 1], [81, 2]], "replacements ordered bottom-up");
+        // (0,81,2) must NOT bind cleared (0,81,1) as its support; it must use surviving (0,80,2) face up.
+        assert.deepEqual(replSteps[1]?.support, { x: 0, y: 80, z: 2 });
+        assert.equal(replSteps[1]?.face, "up");
+      });
+
+      await st.test("barrier-deferred upper cell unlocks in the same batch after its lower neighbor is placed, and stepReachableVantage hint is surfaced", async () => {
+        const store = createInMemorySpatialBlueprintStore();
+        const cells = [
+          { x: 2, y: 80, z: 1, expect: "cobble" },
+          { x: 1, y: 81, z: 1, expect: "cobble" },
+        ];
+        await store.save({
+          blueprintId: "barrier_same_batch_unlock", revision: 1, status: "planned", title: "Same-batch unlock",
+          ...buildBlueprintMetadata(cells), cells,
+          route: { phases: [{ phaseId: "p1", title: "Site", cells }] },
+          updatedAt: 1,
+        });
+        const [tool] = createBlueprintTools({ store });
+        // Both (2,80,1) and (1,81,1) are visible from actor; (2,80,1) is placed first, unlocking barrier-deferred (1,81,1) in the same batch.
+        const observed = [
+          { x: 2, y: 79, z: 1, actual: "soil" },
+          { x: 2, y: 80, z: 1, actual: "empty" },
+          { x: 1, y: 80, z: 1, actual: "cobble" },
+          { x: 1, y: 81, z: 1, actual: "empty" },
+        ];
+        const unlocked = parseBody<{ batch: Array<{ x: number; y: number }> }>(await tool!.handler({
+          operation: "next_batch", blueprintId: "barrier_same_batch_unlock", observed,
+          actorPosition: { x: 1.5, y: 81, z: 0.3 }, actorEyePosition: { x: 1.5, y: 82.62, z: 0.3 },
+        }, CTX));
+        assert.deepEqual(unlocked.batch.map(({ x, y }) => [x, y]), [[2, 80], [1, 81]]);
+
+        // Verify stepReachableVantage hint on occluded cleanup case (cleanupHint branch).
+        const clearCells = [
+          { x: 10, y: 77, z: 10, expect: "empty" },
+          { x: 11, y: 77, z: 10, expect: "empty" },
+          { x: 12, y: 77, z: 10, expect: "empty" },
+          { x: 10, y: 70, z: 10, expect: "empty" },
+        ];
+        await store.save({
+          blueprintId: "step_vantage_cleanup_hint", revision: 1, status: "planned", title: "Step vantage hint",
+          ...buildBlueprintMetadata(clearCells), cells: clearCells, updatedAt: 1,
+        });
+        const cleanupObs = [
+          // Occluding wall directly east of actor at x=8 across y=70..78 and z=9..11 so all 4 targets are occluded.
+          ...[70, 71, 72, 73, 74, 75, 76, 77, 78].flatMap((y) =>
+            [9, 10, 11].map((z) => ({ x: 8, y, z, actual: "stone" }))
+          ),
+          { x: 10, y: 77, z: 10, actual: "rubbish" }, { x: 11, y: 77, z: 10, actual: "rubbish" },
+          { x: 12, y: 77, z: 10, actual: "rubbish" }, { x: 10, y: 70, z: 10, actual: "rubbish" },
+          ...[9, 10, 11].flatMap((x) => [
+            { x, y: 75, z: 11, actual: "stone" },
+            { x, y: 76, z: 11, actual: "empty" },
+            { x, y: 77, z: 11, actual: "empty" },
+          ]),
+          { x: 9, y: 69, z: 10, actual: "stone" },
+          { x: 9, y: 70, z: 10, actual: "empty" },
+          { x: 9, y: 71, z: 10, actual: "empty" },
+        ];
+        const hinted = parseBody<{
+          batch: unknown[];
+          stepReachableVantage?: { y: number };
+          hint: string;
+        }>(await tool!.handler({
+          operation: "next_batch", blueprintId: "step_vantage_cleanup_hint", observed: cleanupObs,
+          actorPosition: { x: 7.5, y: 70, z: 10.5 }, actorEyePosition: { x: 7.5, y: 71.62, z: 10.5 },
+        }, CTX));
+        assert.equal(hinted.batch.length, 0);
+        assert.equal(hinted.stepReachableVantage?.y, 70);
+        assert.match(hinted.hint, /cleanup cell\(s\).*stepReachableVantage/);
+      });
     });
   });
 });
