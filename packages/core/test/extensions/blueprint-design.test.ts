@@ -2641,6 +2641,61 @@ test("effectiveSiteBounds guards downward expansion against hollow space below s
       expectedMinY: 66,
       expectedNote: null,
     },
+    {
+      label: "ground site with 2x2 solid ground quad and 4-col crater with observed floor expands downward",
+      observed: [
+        // 2x2 crater at (0..1, 0..1) open at y=67,66 with solid pit floor at y=65
+        ...[0, 1].flatMap((x) => [0, 1].flatMap((z) => [
+          obs(x, 67, z, "empty", true),
+          obs(x, 66, z, "empty", true),
+          obs(x, 65, z, "dirt", false),
+        ])),
+        // Solid ground mass across x=2..3, z=0..3 (contains multiple 2x2 quads, 8 solid cols >= 4 hollow cols)
+        ...[2, 3].flatMap((x) => [0, 1, 2, 3].flatMap((z) => [
+          obs(x, 68, z, "grass", false),
+          obs(x, 67, z, "dirt", false),
+        ])),
+      ],
+      expectedMinY: 65,
+      expectedNote:
+        "Observed ground pit (4 columns >= 2 cells deep) with solid floor down to y=65; siteBounds.min.y expanded from 68 to 65 so observed pit cells can be backfilled from the floor up.",
+    },
+    {
+      label: "ground site next to a 4-col cliff drop-off without observed pit floor stays guarded",
+      observed: [
+        // 4 hollow cols without solid floor at y=65..64
+        ...[0, 1].flatMap((x) => [0, 1].flatMap((z) => [
+          obs(x, 67, z, "empty", true),
+          obs(x, 66, z, "empty", true),
+          obs(x, 65, z, "empty", true),
+          obs(x, 64, z, "empty", true),
+        ])),
+        // Solid ground quad beside the cliff plus an unrelated solid footing at y=65 under solid ground
+        ...[2, 3].flatMap((x) => [0, 1, 2, 3].flatMap((z) => [
+          obs(x, 68, z, "grass", false),
+          obs(x, 67, z, "dirt", false),
+          obs(x, 65, z, "stone", false),
+        ])),
+      ],
+      expectedMinY: 68,
+      expectedNote:
+        "Observed open space (4 columns >= 2 cells deep) exists directly below siteBounds.min.y (68); keep all planned cells at y >= 68 and do not backfill the open space below.",
+    },
+    {
+      label: "elevated roof over a 1-wide walled hollow room with observed floor stays guarded (no 2x2 solid quad)",
+      observed: [
+        // Perimeter 1-wide walls at x=0|3 or z=0|3 (12 cols, no 2x2 solid quad)
+        ...[0, 1, 2, 3].flatMap((x) => [0, 1, 2, 3].flatMap((z) => {
+          const isWall = x === 0 || x === 3 || z === 0 || z === 3;
+          return isWall
+            ? [obs(x, 68, z, "wall", false), obs(x, 67, z, "wall", false), obs(x, 66, z, "wall", false)]
+            : [obs(x, 67, z, "empty", true), obs(x, 66, z, "empty", true), obs(x, 65, z, "floor", false)];
+        })),
+      ],
+      expectedMinY: 68,
+      expectedNote:
+        "Observed open space (4 columns >= 2 cells deep) exists directly below siteBounds.min.y (68); keep all planned cells at y >= 68 and do not backfill the open space below.",
+    },
   ] as const;
 
   for (const row of cases) {
