@@ -734,6 +734,120 @@ function cellKey(x: number, y: number, z: number): string {
   return `${x},${y},${z}`;
 }
 
+/**
+ * Removes redundant unobserved `role: "subgrade"` cells that lie beneath an
+ * observed solid terrain cap with no intervening observed cavity or planned
+ * excavation. This lets architects declare compact subgrade backfill boxes over
+ * irregular terrain pits without colliding with buried unobserved underground
+ * layers.
+ */
+export function pruneBuriedUnobservedSubgrade(
+  candidate: {
+    readonly cells: readonly SpatialBlueprintCell[];
+    readonly route: SpatialConstructionRoute;
+  },
+  observedCells: readonly SpatialBlueprintObservedCell[],
+  nonSupportingLabels?: ReadonlySet<string>,
+  fluidLabels?: ReadonlySet<string>,
+): {
+  readonly cells: readonly SpatialBlueprintCell[];
+  readonly route: SpatialConstructionRoute;
+  readonly prunedCount: number;
+} {
+  if (observedCells.length === 0 || candidate.cells.length === 0) {
+    return { ...candidate, prunedCount: 0 };
+  }
+  const observedByKey = new Map<string, SpatialBlueprintObservedCell>();
+  const maxObservedYByCol = new Map<string, number>();
+  for (const obs of observedCells) {
+    if (obs.status !== "observed" || (!obs.empty && obs.actual === null)) continue;
+    observedByKey.set(cellKey(obs.x, obs.y, obs.z), obs);
+    const colKey = `${obs.x},${obs.z}`;
+    const prevMax = maxObservedYByCol.get(colKey);
+    if (prevMax === undefined || obs.y > prevMax) maxObservedYByCol.set(colKey, obs.y);
+  }
+  if (observedByKey.size === 0) return { ...candidate, prunedCount: 0 };
+
+  const plannedByKey = new Map(candidate.cells.map((cell) => [cellKey(cell.x, cell.y, cell.z), cell]));
+  const isNonSolidExpect = (expect: string): boolean =>
+    expect === "empty" ||
+    nonSupportingLabels?.has(expect) === true ||
+    fluidLabels?.has(expect) === true;
+
+  const prunedKeys = new Set<string>();
+  for (const cell of candidate.cells) {
+    if (cell.role !== "subgrade" || isNonSolidExpect(cell.expect)) continue;
+    const key = cellKey(cell.x, cell.y, cell.z);
+    if (observedByKey.has(key)) continue;
+    const maxObsY = maxObservedYByCol.get(`${cell.x},${cell.z}`);
+    if (maxObsY === undefined || maxObsY <= cell.y) continue;
+    for (let py = cell.y + 1; py <= maxObsY; py += 1) {
+      const aboveKey = cellKey(cell.x, py, cell.z);
+      const plannedAbove = plannedByKey.get(aboveKey);
+      if (plannedAbove !== undefined && isNonSolidExpect(plannedAbove.expect)) {
+        break;
+      }
+      const obsAbove = observedByKey.get(aboveKey);
+      if (obsAbove === undefined) continue;
+      if (
+        obsAbove.empty ||
+        obsAbove.actual === null ||
+        isNonSolidExpect(obsAbove.actual)
+      ) {
+        break;
+      }
+      prunedKeys.add(key);
+      break;
+    }
+  }
+  if (prunedKeys.size === 0 || prunedKeys.size >= candidate.cells.length) {
+    return { ...candidate, prunedCount: 0 };
+  }
+
+  const keptCells = candidate.cells.filter((cell) => !prunedKeys.has(cellKey(cell.x, cell.y, cell.z)));
+  const droppedDeps = new Map<string, readonly string[]>();
+  const keptPhases: SpatialConstructionPhase[] = [];
+  for (const phase of candidate.route.phases) {
+    const filtered = phase.cells.filter((cell) => !prunedKeys.has(cellKey(cell.x, cell.y, cell.z)));
+    if (filtered.length === 0) {
+      droppedDeps.set(phase.phaseId, phase.dependsOn ?? []);
+      continue;
+    }
+    keptPhases.push({ ...phase, cells: filtered });
+  }
+  if (keptPhases.length === 0) {
+    return { ...candidate, prunedCount: 0 };
+  }
+  const resolveDep = (depId: string, seen: Set<string>): readonly string[] => {
+    const inherited = droppedDeps.get(depId);
+    if (inherited === undefined) return [depId];
+    if (seen.has(depId)) return [];
+    seen.add(depId);
+    return inherited.flatMap((next) => resolveDep(next, seen));
+  };
+  const finalPhases: SpatialConstructionPhase[] =
+    droppedDeps.size === 0
+      ? keptPhases
+      : keptPhases.map((phase) => {
+          if (!phase.dependsOn?.length) return phase;
+          const remapped = [
+            ...new Set(
+              phase.dependsOn
+                .flatMap((dep) => resolveDep(dep, new Set()))
+                .filter((dep) => dep !== phase.phaseId)
+            ),
+          ];
+          const { dependsOn: _old, ...rest } = phase;
+          return remapped.length > 0 ? { ...rest, dependsOn: remapped } : rest;
+        });
+
+  return {
+    cells: keptCells,
+    route: { ...candidate.route, phases: finalPhases },
+    prunedCount: prunedKeys.size,
+  };
+}
+
 /** Captures observed footing inside the delegated site so structural damage can be verified later. */
 export function augmentDesignWithObservedSubgrade(input: {
   cells: readonly SpatialBlueprintCell[];
@@ -1446,6 +1560,7 @@ export function createBlueprintDesignSubagent(
     options.domainSpec?.subgradeMaterialGroup, inPlaceTransformations, equivalentPlaceWithByTarget,
   ) ?? {};
   const nonSupportingLabels = new Set(options.domainSpec?.nonSupportingLabels);
+  const fluidLabels = new Set(options.domainSpec?.fluidLabels);
   const jobStore = options.jobStore ?? createInMemoryBlueprintDesignJobStore();
   const blueprintLimitMessage = `blueprint limit (${MAX_SPATIAL_BLUEPRINTS}) reached; delete an unused blueprint first`;
   const activeControllers = new Map<string, ActiveDesignJob>();
@@ -2188,7 +2303,17 @@ export function createBlueprintDesignSubagent(
         }
         let candidate: ParsedSubagentDesign;
         try {
-          candidate = parseSubagentDesignOutput(rawOutput, effectiveSiteBounds);
+          const parsedCandidate = parseSubagentDesignOutput(rawOutput, effectiveSiteBounds);
+          const pruned = pruneBuriedUnobservedSubgrade(
+            parsedCandidate,
+            observedCells,
+            nonSupportingLabels,
+            fluidLabels
+          );
+          candidate =
+            pruned.prunedCount === 0
+              ? parsedCandidate
+              : { ...parsedCandidate, cells: pruned.cells, route: pruned.route };
         } catch (parseError) {
           const msg = errorMessage(parseError);
           lastErrors = [`schema_error: ${msg}`];
@@ -2325,7 +2450,7 @@ export function createBlueprintDesignSubagent(
               {
                 nonSupportingLabels, inPlaceTransformations, equivalentMaterials, subgradeMaterials,
                 equivalentPlaceWithByTarget, toleratedEmptyLabels: new Set(options.domainSpec?.toleratedEmptyLabels),
-                fluidLabels: new Set(options.domainSpec?.fluidLabels),
+                fluidLabels,
               },
             )
           : {
