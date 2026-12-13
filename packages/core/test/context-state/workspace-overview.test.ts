@@ -3779,6 +3779,18 @@ test("metric stockout and macro retrospectives surface consumption rate, recurri
       expectConsumption: true,
       expectResupply: true,
       expectCultivation: true,
+      expectRecentPattern: /Recent consumption fact: food ~9 foodPts\/10min online \(0 foodPts carried\)\./,
+    },
+    {
+      label: "short (<2min) post-restart stockout window reports raw observed consumption without /10min extrapolation",
+      facts: {
+        ...baseFacts,
+        sessionBurnRates: [{ resource: "food", kind: "metric" as const, unit: "foodPts", consumed: 5, onlineWindowMs: 17_000, remainingCarried: 0 }],
+      },
+      expectConsumption: true,
+      expectResupply: true,
+      expectCultivation: true,
+      expectRecentPattern: /Recent consumption fact: food -5 foodPts over ~17sec online \(0 foodPts carried\)\./,
     },
     {
       label: "macro retrospective on combat stage surfaces rate, recurring resupply, and plot capacity even while stocked",
@@ -3790,6 +3802,7 @@ test("metric stockout and macro retrospectives surface consumption rate, recurri
       expectConsumption: true,
       expectResupply: true,
       expectCultivation: true,
+      expectRecentPattern: /Recent consumption fact: food ~9 foodPts\/10min online\./,
     },
   ] as const;
 
@@ -3799,8 +3812,8 @@ test("metric stockout and macro retrospectives surface consumption rate, recurri
     assert.equal(activeFocus.includes("Recurring resupply fact:"), row.expectResupply, `${row.label}: resupply`);
     assert.equal(activeFocus.includes("Cultivated plot fact:"), row.expectCultivation, `${row.label}: cultivation`);
     assert.ok(!(body ?? "").includes("Recurring resupply fact:"), `${row.label}: volatile stockout must not churn cached body`);
-    if (row.facts.sessionBurnRates[0].remainingCarried === 0) {
-      assert.match(activeFocus, /Recent consumption fact: food ~9 foodPts\/10min online \(0 foodPts carried\)\./, row.label);
+    if ("expectRecentPattern" in row) {
+      assert.match(activeFocus, row.expectRecentPattern, row.label);
     }
   }
 });

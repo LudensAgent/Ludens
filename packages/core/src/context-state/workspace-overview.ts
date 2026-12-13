@@ -877,9 +877,12 @@ function renderDurableDepletion(
   return { text: `Durable depletion fact: ${entries.join("; ")}.`, cacheable };
 }
 
+const RECENT_RATE_EXTRAPOLATION_MIN_WINDOW_MS = 120_000;
+
 function resourceRateFact(
   view: "exploration" | "gathering" | "recent",
   rates?: readonly WorkspaceResourceRateEntry[],
+  options?: { readonly suppressShortWindowRate?: boolean },
 ): string | undefined {
   const observed = rates?.filter(entry => entry.consumed > 0 && entry.onlineWindowMs > 0);
   if (!observed?.length) return undefined;
@@ -891,6 +894,9 @@ function resourceRateFact(
     const rate = `~${per10m}${unit}/10min`;
     if (view === "recent") {
       const stockout = kind === "metric" && remainingCarried === 0 ? ` (0${unit} carried)` : "";
+      if (options?.suppressShortWindowRate === true && onlineWindowMs < RECENT_RATE_EXTRAPOLATION_MIN_WINDOW_MS) {
+        return `${resource} -${consumed}${unit} over ${approximateDuration(onlineWindowMs / 1_000)} online${stockout}`;
+      }
       return `${resource} ${rate} online${stockout}`;
     }
     const loss = `${resource} -${consumed}${unit}`;
@@ -1682,7 +1688,9 @@ function workingContextLines(
     effectiveGoalKind !== "gathering" &&
     effectiveGoalKind !== "exploration"
   ) {
-    const recent = resourceRateFact("recent", runtimeFacts?.sessionBurnRates);
+    const recent = resourceRateFact("recent", runtimeFacts?.sessionBurnRates, {
+      suppressShortWindowRate: true,
+    });
     if (recent) {
       focus(recent);
       renderedRecentConsumption = true;
