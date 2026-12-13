@@ -2926,3 +2926,90 @@ test("revising an existing blueprintId injects a compact revision summary while 
     });
   }
 });
+
+test("blueprint__design prunes buried unobserved subgrade before validation while keeping observed pits and excavated basins", async () => {
+  const siteBounds = { min: { x: 0, y: 76, z: 0 }, max: { x: 2, y: 81, z: 0 } };
+  // Column x=0: intact solid grass at y=80 (y=76..79 unobserved) -> subgrade at y=76..79 must be pruned
+  // Column x=1: observed pit at y=79..78 with observed dirt floor at y=77 (y=76 unobserved) -> y=79..77 kept, y=76 pruned
+  // Column x=2: observed grass at y=80, planned fluid "water" at y=80 -> excavated basin floor y=79 kept
+  const observed: readonly SpatialBlueprintObservedCell[] = [
+    { x: 0, y: 80, z: 0, status: "observed", actual: "grass", empty: false },
+    { x: 1, y: 80, z: 0, status: "observed", actual: "empty", empty: true },
+    { x: 1, y: 79, z: 0, status: "observed", actual: "empty", empty: true },
+    { x: 1, y: 78, z: 0, status: "observed", actual: "empty", empty: true },
+    { x: 1, y: 77, z: 0, status: "observed", actual: "dirt", empty: false },
+    { x: 2, y: 80, z: 0, status: "observed", actual: "grass", empty: false },
+  ];
+  const draft = JSON.stringify({
+    title: "Pit-backfilled farm strip",
+    regions: [
+      { min: [0, 76, 0], max: [2, 79, 0], expect: "dirt", role: "subgrade", phaseId: "p1_fill" },
+      { min: [0, 80, 0], max: [1, 80, 0], expect: "farmland", phaseId: "p3_till" },
+    ],
+    cells: [
+      [2, 80, 0, "water", "p2_water"],
+    ],
+    route: {
+      phases: [
+        { phaseId: "p1_fill", title: "Fill pits" },
+        { phaseId: "p2_water", title: "Pour water", dependsOn: ["p1_fill"] },
+        { phaseId: "p3_till", title: "Till soil", dependsOn: ["p2_water"] },
+      ],
+    },
+  });
+  let validatedKeys: string[] = [];
+  const { provider } = fakeModel([draft]);
+  const { tool, completed } = makeDesigner({
+    store: createInMemorySpatialBlueprintStore(),
+    model: provider,
+    modelName: "test",
+    readObservedRegion: async () => observed,
+    domainSpec: {
+      domainId: "test.geometry",
+      representation: "voxel-3d",
+      designPrompt: "Keep ground solid.",
+      fluidLabels: ["water"],
+      nonSupportingLabels: ["water"],
+      validateDesign: ({ cells }) => {
+        validatedKeys = cells.map(({ x, y, z, expect }) => `${x},${y},${z}:${expect}`).sort();
+        return [];
+      },
+    },
+  });
+  await startDesign(tool, { blueprintId: "farm_strip", intent: "Backfill pits and build farm", siteBounds });
+  const { job } = await completed;
+  assert.equal(job.status, "completed", job.errorMessage);
+  // Buried unobserved x=0 y=76..79 and x=1 y=76 were pruned before validateDesign;
+  // observed pit x=1 y=77..79 and excavated basin support x=2 y=76..79 remain.
+  assert.ok(!validatedKeys.some((k) => k.startsWith("0,7")), `expected buried x=0 subgrade pruned: ${validatedKeys}`);
+  assert.ok(!validatedKeys.includes("1,76,0:dirt"), `expected buried x=1 y=76 pruned: ${validatedKeys}`);
+  assert.ok(validatedKeys.includes("1,79,0:dirt") && validatedKeys.includes("1,78,0:dirt") && validatedKeys.includes("1,77,0:dirt"));
+  assert.ok(validatedKeys.includes("2,79,0:dirt") && validatedKeys.includes("2,80,0:water"));
+
+  // Empty phase caused by pruning all its buried subgrade cells is dropped and downstream dependsOn remapped.
+  const draftAllBuriedPhase = JSON.stringify({
+    title: "All-buried phase remap",
+    regions: [
+      { min: [0, 76, 0], max: [0, 79, 0], expect: "dirt", role: "subgrade", phaseId: "p1_buried" },
+    ],
+    cells: [[0, 80, 0, "cobble", "p2_top"]],
+    route: {
+      phases: [
+        { phaseId: "p1_buried", title: "Buried" },
+        { phaseId: "p2_top", title: "Top", dependsOn: ["p1_buried"] },
+      ],
+    },
+  });
+  const { provider: p2 } = fakeModel([draftAllBuriedPhase]);
+  const { tool: tool2, completed: completed2 } = makeDesigner({
+    store: createInMemorySpatialBlueprintStore(),
+    model: p2,
+    modelName: "test",
+    readObservedRegion: async () => [{ x: 0, y: 80, z: 0, status: "observed", actual: "grass", empty: false }],
+  });
+  await startDesign(tool2, { blueprintId: "remap_strip", intent: "Place top slab", siteBounds });
+  const res2 = await completed2;
+  assert.equal(res2.job.status, "completed", res2.job.errorMessage);
+  assert.deepEqual(res2.blueprint?.route?.phases.map((p) => p.phaseId), ["p2_top"]);
+  assert.equal(res2.blueprint?.route?.phases[0]?.dependsOn, undefined);
+});

@@ -3746,3 +3746,74 @@ test("Setback fact surfaces stage setbacks since last progress and stays protect
   assert.match(activeFocus, /Setback fact: 1 severe setback\(s\) since last checklist\/milestone completion \(latest: \[overworld\] fatal blast at \(12,41,-8\); light=0\/15\)\./);
   assert.match(activeFocus, /workspace overview truncated/);
 });
+
+test("metric stockout and macro retrospectives surface consumption rate, recurring resupply, and cultivation capacity across non-resupply stages", () => {
+  const combatStage = workspaceOf({
+    workspaceId: "ws_combat",
+    horizon: "stage",
+    goalKind: "combat",
+    goal: "Clear underground tunnel",
+    checklist: [{ id: "c1", text: "Clear mobs", status: "pending", updatedAt: 1 }],
+  });
+  const baseFacts: WorkspaceRuntimeFacts = {
+    cultivatedPlotFact: "Cultivated plot fact: space total 14 substrate cells across 1 plot (farm_north:14).",
+    recurringResupplyFacts: [{ resource: "food", stageCount: 4, quantities: [16, 20, 20, 16] }],
+  };
+  const cases = [
+    {
+      label: "normal combat stage with stocked metric stays quiet",
+      facts: {
+        ...baseFacts,
+        sessionBurnRates: [{ resource: "food", kind: "metric" as const, unit: "foodPts", consumed: 18, onlineWindowMs: 1_200_000, remainingCarried: 20 }],
+      },
+      expectConsumption: false,
+      expectResupply: false,
+      expectCultivation: false,
+    },
+    {
+      label: "combat stage with metric stockout (0 carried) surfaces rate, recurring resupply, and plot capacity",
+      facts: {
+        ...baseFacts,
+        sessionBurnRates: [{ resource: "food", kind: "metric" as const, unit: "foodPts", consumed: 18, onlineWindowMs: 1_200_000, remainingCarried: 0 }],
+      },
+      expectConsumption: true,
+      expectResupply: true,
+      expectCultivation: true,
+      expectRecentPattern: /Recent consumption fact: food ~9 foodPts\/10min online \(0 foodPts carried\)\./,
+    },
+    {
+      label: "short (<2min) post-restart stockout window reports raw observed consumption without /10min extrapolation",
+      facts: {
+        ...baseFacts,
+        sessionBurnRates: [{ resource: "food", kind: "metric" as const, unit: "foodPts", consumed: 5, onlineWindowMs: 17_000, remainingCarried: 0 }],
+      },
+      expectConsumption: true,
+      expectResupply: true,
+      expectCultivation: true,
+      expectRecentPattern: /Recent consumption fact: food -5 foodPts over ~17sec online \(0 foodPts carried\)\./,
+    },
+    {
+      label: "macro retrospective on combat stage surfaces rate, recurring resupply, and plot capacity even while stocked",
+      facts: {
+        ...baseFacts,
+        isMacroRetrospective: true,
+        sessionBurnRates: [{ resource: "food", kind: "metric" as const, unit: "foodPts", consumed: 18, onlineWindowMs: 1_200_000, remainingCarried: 12 }],
+      },
+      expectConsumption: true,
+      expectResupply: true,
+      expectCultivation: true,
+      expectRecentPattern: /Recent consumption fact: food ~9 foodPts\/10min online\./,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    const { body, activeFocus } = renderWorkingContextSplit(combatStage, undefined, row.facts);
+    assert.equal(activeFocus.includes("Recent consumption fact:"), row.expectConsumption, `${row.label}: consumption`);
+    assert.equal(activeFocus.includes("Recurring resupply fact:"), row.expectResupply, `${row.label}: resupply`);
+    assert.equal(activeFocus.includes("Cultivated plot fact:"), row.expectCultivation, `${row.label}: cultivation`);
+    assert.ok(!(body ?? "").includes("Recurring resupply fact:"), `${row.label}: volatile stockout must not churn cached body`);
+    if ("expectRecentPattern" in row) {
+      assert.match(activeFocus, row.expectRecentPattern, row.label);
+    }
+  }
+});

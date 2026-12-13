@@ -4672,6 +4672,10 @@ export async function createSessionRuntime(
           facilityPerimeterFact = `${prefix}${detail}${suffix}`;
         }
         const cultivationReports = readNearbyCultivationReports();
+        const allSpaceCultivation = cognition
+          .readBlueprintCultivationReports(lastDimension === undefined ? undefined : { spaceId: lastDimension })
+          .filter((report) => report.substrateTotal > 0);
+        const totalSpaceSubstrate = allSpaceCultivation.reduce((sum, report) => sum + report.substrateTotal, 0);
         const pos = lastActorPosition;
         const isClose = ({ bounds: { min, max } }: BlueprintCultivationReport) => pos !== undefined && Math.hypot(
           Math.max(min.x - pos.x, 0, pos.x - max.x), Math.max(min.z - pos.z, 0, pos.z - max.z),
@@ -4681,8 +4685,17 @@ export async function createSessionRuntime(
         const plot = closeMaintenancePlot ?? cultivationReports[0];
         const carriedCounts = baseFacts?.assetCounts ?? baseFacts?.reportedAssetCounts ?? baseFacts?.partialAssetCounts ??
           readFreshCarriedCounts();
-        const cultivatedPlotFact = baseFacts?.cultivatedPlotFact ?? (plot === undefined ? undefined :
-          `${plot.substrateTotal === 0 ? "Facility maintenance fact" : "Cultivated plot fact"}: ${plot.blueprintId}: ${formatBlueprintCultivationDetails(plot, true, carriedCounts)}.`);
+        const spaceCapacitySuffix =
+          allSpaceCultivation.length > 1
+            ? ` (space total: ${totalSpaceSubstrate} substrate cells across ${allSpaceCultivation.length} plots)`
+            : "";
+        const cultivatedPlotFact = baseFacts?.cultivatedPlotFact ?? (
+          plot !== undefined
+            ? `${plot.substrateTotal === 0 ? "Facility maintenance fact" : "Cultivated plot fact"}: ${plot.blueprintId}: ${formatBlueprintCultivationDetails(plot, true, carriedCounts)}${plot.substrateTotal > 0 ? spaceCapacitySuffix : ""}.`
+            : allSpaceCultivation.length > 0
+              ? `Cultivated plot fact: space total ${totalSpaceSubstrate} substrate cells across ${allSpaceCultivation.length} ${allSpaceCultivation.length === 1 ? "plot" : "plots"} (${allSpaceCultivation.slice(0, 3).map((r) => `${r.blueprintId}:${r.substrateTotal}`).join(", ")}).`
+              : undefined
+        );
         if (placed.size === 0 && facilityPerimeterFact === undefined && accessFact === undefined && cultivatedPlotFact === undefined) {
           return baseFacts;
         }

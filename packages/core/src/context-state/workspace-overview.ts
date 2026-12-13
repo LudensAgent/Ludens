@@ -877,9 +877,12 @@ function renderDurableDepletion(
   return { text: `Durable depletion fact: ${entries.join("; ")}.`, cacheable };
 }
 
+const RECENT_RATE_EXTRAPOLATION_MIN_WINDOW_MS = 120_000;
+
 function resourceRateFact(
   view: "exploration" | "gathering" | "recent",
   rates?: readonly WorkspaceResourceRateEntry[],
+  options?: { readonly suppressShortWindowRate?: boolean },
 ): string | undefined {
   const observed = rates?.filter(entry => entry.consumed > 0 && entry.onlineWindowMs > 0);
   if (!observed?.length) return undefined;
@@ -889,7 +892,13 @@ function resourceRateFact(
     const unit = kind === "durability" ? " dur" : kind === "metric" && entry.unit ? ` ${entry.unit}` : "";
     const per10m = Math.round((consumed / (onlineWindowMs / 600_000)) * 10) / 10;
     const rate = `~${per10m}${unit}/10min`;
-    if (view === "recent") return `${resource} ${rate} online`;
+    if (view === "recent") {
+      const stockout = kind === "metric" && remainingCarried === 0 ? ` (0${unit} carried)` : "";
+      if (options?.suppressShortWindowRate === true && onlineWindowMs < RECENT_RATE_EXTRAPOLATION_MIN_WINDOW_MS) {
+        return `${resource} -${consumed}${unit} over ${approximateDuration(onlineWindowMs / 1_000)} online${stockout}`;
+      }
+      return `${resource} ${rate} online${stockout}`;
+    }
     const loss = `${resource} -${consumed}${unit}`;
     if (view === "exploration") {
       let runway = "";
@@ -1648,20 +1657,43 @@ function workingContextLines(
     checklist.length > 0 && checklist.every((item) => item.status === "done" || item.status === "dropped");
   const allBlocked = checklist.some(item => item.status === "blocked") &&
     checklist.every(item => item.status === "blocked" || item.status === "done" || item.status === "dropped");
+  const isRetrospective = runtimeFacts?.isMacroRetrospective === true;
+  const hasMetricStockout = (runtimeFacts?.sessionBurnRates ?? []).some(
+    (entry) => entry.kind === "metric" && entry.consumed > 0 && entry.remainingCarried === 0
+  );
   const cultivatedPlotFact = runtimeFacts?.cultivatedPlotFact?.trim();
   if (cultivatedPlotFact && workspace.lifecycle === "open" &&
     (workspace.horizon === "project" || checklistComplete || allBlocked || workspace.detour !== undefined ||
-      isResupplyStage || runtimeFacts?.showCultivatedPlotInActiveStage === true)
+      isResupplyStage || isRetrospective || hasMetricStockout || runtimeFacts?.showCultivatedPlotInActiveStage === true)
   ) {
     focus(cultivatedPlotFact.length <= 320 ? cultivatedPlotFact : truncateOverviewText(cultivatedPlotFact, 317));
   }
+  let renderedRecentConsumption = false;
   if (checklistComplete) {
     const dropped = checklist.filter((item) => item.status === "dropped").length;
     const outcome = dropped > 0 ? ` (${checklist.length - dropped} done, ${dropped} dropped)` : "";
     focus(`[all checklist items completed — close or update this workspace]${outcome}`);
     if (effectiveGoalKind !== "gathering" && effectiveGoalKind !== "exploration") {
       const recent = resourceRateFact("recent", runtimeFacts?.sessionBurnRates);
-      if (recent) focus(recent);
+      if (recent) {
+        focus(recent);
+        renderedRecentConsumption = true;
+      }
+    }
+  }
+  if (
+    !renderedRecentConsumption &&
+    workspace.lifecycle === "open" &&
+    (isRetrospective || hasMetricStockout) &&
+    effectiveGoalKind !== "gathering" &&
+    effectiveGoalKind !== "exploration"
+  ) {
+    const recent = resourceRateFact("recent", runtimeFacts?.sessionBurnRates, {
+      suppressShortWindowRate: true,
+    });
+    if (recent) {
+      focus(recent);
+      renderedRecentConsumption = true;
     }
   }
   const { stageOnlineMs, stageRuns, stageMovementOnlineMs: moveMs = 0, stageMovementExecutions: execs = 0 } = stageFacts ?? {};
@@ -1675,7 +1707,6 @@ function workingContextLines(
   const matureProgressingStage = matureStage && (stageFacts?.runsSinceLastProgress ?? 0) < 6;
   // Preserve the orientation slots when clipping at tight overview limits.
   const orientation = (text: string) => focus(matureProgressingStage ? "" : text, text.length);
-  const isRetrospective = runtimeFacts?.isMacroRetrospective === true;
   const storageSummaryFact = runtimeFacts?.storageSummaryFact?.trim();
   if (storageSummaryFact && (workspace.horizon === "project" || isRetrospective)) {
     focus(truncateOverviewText(storageSummaryFact.replace(/\s+/g, " "), 320));
@@ -2010,11 +2041,13 @@ function workingContextLines(
   } else if (workspace.lifecycle === "open" && workspace.horizon === "stage" && !checklistComplete) {
     orientation("For supply targets, needs can record each resource and quantity.");
   }
-  if (workspace.lifecycle === "open" && workspace.horizon !== "project" && isResupplyStage &&
+  if (workspace.lifecycle === "open" && workspace.horizon !== "project" &&
     runtimeFacts?.recurringResupplyFacts?.length) {
     const entries = runtimeFacts.recurringResupplyFacts.slice(0, 4).map(({ resource, stageCount, quantities }) =>
       `${resource} declared in needs across ${stageCount} recent stages (targets: ${quantities.join(", ")})`);
-    macro(`Recurring resupply fact: ${entries.join("; ")}.`, orientation);
+    const line = `Recurring resupply fact: ${entries.join("; ")}.`;
+    if (isResupplyStage) macro(line, orientation);
+    else if (isRetrospective || hasMetricStockout) focus(line);
   }
   let planStabilityLine: (typeof lines)[number] | undefined;
   let progressFactLine: (typeof lines)[number] | undefined;
