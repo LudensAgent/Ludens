@@ -696,6 +696,249 @@ it("escalates repeated fast idle wakeups to deliberate mode across a rolling 15m
   }, { baseImplementations });
 });
 
+it("keeps Idle wait fact visible across failed probes, look actions, and interleaved 15m waits while clamping early replacements and clearing on checklist progress", async () => {
+  const baseImplementations = {
+    entries: createGridworldImplementations((bindingKey) => {
+      const entry = GRIDWORLD_BASE_SKILLS.find((skill) => skill.bindingKey === bindingKey);
+      assert.ok(entry !== undefined);
+      return {
+        bindingKey,
+        implementationId: entry.implementationId,
+        implementationVersion: entry.implementationVersion,
+        registrationId: `reg-${entry.skillId}`,
+        providerRegistrationRevision: "1",
+      };
+    }),
+  };
+
+  await withRuntimeFixture(async (input) => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-idle-resilience-"));
+    try {
+      const { registry } = input.stores;
+      const move = GRIDWORLD_BASE_SKILLS[0];
+      const moveBase = gridworldBaseDefinitionFor(move.skillId);
+      await registry.registerBase({
+        definition: moveBase,
+        contract: moveBase.execution.contract,
+        implementation: {
+          bindingKey: move.bindingKey,
+          implementationId: move.implementationId,
+          implementationVersion: move.implementationVersion,
+        },
+        providerRegistrationRevision: "1",
+        mutationId: "register-move-idle-resilience",
+        expectedRevision: 0,
+      }, { actorId: "installer", source: "test", providerId: "gridworld", permissions: ["registry.base.register"] });
+      const lookBase = {
+        ...moveBase,
+        skillId: "grid.look",
+        description: "Orient gaze without world mutation.",
+      };
+      await registry.registerBase({
+        definition: lookBase,
+        contract: lookBase.execution.contract,
+        implementation: {
+          bindingKey: move.bindingKey,
+          implementationId: move.implementationId,
+          implementationVersion: move.implementationVersion,
+        },
+        providerRegistrationRevision: "1",
+        mutationId: "register-look-idle-resilience",
+        expectedRevision: 0,
+      }, { actorId: "installer", source: "test", providerId: "gridworld", permissions: ["registry.base.register"] });
+
+      let now = Date.now();
+      const wakeups = createWakeupStore({ dataDir });
+      const wakeupTool = createScheduleWakeupTool({
+        store: wakeups,
+        sessionKey: "s-idle-resilience",
+        clock: () => now,
+      });
+      const modeDefaults = resolveModeDefaults();
+      let currentMode = "fast";
+      const tails: string[] = [];
+      let nextCall: ToolCall | undefined;
+      let nextExecStatus: "completed" | "failed" = "completed";
+      const workspaceStore = createWorkingContextStore({
+        persistence: createInMemoryWorkingContextPersistence(),
+        clock: () => now,
+      });
+
+      const wrappedL4: typeof input.stores.l4 = {
+        ...input.stores.l4,
+        async start(startInput) {
+          const status = nextExecStatus;
+          nextExecStatus = "completed";
+          return {
+            kind: "accepted",
+            executionId: startInput.executionId,
+            status,
+            summary: status === "failed" ? "no_observed_target: nothing mature" : "ok",
+            revision: 1,
+          };
+        },
+      };
+      const handle = await createSessionRuntime({
+        ...input,
+        stores: { ...input.stores, l4: wrappedL4 },
+        contextState: { enabled: true, workspace: { store: workspaceStore } },
+        profiles: {
+          ...input.profiles,
+          fast: {
+            ...input.profiles.fast,
+            context: {
+              ...input.profiles.fast.context,
+              maxDynamicEntries: 16,
+              budget: {
+                maxInputTokens: 64_000,
+                maxOutputTokens: input.profiles.fast.maxOutputTokens,
+              },
+            },
+          },
+          deliberate: {
+            ...input.profiles.deliberate,
+            context: {
+              ...input.profiles.deliberate.context,
+              maxDynamicEntries: 16,
+              budget: {
+                maxInputTokens: 64_000,
+                maxOutputTokens: input.profiles.deliberate.maxOutputTokens,
+              },
+            },
+          },
+        },
+        clock: () => now,
+        lease: { ttlMs: 3_600_000 },
+        shortActionWaitMs: 3_000,
+        additionalTools: [wakeupTool],
+        additionalToolPackages: [
+          {
+            manifest: {
+              id: "test-idle-wakeup-resilience",
+              version: "1.0.0",
+              title: "Test wakeup",
+              description: "Wakeup tool for idle resilience test.",
+              tags: ["wakeup"],
+              toolNames: [wakeupTool.name],
+              quickGuide: "Test wakeup tool.",
+              documents: [],
+            },
+            documents: [],
+          },
+        ],
+        additionalPreloadedPackageIds: ["test-idle-wakeup-resilience"],
+        accessPolicy: createToolAccessPolicy({ allowedTools: [...DEFAULT_ALLOWED_TOOLS] }),
+        reasoning: {
+          modeDefaults: (trigger) => defaultModeForTrigger(trigger, modeDefaults),
+          onModeChange: (record) => {
+            currentMode = record.nextMode;
+          },
+        },
+        model: {
+          id: "fake",
+          async generate(request) {
+            tails.push(
+              request.messages
+                .filter((m) => m.content?.includes("<runtime_context>"))
+                .map((m) => m.content)
+                .join("\n")
+            );
+            const metadata = { providerId: "fake", model: request.model };
+            const call = nextCall;
+            nextCall = undefined;
+            return call === undefined
+              ? { finishReason: "stop", content: "Done.", metadata }
+              : { finishReason: "tool_calls", toolCalls: [call], metadata };
+          },
+        },
+      });
+      try {
+        const lastTail = () => tails.at(-1)!.split("<runtime_context>").at(-1)!;
+        const ws = await workspaceStore.create({
+          sessionId: handle.sessionId,
+          goal: "Finish harvest",
+          checklist: ["Gather crop"],
+          select: true,
+        });
+
+        // 1. Early-replaced wakeup clamps unfired prior wait to actual elapsed seconds (10s + 110s = 120s < 180s).
+        nextCall = { id: "w-early-1", name: "session__schedule_wakeup", arguments: { afterSeconds: 110, mode: "fast", note: "wait A" } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "schedule-early-1" } });
+        now += 10_000;
+        nextCall = { id: "w-early-2", name: "session__schedule_wakeup", arguments: { afterSeconds: 110, mode: "fast", note: "wait B" } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "schedule-early-2" } });
+        await handle.runtime.run({ trigger: { type: "user_input", content: "inspect-clamped" } });
+        assert.match(lastTail(), /Idle wait fact: 2 consecutive scheduled wakeups \(~2m scheduled\)/, lastTail());
+        assert.doesNotMatch(lastTail(), /~4m/, lastTail());
+
+        // Clear via completed non-read-only move; rolling window is only 120s (< 180s) so Idle wait fact clears.
+        nextCall = { id: "act-clear", name: "skill__execute", arguments: { skill: move.skillId, inputs: { target: "east" } } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "act-clear" } });
+        await handle.runtime.run({ trigger: { type: "user_input", content: "after-act-clear" } });
+        assert.doesNotMatch(lastTail(), /Idle wait fact:/, lastTail());
+
+        // Advance past 15m window to start a fresh sequence.
+        now += 16 * 60_000;
+
+        // 2. Failed non-read-only skill and read-only `grid.look` must NOT reset consecutiveIdleWakeups.
+        nextCall = { id: "w-fail-1", name: "session__schedule_wakeup", arguments: { afterSeconds: 110, mode: "fast", note: "wait 1" } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "schedule-fail-1" } });
+        now += 110_000;
+        await handle.runtime.run({ trigger: { type: "scheduled", reason: "agent_wakeup", mode: "fast" } });
+        assert.equal(currentMode, "fast");
+        nextExecStatus = "failed";
+        nextCall = { id: "act-fail", name: "skill__execute", arguments: { skill: move.skillId, inputs: { target: "east" } } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "failed-probe" } });
+        nextCall = { id: "act-look", name: "skill__execute", arguments: { skill: "grid.look", inputs: { target: "east" } } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "look-probe" } });
+        await handle.runtime.run({ trigger: { type: "user_input", content: "check-after-failed-and-look" } });
+        assert.match(lastTail(), /Idle wait fact: 1 consecutive scheduled wakeup \(~2m scheduled\)/, lastTail());
+
+        // 3. Second 110s wakeup pushes rolling 15m total to 220s (>= 180s); even after a completed minor move
+        // resets consecutiveIdleWakeups to 0, the rolling 15m Idle wait fact stays visible and agent_wakeup escalates.
+        nextCall = { id: "w-fail-2", name: "session__schedule_wakeup", arguments: { afterSeconds: 110, mode: "fast", note: "wait 2" } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "schedule-fail-2" } });
+        now += 110_000;
+        await handle.runtime.run({ trigger: { type: "scheduled", reason: "agent_wakeup", mode: "fast" } });
+        assert.equal(currentMode, "deliberate");
+        nextCall = { id: "act-minor", name: "skill__execute", arguments: { skill: move.skillId, inputs: { target: "west" } } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "minor-interleaved-action" } });
+        await handle.runtime.run({ trigger: { type: "user_input", content: "check-rolling-after-minor-action" } });
+        assert.match(lastTail(), /Idle wait fact: ~4m total scheduled wait across 2 wakeups in the last 15m/, lastTail());
+        assert.match(lastTail(), /Review current state/, lastTail());
+
+        // Even with consecutiveIdleWakeups === 0, an agent_wakeup under high rolling wait still escalates to deliberate.
+        await handle.runtime.run({ trigger: { type: "scheduled", reason: "agent_wakeup", mode: "fast" } });
+        assert.equal(currentMode, "deliberate");
+
+        // 4. Completing a workspace checklist item clears the rolling idle-wait history.
+        await workspaceStore.update({
+          sessionId: handle.sessionId,
+          operationId: "op-done-chk-1",
+          workspaceId: ws.workspaceId,
+          expectedRevision: ws.revision,
+          checklistOps: [{ op: "mark_done", id: "chk_1" }],
+        });
+        await handle.runtime.run({ trigger: { type: "user_input", content: "after-checklist-done" } });
+        assert.doesNotMatch(lastTail(), /Idle wait fact:/, lastTail());
+
+        // 5. Replacing an unfired wakeup with afterSeconds=0 clamps its recorded wait without adding a new streak entry.
+        nextCall = { id: "w-cancel-1", name: "session__schedule_wakeup", arguments: { afterSeconds: 110, mode: "fast", note: "will cancel" } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "schedule-then-cancel" } });
+        now += 5_000;
+        nextCall = { id: "w-cancel-0", name: "session__schedule_wakeup", arguments: { afterSeconds: 0, mode: "fast", note: "continue now" } };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "cancel-with-zero" } });
+        await handle.runtime.run({ trigger: { type: "user_input", content: "inspect-after-zero-cancel" } });
+        assert.doesNotMatch(lastTail(), /Idle wait fact:/, lastTail());
+      } finally {
+        await handle.close();
+      }
+    } finally {
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }, { baseImplementations });
+});
+
 it("surfaces focus-drift facts and escalates fast event runs to deliberate when an action targets a blocked checklist item", async () => {
   const baseImplementations = {
     entries: createGridworldImplementations((bindingKey) => {

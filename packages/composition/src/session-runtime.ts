@@ -1835,6 +1835,7 @@ export async function createSessionRuntime(
     readonly skillId: string;
     readonly targetKey?: string;
     readonly includesChatSend?: boolean;
+    readonly readOnlyOnly?: boolean;
     readonly originRunId?: string;
     readonly standingOrder?: true;
     readonly startPosition?: {
@@ -2503,8 +2504,59 @@ export async function createSessionRuntime(
   const PLAN_CHURN_REVISIONS_THRESHOLD = 3;
   const PLAN_CHURN_FAILURE_WINDOW_MS = 60_000;
   const FOCUS_DRIFT_TTL_MS = 300_000;
+  const READ_ONLY_PROBE_SKILL_PATTERN =
+    /(?:^|[._-])(?:status|observe|inspect(?:[._-]box)?|query|list|read|find|facts|look)$/i;
+  const isReadOnlyProbeSkillId = (skillId: string): boolean =>
+    READ_ONLY_PROBE_SKILL_PATTERN.test(skillId);
+  const IDLE_WAKEUP_WINDOW_MS = 15 * 60_000;
+  const IDLE_WAKEUP_ESCALATE_CONSECUTIVE = 2;
+  const IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS = 180;
+  let consecutiveIdleWakeups = 0;
+  let idleWaitScheduledSeconds = 0;
+  const idleWakeupHistory: Array<{
+    readonly id?: string;
+    readonly at: number;
+    readonly dueAt: number;
+    seconds: number;
+    inStreak: boolean;
+    fired: boolean;
+  }> = [];
+  const readWindowIdleWait = (
+    now: number
+  ): { readonly seconds: number; readonly count: number } => {
+    const cutoff = now - IDLE_WAKEUP_WINDOW_MS;
+    while (idleWakeupHistory.length > 0 && idleWakeupHistory[0]!.at < cutoff) {
+      idleWakeupHistory.shift();
+    }
+    let seconds = 0;
+    for (const entry of idleWakeupHistory) {
+      seconds += entry.seconds;
+    }
+    return { seconds, count: idleWakeupHistory.length };
+  };
+  const shouldEscalateIdleWakeup = (
+    windowSeconds: number,
+    windowCount: number
+  ): boolean =>
+    (consecutiveIdleWakeups >= 1 &&
+      (consecutiveIdleWakeups >= IDLE_WAKEUP_ESCALATE_CONSECUTIVE ||
+        windowSeconds >= IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS)) ||
+    (windowCount >= IDLE_WAKEUP_ESCALATE_CONSECUTIVE &&
+      windowSeconds >= IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS);
+  const resetIdleWaitStreak = (): void => {
+    consecutiveIdleWakeups = 0;
+    idleWaitScheduledSeconds = 0;
+    for (const entry of idleWakeupHistory) {
+      entry.inStreak = false;
+    }
+  };
+  const clearIdleWaitHistory = (): void => {
+    resetIdleWaitStreak();
+    idleWakeupHistory.length = 0;
+  };
   let cachedActiveWorkspaceId: string | undefined;
   let cachedActiveChecklistItemId: string | undefined;
+  let cachedCompletedChecklistCount = 0;
   let cachedActiveDetour = false;
   let cachedUnfinishedRevisions = 0;
   const cachedBlockedChecklistItems = new Map<string, string>();
@@ -2524,8 +2576,12 @@ export async function createSessionRuntime(
   ): void => {
     if (workspace === null) {
       if (forceReplace) {
+        if (cachedActiveWorkspaceId !== undefined) {
+          clearIdleWaitHistory();
+        }
         cachedActiveWorkspaceId = undefined;
         cachedActiveChecklistItemId = undefined;
+        cachedCompletedChecklistCount = 0;
         cachedActiveDetour = false;
         cachedUnfinishedRevisions = 0;
         cachedBlockedChecklistItems.clear();
@@ -2537,16 +2593,32 @@ export async function createSessionRuntime(
       return;
     }
     if (workspace.lifecycle !== "open") {
+      if (cachedActiveWorkspaceId !== undefined) {
+        clearIdleWaitHistory();
+      }
       cachedActiveWorkspaceId = undefined;
       cachedActiveChecklistItemId = undefined;
+      cachedCompletedChecklistCount = 0;
       cachedActiveDetour = false;
       cachedUnfinishedRevisions = 0;
       cachedBlockedChecklistItems.clear();
       pendingFocusDrift = undefined;
       return;
     }
-    const workspaceChanged = cachedActiveWorkspaceId !== workspace.workspaceId;
+    const previousWorkspaceId = cachedActiveWorkspaceId;
+    const previousCompletedCount = cachedCompletedChecklistCount;
+    const workspaceChanged = previousWorkspaceId !== workspace.workspaceId;
+    const nextCompletedCount = (workspace.checklist ?? []).filter(
+      (item) => item.status === "done"
+    ).length;
+    if (
+      previousWorkspaceId !== undefined &&
+      (workspaceChanged || nextCompletedCount > previousCompletedCount)
+    ) {
+      clearIdleWaitHistory();
+    }
     cachedActiveWorkspaceId = workspace.workspaceId;
+    cachedCompletedChecklistCount = nextCompletedCount;
     cachedActiveChecklistItemId = workspace.checklist?.find(
       (item) => item.status === "active"
     )?.id;
@@ -3070,6 +3142,13 @@ export async function createSessionRuntime(
       });
     }
     if (standingOrder) return;
+    if (
+      status === "completed" &&
+      meta.readOnlyOnly !== true &&
+      !isReadOnlyProbeSkillId(meta.skillId)
+    ) {
+      resetIdleWaitStreak();
+    }
     if (status === "completed" && (isChatSendSkillId(meta.skillId) || includesChatSend === true)) {
       retirePeerChatForActiveRun(originRunId);
     }
@@ -3086,31 +3165,6 @@ export async function createSessionRuntime(
       repetitionDetected: repetitionTracker.signal(at) !== undefined,
       ...(displacementM === undefined ? {} : { displacementM }),
     });
-  };
-  const READ_ONLY_PROBE_SKILL_PATTERN =
-    /(?:^|[._-])(?:status|observe|inspect(?:[._-]box)?|query|list|read|find|facts)$/i;
-  const isReadOnlyProbeSkillId = (skillId: string): boolean =>
-    READ_ONLY_PROBE_SKILL_PATTERN.test(skillId);
-  const IDLE_WAKEUP_WINDOW_MS = 15 * 60_000;
-  const IDLE_WAKEUP_ESCALATE_CONSECUTIVE = 2;
-  const IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS = 180;
-  let consecutiveIdleWakeups = 0;
-  let idleWaitScheduledSeconds = 0;
-  const idleWakeupHistory: Array<{ readonly at: number; readonly seconds: number }> = [];
-  const windowIdleWaitSeconds = (now: number): number => {
-    const cutoff = now - IDLE_WAKEUP_WINDOW_MS;
-    while (idleWakeupHistory.length > 0 && idleWakeupHistory[0]!.at < cutoff) {
-      idleWakeupHistory.shift();
-    }
-    return idleWakeupHistory.reduce((sum, entry) => sum + entry.seconds, 0);
-  };
-  const shouldEscalateIdleWakeup = (windowSeconds: number): boolean =>
-    consecutiveIdleWakeups >= 1 &&
-    (consecutiveIdleWakeups >= IDLE_WAKEUP_ESCALATE_CONSECUTIVE ||
-      windowSeconds >= IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS);
-  const resetIdleWaitStreak = (): void => {
-    consecutiveIdleWakeups = 0;
-    idleWaitScheduledSeconds = 0;
   };
   const trialHintsFor = async (executionId: string, ref: SkillRef, reportedNotOk: boolean) => {
     const evidence = recordTerminalExecution(executionId);
@@ -3214,6 +3268,12 @@ export async function createSessionRuntime(
         material?.description.nodes.some((node) =>
           isChatSendSkillId(node.ref.skillId)
         ) === true;
+      const readOnlyOnly =
+        material !== null &&
+        material.description.nodes.length > 0 &&
+        material.description.nodes.every((node) =>
+          isReadOnlyProbeSkillId(node.ref.skillId)
+        );
       const originRunId = material?.origin?.runId;
       const meta =
         material === null
@@ -3222,6 +3282,7 @@ export async function createSessionRuntime(
               skillId: material.description.root.skillId,
               ...(targetKey === undefined ? {} : { targetKey }),
               ...(includesChatSend ? { includesChatSend: true } : {}),
+              ...(readOnlyOnly ? { readOnlyOnly: true } : {}),
               ...(originRunId !== undefined && originRunId.length > 0
                 ? { originRunId }
                 : {}),
@@ -3254,12 +3315,6 @@ export async function createSessionRuntime(
           });
         }
         return reply;
-      }
-      if (
-        meta !== undefined &&
-        !isReadOnlyProbeSkillId(meta.skillId)
-      ) {
-        resetIdleWaitStreak();
       }
       if (
         (reply.snapshot.status === "running" || reply.snapshot.status === "queued") &&
@@ -3799,16 +3854,62 @@ export async function createSessionRuntime(
                   typeof args === "object" && args !== null && !Array.isArray(args)
                     ? (args as Record<string, unknown>).afterSeconds
                     : undefined;
-                if (
-                  res.status === "completed" &&
-                  typeof rawAfter === "number" &&
-                  Number.isFinite(rawAfter) &&
-                  rawAfter > 0
-                ) {
-                  const rounded = Math.round(rawAfter);
-                  consecutiveIdleWakeups += 1;
-                  idleWaitScheduledSeconds += rounded;
-                  idleWakeupHistory.push({ at: clock(), seconds: rounded });
+                if (res.status === "completed") {
+                  const now = clock();
+                  const replacedId =
+                    typeof res.metadata?.replacedId === "string"
+                      ? res.metadata.replacedId
+                      : undefined;
+                  if (replacedId !== undefined) {
+                    const replacedEntry = idleWakeupHistory.find(
+                      (entry) => entry.id === replacedId
+                    );
+                    if (
+                      replacedEntry !== undefined &&
+                      !replacedEntry.fired &&
+                      now > replacedEntry.at &&
+                      now < replacedEntry.dueAt
+                    ) {
+                      const actualSeconds = Math.min(
+                        replacedEntry.seconds,
+                        Math.max(0, Math.round((now - replacedEntry.at) / 1_000))
+                      );
+                      const reduced = replacedEntry.seconds - actualSeconds;
+                      replacedEntry.seconds = actualSeconds;
+                      if (replacedEntry.inStreak && reduced > 0) {
+                        idleWaitScheduledSeconds = Math.max(
+                          0,
+                          idleWaitScheduledSeconds - reduced
+                        );
+                      }
+                    }
+                  }
+                  if (
+                    typeof rawAfter === "number" &&
+                    Number.isFinite(rawAfter) &&
+                    rawAfter > 0
+                  ) {
+                    const rounded = Math.round(rawAfter);
+                    const wakeupId =
+                      typeof res.metadata?.wakeupId === "string"
+                        ? res.metadata.wakeupId
+                        : undefined;
+                    const dueAt =
+                      typeof res.metadata?.at === "number" &&
+                      Number.isFinite(res.metadata.at)
+                        ? res.metadata.at
+                        : now + rounded * 1_000;
+                    consecutiveIdleWakeups += 1;
+                    idleWaitScheduledSeconds += rounded;
+                    idleWakeupHistory.push({
+                      ...(wakeupId === undefined ? {} : { id: wakeupId }),
+                      at: now,
+                      dueAt,
+                      seconds: rounded,
+                      inStreak: true,
+                      fired: false,
+                    });
+                  }
                 }
                 return res;
               },
@@ -3841,13 +3942,16 @@ export async function createSessionRuntime(
         if (material === null || material.sessionId !== sessionId) {
           return;
         }
-        const hasWorldEffectOrAction =
-          material.report.expectedEffects.length > 0 ||
-          material.report.observedEffects.length > 0 ||
-          Object.keys(material.report.budgetConsumed.effects).length > 0 ||
-          material.report.evidenceRefs.some((ref) => ref.startsWith("action:")) ||
+        const materialReadOnlyOnly =
+          material.description.nodes.length > 0 &&
+          material.description.nodes.every((node) =>
+            isReadOnlyProbeSkillId(node.ref.skillId)
+          );
+        const completedMutatingSkill =
+          material.report.status === "completed" &&
+          !materialReadOnlyOnly &&
           !isReadOnlyProbeSkillId(material.report.root.skillId);
-        if (hasWorldEffectOrAction) {
+        if (completedMutatingSkill) {
           resetIdleWaitStreak();
         }
         const { status } = material.report;
@@ -4185,32 +4289,46 @@ export async function createSessionRuntime(
             });
           }
         }
-        if (
-          hasScheduleWakeupTool &&
-          consecutiveIdleWakeups >= 1 &&
-          idleWaitScheduledSeconds >= 60
-        ) {
+        if (hasScheduleWakeupTool) {
           const now = clock();
-          const minutes = Math.round(idleWaitScheduledSeconds / 60);
-          const durationText =
-            minutes >= 1 ? `~${minutes}m` : `${idleWaitScheduledSeconds}s`;
-          const wakeupNoun =
-            consecutiveIdleWakeups === 1 ? "wakeup" : "wakeups";
-          const windowSeconds = windowIdleWaitSeconds(now);
-          const windowNote =
-            windowSeconds > idleWaitScheduledSeconds
-              ? ` (~${Math.max(1, Math.round(windowSeconds / 60))}m total scheduled wait in the last 15m)`
+          const { seconds: windowSeconds, count: windowCount } =
+            readWindowIdleWait(now);
+          if (consecutiveIdleWakeups >= 1 && idleWaitScheduledSeconds >= 60) {
+            const minutes = Math.round(idleWaitScheduledSeconds / 60);
+            const durationText =
+              minutes >= 1 ? `~${minutes}m` : `${idleWaitScheduledSeconds}s`;
+            const wakeupNoun =
+              consecutiveIdleWakeups === 1 ? "wakeup" : "wakeups";
+            const windowNote =
+              windowSeconds > idleWaitScheduledSeconds
+                ? ` (~${Math.max(1, Math.round(windowSeconds / 60))}m total scheduled wait in the last 15m)`
+                : "";
+            const escalatedReviewNote = shouldEscalateIdleWakeup(
+              windowSeconds,
+              windowCount
+            )
+              ? " Review current state, available local resources/actions, or another agenda item before scheduling another idle wait."
               : "";
-          const escalatedReviewNote = shouldEscalateIdleWakeup(windowSeconds)
-            ? " Review current state, available local resources/actions, or another agenda item before scheduling another idle wait."
-            : "";
-          out.push({
-            id: "session:idle-wait",
-            kind: "observation",
-            source: "runtime",
-            summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled ${wakeupNoun} (${durationText} scheduled)${windowNote} with no non-read-only skill execution in between. Continuing to wait, choosing bounded non-conflicting work (including via setDetour / focusRef:"detour"), or suspending the stage for another context__agenda item is your choice; background world timers also advance while you act.${escalatedReviewNote}`,
-            createdAt: now,
-          });
+            out.push({
+              id: "session:idle-wait",
+              kind: "observation",
+              source: "runtime",
+              summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled ${wakeupNoun} (${durationText} scheduled)${windowNote} with no completed non-read-only skill execution in between. Continuing to wait, choosing bounded non-conflicting work (including via setDetour / focusRef:"detour"), or suspending the stage for another context__agenda item is your choice; background world timers also advance while you act.${escalatedReviewNote}`,
+              createdAt: now,
+            });
+          } else if (
+            windowCount >= IDLE_WAKEUP_ESCALATE_CONSECUTIVE &&
+            windowSeconds >= IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS
+          ) {
+            const windowMinutes = Math.max(1, Math.round(windowSeconds / 60));
+            out.push({
+              id: "session:idle-wait",
+              kind: "observation",
+              source: "runtime",
+              summary: `Idle wait fact: ~${windowMinutes}m total scheduled wait across ${windowCount} wakeups in the last 15m (interleaved actions did not clear the rolling wait total). Continuing to wait, choosing bounded non-conflicting work (including via setDetour / focusRef:"detour"), or suspending the stage for another context__agenda item is your choice; background world timers also advance while you act. Review current state, available local resources/actions, or another agenda item before scheduling another idle wait.`,
+              createdAt: now,
+            });
+          }
         }
         if (pendingFocusDrift !== undefined) {
           const now = clock();
@@ -4347,6 +4465,15 @@ export async function createSessionRuntime(
       onWakeupRunAccepted: async (observation) => {
         activeWakeupSignals = { runId: observation.runId };
         const { trigger } = observation;
+        if (trigger.type === "scheduled" && trigger.reason === "agent_wakeup") {
+          for (let index = idleWakeupHistory.length - 1; index >= 0; index -= 1) {
+            const entry = idleWakeupHistory[index]!;
+            if (!entry.fired) {
+              entry.fired = true;
+              break;
+            }
+          }
+        }
         const force = trigger.type === "game_event" && isExplosionEventName(trigger.event);
         if (force) lastExplosionAt = clock();
         const patrol = cognition.patrolCompletedBlueprints({
@@ -4606,12 +4733,13 @@ export async function createSessionRuntime(
                   ...input.reasoning,
                   modeDefaults: (trigger) => {
                     const baseDefault = input.reasoning!.modeDefaults!(trigger);
+                    const idleWindow = readWindowIdleWait(clock());
                     if (
                       hasScheduleWakeupTool &&
                       trigger.type === "scheduled" &&
                       trigger.reason === "agent_wakeup" &&
                       baseDefault?.mode === "fast" &&
-                      shouldEscalateIdleWakeup(windowIdleWaitSeconds(clock()))
+                      shouldEscalateIdleWakeup(idleWindow.seconds, idleWindow.count)
                     ) {
                       return {
                         mode: "deliberate",
