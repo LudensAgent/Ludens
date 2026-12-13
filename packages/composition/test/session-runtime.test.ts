@@ -7341,11 +7341,11 @@ describe("createSessionRuntime", () => {
             ...input.stores.l4,
             async start({ executionId }) {
               return {
+                kind: "accepted",
                 executionId,
+                revision: 1,
                 status: "completed",
                 summary: `${executionId} done`,
-                updatedAt: now,
-                completeness: "complete",
               };
             },
           },
