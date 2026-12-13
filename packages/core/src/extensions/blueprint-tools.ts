@@ -2979,27 +2979,6 @@ function fitReconcileResponseToBudget(
   return candidate;
 }
 
-function resolveReplacementPlacementSupport(
-  target: SpatialCellCoord,
-  solidAt: SolidAt,
-  observedMap: ReadonlyMap<string, SpatialBlueprintObservedCell>,
-  eye?: SpatialCellCoord,
-  reachLimit?: number,
-): { readonly placeable: boolean; readonly placement?: ReturnType<typeof findPlacementSupport> } {
-  const solidWithoutTarget: SolidAt = (sx, sy, sz) =>
-    !(sx === target.x && sy === target.y && sz === target.z) && solidAt(sx, sy, sz);
-  const hasAdjacentSolid = ORTHOGONAL_DIRECTIONS.some(({ dx, dy, dz }) =>
-    solidWithoutTarget(target.x - dx, target.y - dy, target.z - dz)
-  );
-  if (!hasAdjacentSolid) return { placeable: true };
-  const placement = findPlacementSupport(target, solidWithoutTarget, eye, reachLimit);
-  if (placement !== undefined) return { placeable: true, placement };
-  if (eye === undefined) return { placeable: true };
-  const belowObs = observedMap.get(cellKey(target.x, target.y - 1, target.z));
-  const buriedFootingVisible = (belowObs === undefined || belowObs.status !== "observed") && eye.y > target.y + 1e-4;
-  return { placeable: buriedFootingVisible };
-}
-
 function findCandidateVantages(
   geometry: ReturnType<typeof reconcileBlueprint>["geometry"],
   cellByKey: ReadonlyMap<string, SpatialBlueprintCell>,
@@ -3122,18 +3101,9 @@ function findCandidateVantages(
       const dx = Math.abs(target.x - x), dy = target.y - y, dz = Math.abs(target.z - z);
       if (dx <= horizontal && dz <= horizontal && dy >= minY && dy <= maxY) eligible = true;
       else if (exactOffsets && (!fringe || dx > horizontal + 1 || dz > horizontal + 1 || dy < minY - 1 || dy > maxY + 1)) continue;
-      if (target.kind === "missing") {
-        if (findPlacementSupport(target, solidAt, eye, vantageReach) !== undefined) reachableTargets++;
-      } else if (target.kind === "misplaced" && target.expect !== "empty" && !target.inPlaceTransform) {
-        if (
-          canSeeClearFace(target, eye, solidAt, vantageReach) &&
-          resolveReplacementPlacementSupport(target, solidAt, observedMap, eye, vantageReach).placeable
-        ) {
-          reachableTargets++;
-        }
-      } else if (canSeeClearFace(target, eye, solidAt, vantageReach)) {
-        reachableTargets++;
-      }
+      if (target.kind === "missing"
+        ? findPlacementSupport(target, solidAt, eye, vantageReach) !== undefined
+        : canSeeClearFace(target, eye, solidAt, vantageReach)) reachableTargets++;
     }
     if (eligible && reachableTargets > 0) candidateVantages.push({
       x, y, z, reachableTargets,
@@ -4264,34 +4234,222 @@ export function createBlueprintTools(
             const pendingClears = new Set(cleanup.flatMap(({ x, y, z, expect }) =>
               expect === "empty" ? [cellKey(x, y, z)] : []
             ));
-            const clearFirst: Array<{ readonly x: number; readonly y: number; readonly z: number; readonly actual: string }> = [];
-            const replacementBatchEntries: Array<SpatialCellCoord & { readonly distance?: number } & Record<string, unknown>> = [];
-            const replacementKeys = new Set<string>();
-            const occludedReplacementKeys = new Set<string>();
-            const handledCleanupKeys = new Set<string>();
-            const solidWithoutReplacements: SolidAt = (sx, sy, sz) => {
-              const k = cellKey(sx, sy, sz);
-              if (replacementKeys.has(k)) return false;
-              return simulatedSolidKeys.has(k);
-            };
-            const solidSetWithoutReplacements = {
-              has: (key: string) => !replacementKeys.has(key) && simulatedSolidKeys.has(key),
-            };
-            const solidForReplacementSupport: SolidAt = (sx, sy, sz) => {
-              const k = cellKey(sx, sy, sz);
-              if (replacementKeys.has(k) || pendingClears.has(k)) return false;
-              return simulatedSolidKeys.has(k);
-            };
+            const comparePlacementOrder = (
+              left: SpatialCellCoord & { distance?: number },
+              right: SpatialCellCoord & { distance?: number }
+            ) =>
+              left.y - right.y || (right.distance ?? 0) - (left.distance ?? 0) ||
+              left.x - right.x || left.z - right.z;
 
-            // Wave 1: iterative cleanup unlocking (top-down, near-to-far) so clearing
-            // front/upper obstructions unlocks occluded targets behind/below in the same batch.
-            while (batch.length < maxCells) {
-              let addedInWave = false;
-              for (const item of cleanup) {
-                if (batch.length >= maxCells) break;
+            // Fixed two-stage construction pipeline for next_batch:
+            //   Stage 1 ("clear"): pure clearing/excavation batches (top-down, near-to-far)
+            //                      for all required-empty obstructions AND wrong-material blocks.
+            //   Stage 2 ("place"): strict layer-by-layer DAG placement & in-place transform batches
+            //                      (bottom-up, far-to-near) once clearing is complete.
+            if (operation === "next_batch") {
+              const removals = cleanup.filter((item) => item.expect === "empty" || !item.inPlaceTransform);
+              const transforms = cleanup.filter((item) => item.inPlaceTransform === true);
+              const pendingRemovalKeys = new Set(removals.map(({ x, y, z }) => cellKey(x, y, z)));
+              const handledRemovalKeys = new Set<string>();
+              const makeRemovalEntry = (item: (typeof removals)[number]) => {
                 const { x, y, z, expect, actual, distance, withinReach } = item;
                 const key = cellKey(x, y, z);
-                if (handledCleanupKeys.has(key)) continue;
+                const target = expect === "empty"
+                  ? { expect: "empty" as const }
+                  : placementTarget(key, expect);
+                return {
+                  x, y, z, ...target, actual, action: "clear" as const,
+                  ...(distance === undefined ? {} : { distance }),
+                  ...(withinReach === undefined ? {} : { withinReach }),
+                };
+              };
+
+              // Stage 1: iterative pure-clear unlocking (top-down, near-to-far)
+              while (batch.length < maxCells) {
+                let addedInWave = false;
+                for (const item of removals) {
+                  if (batch.length >= maxCells) break;
+                  const { x, y, z } = item;
+                  const key = cellKey(x, y, z);
+                  if (handledRemovalKeys.has(key)) continue;
+                  if (isCellSealed(item, simulatedSolidKeys)) continue;
+                  if (actorEyePosition !== undefined && !canSeeClearFace(item, actorEyePosition, solidAt)) continue;
+                  const entry = makeRemovalEntry(item);
+                  if (overlapsActor(item)) {
+                    deferredOverlap.push({ ...entry, overlapsActor: true });
+                    handledRemovalKeys.add(key);
+                  } else if (item.withinReach === false) {
+                    deferredOutOfReach.push(entry);
+                    handledRemovalKeys.add(key);
+                  } else {
+                    const aboveKey = cellKey(x, y + 1, z);
+                    if (
+                      observedSolidKeys.has(key) &&
+                      pendingRemovalKeys.has(aboveKey) &&
+                      simulatedSolidKeys.has(aboveKey) &&
+                      !isCellSealed({ x, y: y + 1, z }, simulatedSolidKeys)
+                    ) {
+                      continue;
+                    }
+                    if (isStandingSupport(item)) {
+                      deferredUnderfoot.push(entry);
+                      handledRemovalKeys.add(key);
+                    } else {
+                      batch.push(entry);
+                      handledRemovalKeys.add(key);
+                      pendingClears.delete(key);
+                      pendingRemovalKeys.delete(key);
+                      clearedKeys.add(key);
+                      addedInWave = true;
+                    }
+                  }
+                }
+                if (!addedInWave) break;
+              }
+
+              let unscheduledReachableRemovals = 0;
+              for (const item of removals) {
+                const { x, y, z } = item;
+                const key = cellKey(x, y, z);
+                if (handledRemovalKeys.has(key)) continue;
+                const entry = makeRemovalEntry(item);
+                if (isCellSealed(item, simulatedSolidKeys)) {
+                  sealedClearCount += 1;
+                  deferredCleanup.push({ ...entry, reason: "sealed", occludedBy: { x, y: y + 1, z } });
+                } else if (actorEyePosition !== undefined && !canSeeClearFace(item, actorEyePosition, solidAt)) {
+                  deferredCleanup.push({ ...entry, reason: "occluded" });
+                } else if (overlapsActor(item)) {
+                  deferredOverlap.push({ ...entry, overlapsActor: true });
+                } else if (item.withinReach === false) {
+                  deferredOutOfReach.push(entry);
+                } else {
+                  // Truncated by maxCells or waiting on an un-cleared block directly above.
+                  unscheduledReachableRemovals += 1;
+                }
+              }
+
+              if (batch.length === 0 && deferredUnderfoot.length > 0) {
+                const underfoot = deferredUnderfoot.shift()!;
+                batch.push(underfoot);
+                const uk = cellKey(Number(underfoot.x), Number(underfoot.y), Number(underfoot.z));
+                clearedKeys.add(uk);
+                pendingClears.delete(uk);
+                pendingRemovalKeys.delete(uk);
+              }
+
+              // Exclude non-removal targets when searching vantages for remaining Stage 1 removals.
+              const nonRemovalExcludeKeys = new Set<string>([
+                ...missing.map(({ x, y, z }) => cellKey(x, y, z)),
+                ...transforms.map(({ x, y, z }) => cellKey(x, y, z)),
+                ...geometry.unobserved.map(({ x, y, z }) => cellKey(x, y, z)),
+                ...clearedKeys,
+              ]);
+              const remainingActionableClearCount =
+                (deferredCleanup.length - sealedClearCount) +
+                deferredOutOfReach.length +
+                deferredOverlap.length +
+                deferredUnderfoot.length +
+                unscheduledReachableRemovals;
+
+              // Stage 1A: reachable pure-clear batch -> return immediately without mixing placements.
+              if (batch.length > 0) {
+                const reachableNowCount = batch.length;
+                const scheduledKeys = new Set<string>([
+                  ...clearedKeys,
+                  ...batch.map((item) => cellKey(Number(item.x), Number(item.y), Number(item.z))),
+                ]);
+                const hasUnreachableRemovals = (deferredCleanup.length - sealedClearCount) > 0 || deferredOutOfReach.length > 0;
+                const hasUnreachableStage2 =
+                  geometry.needsVantage.length > 0 ||
+                  missing.some((item) => !item.sealed && item.withinReach === false) ||
+                  transforms.some((item) =>
+                    !isCellSealed(item, simulatedSolidKeys) &&
+                    (item.withinReach === false ||
+                      (actorEyePosition !== undefined && !canSeeClearFace(item, actorEyePosition, solidAt)))
+                  );
+                const nextVantages = !reconciled.complete
+                  ? (hasUnreachableRemovals
+                      ? findCandidateVantages(geometry, cellByKey, nonRemovalExcludeKeys).candidateVantages.slice(0, 2)
+                      : remainingActionableClearCount === 0 && hasUnreachableStage2
+                        ? findCandidateVantages(geometry, cellByKey, scheduledKeys).candidateVantages.slice(0, 2)
+                        : [])
+                  : [];
+                const needsSupportCount =
+                  reconciled.constructionAnalysis.counts.waitingOnBlueprint +
+                  reconciled.constructionAnalysis.counts.needsTemporarySupport;
+                return {
+                  batch, batchMode: "clear" as const, candidateVantages: [], stepReachableVantage: undefined, nextVantages,
+                  needsSupportCount, actorOverlapSkipped: deferredOverlap.length, reachableNowCount,
+                  needsVantageItems: deferredCleanup,
+                  sealedClearCount, sealedMissingCount: missing.filter((item) => item.sealed).length,
+                  occludedClearCount: deferredCleanup.length - sealedClearCount,
+                };
+              }
+
+              // Stage 1B: no clear steps reachable from current pose, but non-sealed removals remain.
+              // Stay in Stage 1 if a vantage exists or removals are out-of-reach/overlapping;
+              // fall through to Stage 2 only when all remaining removals are sealed or un-clearable.
+              if (remainingActionableClearCount > 0) {
+                const removalVantages = findCandidateVantages(geometry, cellByKey, nonRemovalExcludeKeys);
+                if (
+                  removalVantages.candidateVantages.length > 0 ||
+                  deferredOutOfReach.length > 0 ||
+                  deferredOverlap.length > 0
+                ) {
+                  const deferred = deferredOutOfReach.length ? deferredOutOfReach : deferredOverlap;
+                  if (deferred.length > 0) batch.push(...deferred.slice(0, maxCells));
+                  const needsSupportCount =
+                    reconciled.constructionAnalysis.counts.waitingOnBlueprint +
+                    reconciled.constructionAnalysis.counts.needsTemporarySupport;
+                  return {
+                    batch, batchMode: "clear" as const,
+                    candidateVantages: removalVantages.candidateVantages,
+                    stepReachableVantage: removalVantages.stepReachableVantage,
+                    nextVantages: [],
+                    needsSupportCount, actorOverlapSkipped: deferredOverlap.length, reachableNowCount: 0,
+                    needsVantageItems: deferredCleanup,
+                    sealedClearCount, sealedMissingCount: missing.filter((item) => item.sealed).length,
+                    occludedClearCount: deferredCleanup.length - sealedClearCount,
+                  };
+                }
+              }
+
+              // Stage 2 ("place"): in-place transforms + strict layer-by-layer DAG placements
+              // (ordered bottom-up, farthest-to-nearest via comparePlacementOrder).
+              const orderedTransforms = [...transforms].sort(comparePlacementOrder);
+              for (const item of orderedTransforms) {
+                const { x, y, z, expect, actual, distance, withinReach } = item;
+                const key = cellKey(x, y, z);
+                const aboveKey = cellKey(x, y + 1, z);
+                if (pendingClears.has(aboveKey)) continue;
+                const properties = cellByKey.get(key)?.properties;
+                const entry = {
+                  x, y, z, expect,
+                  ...(properties === undefined ? {} : { properties }),
+                  actual, action: "transform_in_place" as const,
+                  ...(distance === undefined ? {} : { distance }),
+                  ...(withinReach === undefined ? {} : { withinReach }),
+                };
+                if (isCellSealed(item, simulatedSolidKeys)) {
+                  sealedClearCount += 1;
+                  deferredCleanup.push({ ...entry, reason: "sealed", occludedBy: { x, y: y + 1, z } });
+                } else if (actorEyePosition !== undefined && !canSeeClearFace(item, actorEyePosition, solidAt)) {
+                  deferredCleanup.push({ ...entry, reason: "occluded" });
+                } else if (overlapsActor(item)) {
+                  deferredOverlap.push({ ...entry, overlapsActor: true });
+                } else if (withinReach === false) {
+                  deferredOutOfReach.push(entry);
+                } else if (batch.length < maxCells) {
+                  batch.push(entry);
+                  if (nonSupportingLabels.has(expect)) clearedKeys.add(key);
+                  recordPlacement(key, expect);
+                }
+              }
+            } else {
+              // apron_batch preserves single-pass cleanup + grading behavior.
+              for (const item of cleanup) {
+                const { x, y, z, expect, actual, distance, withinReach } = item;
+                const key = cellKey(x, y, z);
                 const aboveKey = cellKey(x, y + 1, z);
                 const overheadPending = pendingClears.has(aboveKey);
                 if (item.inPlaceTransform && overheadPending) continue;
@@ -4306,148 +4464,24 @@ export function createBlueprintTools(
                   ...(distance === undefined ? {} : { distance }),
                   ...(withinReach === undefined ? {} : { withinReach }),
                 };
-                // Other clear_then_place cells in this batch are all mined before any of them are placed (far-to-near).
-                const clearSolidAt = action === "clear_then_place" ? solidWithoutReplacements : solidAt;
-                const clearSolidSet = action === "clear_then_place" ? solidSetWithoutReplacements : simulatedSolidKeys;
-                if (isCellSealed(item, clearSolidSet)) continue;
-                if (actorEyePosition !== undefined && !canSeeClearFace(item, actorEyePosition, clearSolidAt)) continue;
-                if (overlapsActor(item)) {
+                if (isCellSealed(item, simulatedSolidKeys)) {
+                  sealedClearCount += 1;
+                  deferredCleanup.push({ ...entry, reason: "sealed", occludedBy: { x, y: y + 1, z } });
+                } else if (actorEyePosition !== undefined && !canSeeClearFace(item, actorEyePosition, solidAt)) {
+                  deferredCleanup.push({ ...entry, reason: "occluded" });
+                } else if (overlapsActor(item)) {
                   deferredOverlap.push({ ...entry, overlapsActor: true });
-                  handledCleanupKeys.add(key);
                 } else if (withinReach === false) {
                   deferredOutOfReach.push(entry);
-                  handledCleanupKeys.add(key);
-                } else if (expect === "empty" && observedSolidKeys.has(key) && overheadPending && simulatedSolidKeys.has(aboveKey)) {
+                } else if (expect === "empty" && observedSolidKeys.has(key) && overheadPending && observedSolidKeys.has(aboveKey)) {
                   continue;
                 } else if (expect === "empty" && isStandingSupport(item)) {
                   deferredUnderfoot.push(entry);
-                  handledCleanupKeys.add(key);
-                } else {
-                  let replacementSupport: ReturnType<typeof findPlacementSupport>;
-                  if (action === "clear_then_place") {
-                    const resolved = resolveReplacementPlacementSupport(
-                      item, solidForReplacementSupport, geometry.observedMap, actorEyePosition
-                    );
-                    if (!resolved.placeable) {
-                      occludedReplacementKeys.add(key);
-                      continue;
-                    }
-                    occludedReplacementKeys.delete(key);
-                    replacementSupport = resolved.placement;
-                  }
-                  const enrichedEntry = replacementSupport === undefined ? entry : { ...entry, ...replacementSupport };
-                  batch.push(enrichedEntry);
-                  handledCleanupKeys.add(key);
+                } else if (batch.length < maxCells) {
+                  batch.push(entry);
                   pendingClears.delete(key);
-                  if (action === "clear" || action === "clear_then_place") {
-                    clearFirst.push({ x, y, z, actual });
-                  }
-                  if (action === "clear_then_place") {
-                    replacementBatchEntries.push(enrichedEntry);
-                    replacementKeys.add(key);
-                  }
                   if (!item.inPlaceTransform || nonSupportingLabels.has(expect)) clearedKeys.add(key);
                   if (expect !== "empty") recordPlacement(key, target.expect);
-                  addedInWave = true;
-                }
-              }
-              if (!addedInWave) break;
-            }
-            for (const item of cleanup) {
-              const { x, y, z, expect, actual, distance, withinReach } = item;
-              const key = cellKey(x, y, z);
-              if (handledCleanupKeys.has(key)) continue;
-              const aboveKey = cellKey(x, y + 1, z);
-              const overheadPending = pendingClears.has(aboveKey);
-              if (item.inPlaceTransform && overheadPending) continue;
-              if (expect === "empty" && observedSolidKeys.has(key) && overheadPending && simulatedSolidKeys.has(aboveKey)) continue;
-              const action = expect === "empty" ? "clear" : item.inPlaceTransform ? "transform_in_place" : "clear_then_place";
-              const properties = cellByKey.get(key)?.properties;
-              const target = action === "clear_then_place" ? placementTarget(key, expect) : {
-                expect,
-                ...(properties === undefined ? {} : { properties }),
-              };
-              const entry = {
-                x, y, z, ...target, actual, action,
-                ...(distance === undefined ? {} : { distance }),
-                ...(withinReach === undefined ? {} : { withinReach }),
-              };
-              if (isCellSealed(item, simulatedSolidKeys)) {
-                sealedClearCount += 1;
-                deferredCleanup.push({ ...entry, reason: "sealed", occludedBy: { x, y: y + 1, z } });
-              } else if (actorEyePosition !== undefined && !canSeeClearFace(item, actorEyePosition, solidAt)) {
-                deferredCleanup.push({ ...entry, reason: "occluded" });
-              } else if (overlapsActor(item)) {
-                deferredOverlap.push({ ...entry, overlapsActor: true });
-              } else if (withinReach === false) {
-                deferredOutOfReach.push(entry);
-              } else if (occludedReplacementKeys.has(key)) {
-                deferredCleanup.push({ ...entry, reason: "occluded" });
-              }
-            }
-
-            const comparePlacementOrder = (
-              left: SpatialCellCoord & { distance?: number },
-              right: SpatialCellCoord & { distance?: number }
-            ) =>
-              left.y - right.y || (right.distance ?? 0) - (left.distance ?? 0) ||
-              left.x - right.x || left.z - right.z;
-
-            // Reorder clear_then_place entries inside batch bottom-up and farthest-to-nearest
-            // and re-validate each placement support against the actual post-clear solid set.
-            if (operation === "next_batch" && replacementBatchEntries.length > 0) {
-              const replacementSlots: number[] = [];
-              for (let i = 0; i < batch.length; i += 1) {
-                if (batch[i]?.action === "clear_then_place") replacementSlots.push(i);
-              }
-              const orderedReplacements = [...replacementBatchEntries].sort(comparePlacementOrder);
-              const clearFirstKeys = new Set(clearFirst.map(({ x, y, z }) => cellKey(x, y, z)));
-              const placedInFinalOrder = new Set<string>();
-              const postClearSolidAt: SolidAt = (sx, sy, sz) => {
-                const k = cellKey(sx, sy, sz);
-                if (placedInFinalOrder.has(k)) return true;
-                if (clearFirstKeys.has(k)) return false;
-                return simulatedSolidKeys.has(k);
-              };
-              const validatedReplacements: Array<Record<string, unknown>> = [];
-              const droppedReplacementKeys = new Set<string>();
-              for (const entry of orderedReplacements) {
-                const key = cellKey(entry.x, entry.y, entry.z);
-                const resolved = resolveReplacementPlacementSupport(
-                  entry, postClearSolidAt, geometry.observedMap, actorEyePosition
-                );
-                if (!resolved.placeable) {
-                  droppedReplacementKeys.add(key);
-                  plannedPlacementKeys.delete(key);
-                  placedKeys.delete(key);
-                  clearedKeys.delete(key);
-                  replacementKeys.delete(key);
-                  const { support: _oldSupport, face: _oldFace, ...rest } = entry;
-                  deferredCleanup.push({ ...rest, reason: "occluded" });
-                  continue;
-                }
-                const { support: _oldSupport, face: _oldFace, ...rest } = entry;
-                const finalized = resolved.placement === undefined ? rest : { ...rest, ...resolved.placement };
-                validatedReplacements.push(finalized);
-                if (!nonSupportingLabels.has(String(entry.expect))) {
-                  placedInFinalOrder.add(key);
-                }
-              }
-              if (droppedReplacementKeys.size > 0) {
-                for (let i = clearFirst.length - 1; i >= 0; i -= 1) {
-                  const cf = clearFirst[i]!;
-                  if (droppedReplacementKeys.has(cellKey(cf.x, cf.y, cf.z))) clearFirst.splice(i, 1);
-                }
-                const droppedSlots = replacementSlots.slice(validatedReplacements.length);
-                for (let i = 0; i < validatedReplacements.length; i += 1) {
-                  batch[replacementSlots[i]!] = validatedReplacements[i]!;
-                }
-                for (let i = droppedSlots.length - 1; i >= 0; i -= 1) {
-                  batch.splice(droppedSlots[i]!, 1);
-                }
-              } else {
-                for (let i = 0; i < replacementSlots.length; i += 1) {
-                  batch[replacementSlots[i]!] = validatedReplacements[i]!;
                 }
               }
             }
@@ -4490,14 +4524,14 @@ export function createBlueprintTools(
               const belowKey = cellKey(cell.x, cell.y - 1, cell.z);
               return unfinishedLowerSolidKeys.has(belowKey) && !placedKeys.has(belowKey);
             };
-            const blocksAdjacentLowerSolid = (cell: SpatialCellCoord) => {
+            // Strict phase-wide layer-by-layer barrier: finish every observed non-sealed solid
+            // at y-1 across the active phase before placing layer y (released by deadlock fail-safe if y-1 has no vantage).
+            const blocksLowerLayer = (cell: SpatialCellCoord) => {
               if (operation !== "next_batch") return false;
               const target = cellByKey.get(cellKey(cell.x, cell.y, cell.z));
               if (target === undefined || target.expect === "empty" || nonSupportingLabels.has(target.expect)) return false;
               return unfinishedObservedLowerSolids.some((lower) =>
-                lower.y === cell.y - 1 &&
-                !placedKeys.has(lower.key) &&
-                Math.max(Math.abs(cell.x - lower.x), Math.abs(cell.z - lower.z)) <= 2
+                lower.y === cell.y - 1 && !placedKeys.has(lower.key)
               );
             };
 
@@ -4513,7 +4547,7 @@ export function createBlueprintTools(
                 deferredOverlap.push({ ...entry, overlapsActor: true });
               } else if (capsUnfinishedLowerSolid(item)) {
                 continue;
-              } else if (blocksAdjacentLowerSolid(item)) {
+              } else if (blocksLowerLayer(item)) {
                 deferredLayerBarrierKeys.add(key);
                 deferredLayerBarrierReady.push(entry);
               } else if (placements.length < maxCells - batch.length) {
@@ -4538,19 +4572,17 @@ export function createBlueprintTools(
               recordPlacement(key, expect);
             }
 
-            // Recheck adjacent or newly-unoccluded cells each wave. Earlier clears
-            // and placements both change the sightlines and solid supports available.
-            const isUnsealedByClear = (item: (typeof missing)[number]) =>
-              item.sealed === true && clearedKeys.size > 0 && !isCellSealed(item, simulatedSolidKeys);
-            const sealedMissing = missing.filter((item) => item.sealed && !isUnsealedByClear(item));
+            // Recheck adjacent cells each wave. Earlier placements change the
+            // sightlines and solid supports available to steps that follow.
+            const sealedMissing = missing.filter((item) => item.sealed);
             const chainCandidates = missing.filter((item) =>
-              (!item.sealed || isUnsealedByClear(item)) && item.withinReach !== false && !overlapsActor(item) &&
+              !item.sealed && item.withinReach !== false && !overlapsActor(item) &&
               !plannedPlacementKeys.has(cellKey(item.x, item.y, item.z))
             ).sort(comparePlacementOrder);
             let chainedWithoutObservedSupport = 0;
             const deferredLayerBarrierChain: typeof chainCandidates = [];
-            const runChaining = (candidates: typeof chainCandidates, enforceAdjacentLowerBarrier: boolean) => {
-              while ((placedKeys.size > 0 || clearedKeys.size > 0) && batch.length < maxCells) {
+            const runChaining = (candidates: typeof chainCandidates, enforceLowerLayerBarrier: boolean) => {
+              while (placedKeys.size > 0 && batch.length < maxCells) {
                 const waveSupports = new Set(placedKeys);
                 const beforeWave = batch.length;
                 for (const item of candidates) {
@@ -4558,7 +4590,7 @@ export function createBlueprintTools(
                   const { x, y, z, expect, distance, withinReach } = item;
                   const key = cellKey(x, y, z);
                   if (plannedPlacementKeys.has(key) || capsUnfinishedLowerSolid(item)) continue;
-                  if (enforceAdjacentLowerBarrier && blocksAdjacentLowerSolid(item)) {
+                  if (enforceLowerLayerBarrier && blocksLowerLayer(item)) {
                     if (!deferredLayerBarrierKeys.has(key)) {
                       deferredLayerBarrierKeys.add(key);
                       deferredLayerBarrierChain.push(item);
@@ -4568,8 +4600,7 @@ export function createBlueprintTools(
                   const touchesPlaced = ORTHOGONAL_DIRECTIONS.some(({ dx, dy, dz }) =>
                     waveSupports.has(cellKey(x - dx, y - dy, z - dz))
                   );
-                  const unlockedByClear = clearedKeys.size > 0 && (item.observedSupports !== undefined || isUnsealedByClear(item));
-                  if (!touchesPlaced && !unlockedByClear) continue;
+                  if (!touchesPlaced) continue;
                   const placement = findPlacementSupport(item, solidAt, actorEyePosition);
                   if (placement === undefined) continue;
                   const edit = placementEdit(key);
@@ -4581,40 +4612,55 @@ export function createBlueprintTools(
                     ...(withinReach === undefined ? {} : { withinReach }),
                   });
                   recordPlacement(key, target.expect);
-                  if (!item.sealed && item.observedSupports === undefined) chainedWithoutObservedSupport += 1;
+                  if (item.observedSupports === undefined) chainedWithoutObservedSupport += 1;
                 }
                 if (batch.length === beforeWave) break;
               }
             };
             runChaining(chainCandidates, true);
 
-            // Re-check any layer-barrier-deferred ready cells whose lower neighbors were just placed in this batch.
-            const unlockedBarrierReady = deferredLayerBarrierReady
-              .filter((item) => !plannedPlacementKeys.has(cellKey(item.x, item.y, item.z)) && !blocksAdjacentLowerSolid(item))
-              .sort(comparePlacementOrder);
-            for (const item of unlockedBarrierReady) {
-              if (batch.length >= maxCells) break;
-              const { x, y, z, expect, distance, support, face } = item;
-              const key = cellKey(x, y, z);
-              const originalVisible = simulatedSolidKeys.has(cellKey(support.x, support.y, support.z)) &&
-                (actorEyePosition === undefined ||
-                  evaluateSupportFaceVisibility(actorEyePosition, support, face, item, solidAt).visible);
-              const placement = originalVisible ? { support, face }
-                : findPlacementSupport(item, solidAt, actorEyePosition);
-              if (placement === undefined || !canClearForPlacement(item, String(item.action))) {
-                deferredPlacements.push({ x, y, z, expect, distance, reason: "occluded" });
+            // Re-check any layer-barrier-deferred ready/chained cells whose lower layer just finished in this batch.
+            const failedBarrierReadyKeys = new Set<string>();
+            while (batch.length < maxCells) {
+              const beforeUnlock = batch.length;
+              let failedInUnlock = false;
+              const unlockedBarrierReady = deferredLayerBarrierReady
+                .filter((item) => {
+                  const key = cellKey(item.x, item.y, item.z);
+                  return !plannedPlacementKeys.has(key) && !failedBarrierReadyKeys.has(key) && !blocksLowerLayer(item);
+                })
+                .slice(0, maxCells - batch.length)
+                .sort(comparePlacementOrder);
+              for (const item of unlockedBarrierReady) {
+                if (batch.length >= maxCells) break;
+                const { x, y, z, expect, distance, support, face } = item;
+                const key = cellKey(x, y, z);
+                const originalVisible = simulatedSolidKeys.has(cellKey(support.x, support.y, support.z)) &&
+                  (actorEyePosition === undefined ||
+                    evaluateSupportFaceVisibility(actorEyePosition, support, face, item, solidAt).visible);
+                const placement = originalVisible ? { support, face }
+                  : findPlacementSupport(item, solidAt, actorEyePosition);
+                if (placement === undefined || !canClearForPlacement(item, String(item.action))) {
+                  deferredPlacements.push({ x, y, z, expect, distance, reason: "occluded" });
+                  failedBarrierReadyKeys.add(key);
+                  deferredLayerBarrierKeys.delete(key);
+                  failedInUnlock = true;
+                  continue;
+                }
+                batch.push({ ...item, ...placement });
+                recordPlacement(key, expect);
                 deferredLayerBarrierKeys.delete(key);
-                continue;
               }
-              batch.push({ ...item, ...placement });
-              recordPlacement(key, expect);
-              deferredLayerBarrierKeys.delete(key);
+              if (deferredLayerBarrierChain.length > 0 && batch.length < maxCells) {
+                runChaining(deferredLayerBarrierChain, true);
+              }
+              if (batch.length === beforeUnlock && !failedInUnlock) break;
             }
 
-            // Fail-safe against deadlock: if the adjacent lower-layer barrier left the batch empty
+            // Fail-safe against deadlock: if the lower-layer barrier left the batch empty
             // and no candidate vantage can reach any unblocked lower cell, release the barrier.
             const activeBarrierKeys = new Set(
-              [...deferredLayerBarrierKeys].filter((key) => !plannedPlacementKeys.has(key))
+              [...deferredLayerBarrierKeys].filter((key) => !plannedPlacementKeys.has(key) && !failedBarrierReadyKeys.has(key))
             );
             const vantageSearchBeforeFallback = batch.length === 0 && !reconciled.complete
               ? findCandidateVantages(geometry, cellByKey, activeBarrierKeys.size > 0 ? activeBarrierKeys : undefined)
@@ -4625,7 +4671,10 @@ export function createBlueprintTools(
               (vantageSearchBeforeFallback?.candidateVantages.length ?? 0) === 0
             ) {
               const releasedReady = deferredLayerBarrierReady
-                .filter((item) => !plannedPlacementKeys.has(cellKey(item.x, item.y, item.z)))
+                .filter((item) => {
+                  const key = cellKey(item.x, item.y, item.z);
+                  return !plannedPlacementKeys.has(key) && !failedBarrierReadyKeys.has(key);
+                })
                 .slice(0, maxCells)
                 .sort(comparePlacementOrder);
               for (const item of releasedReady) {
@@ -4661,7 +4710,7 @@ export function createBlueprintTools(
               [...deferredLayerBarrierKeys].filter((key) => {
                 if (plannedPlacementKeys.has(key)) return false;
                 const cell = cellByKey.get(key);
-                return cell !== undefined && blocksAdjacentLowerSolid(cell);
+                return cell !== undefined && blocksLowerLayer(cell);
               })
             );
             const vantageSearch = reachableNowCount === 0 && !reconciled.complete
@@ -4694,10 +4743,15 @@ export function createBlueprintTools(
                 x, y, z, expect, actual, action: "place_or_set", reason: "sealed",
               })));
             }
-            const emittedClearFirst = operation === "next_batch" && replacementKeys.size > 0 ? clearFirst : [];
 
+            const hasStage2Targets =
+              missing.length > 0 || cleanup.some((item) => item.inPlaceTransform === true);
+            const finalBatchMode =
+              operation === "next_batch" && batch.length === 0 && !hasStage2Targets && deferredCleanup.length > 0
+                ? ("clear" as const)
+                : ("place" as const);
             return {
-              batch, clearFirst: emittedClearFirst, candidateVantages, stepReachableVantage, nextVantages, needsSupportCount, actorOverlapSkipped, reachableNowCount,
+              batch, batchMode: finalBatchMode, candidateVantages, stepReachableVantage, nextVantages, needsSupportCount, actorOverlapSkipped, reachableNowCount,
               needsVantageItems: operation === "apron_batch" ? [
                 ...needsVantageItems,
                 ...deferredOutOfReach.map((item) => ({ ...item, reason: "out_of_reach" })),
@@ -4963,7 +5017,7 @@ export function createBlueprintTools(
           })) return cancelled();
 
           const {
-            reconciliation: { data: reconciled, geometry }, batch, clearFirst, candidateVantages, stepReachableVantage, nextVantages,
+            reconciliation: { data: reconciled, geometry }, batch, batchMode, candidateVantages, stepReachableVantage, nextVantages,
             needsVantageItems, needsSupportCount, actorOverlapSkipped, reachableNowCount, sealedClearCount, sealedMissingCount, occludedClearCount,
             repairScope, observedBreachCount,
           } = served;
@@ -5012,8 +5066,8 @@ export function createBlueprintTools(
               canComplete,
               counts: reconciled.counts,
               materialProgress: reconciled.materialProgress,
+              ...(phaseComplete || reconciled.complete ? {} : { batchMode }),
               batch,
-              ...(clearFirst.length > 0 ? { clearFirst } : {}),
               ...(needsVantageCount > 0
                 ? {
                     needsVantageCount,
@@ -5037,10 +5091,13 @@ export function createBlueprintTools(
                       ? "Remaining ready cells overlap your current standing position — step aside first before placing/editing them."
                       : reachableNowCount === 0
                         ? `All listed cells are outside the ${geometry.reachLimit} block reach limit.`
-                        : 'If you need a batch-editing skill, look it up with capability__list({ query: "batch" }). Submit the listed steps in order in one batch call: convert transform_in_place cells directly without clearing them to empty first, and clear before placing for clear_then_place. Orientation-independent placements may omit support and face hints if the skill resolves visible adjacent supports.' +
-                          (clearFirst.length > 0 ? " For clear_then_place cells, run all mines first in clearFirst order (top-down, near-to-far), then place in batch order (bottom-up, far-to-near) to avoid self-occlusion." : "") +
-                          (nextVantages.length > 0 ? " After this batch, nextVantages[0] reaches additional remaining cells in this phase." : "") +
-                          (canComplete ? ` ${completionHint}` : "")
+                        : batchMode === "clear"
+                          ? 'If you need a batch-editing skill, look it up with capability__list({ query: "batch" }). Clear stage: submit all listed clear/mine steps in order (top-down, near-to-far) in one batch call. Placements begin automatically once clearing finishes.' +
+                            (nextVantages.length > 0 ? " After this batch, nextVantages[0] reaches additional remaining cells in this phase." : "") +
+                            (canComplete ? ` ${completionHint}` : "")
+                          : 'If you need a batch-editing skill, look it up with capability__list({ query: "batch" }). Place stage: submit the listed steps in order in one batch call (bottom-up, far-to-near; convert transform_in_place cells directly without clearing them to empty first). Orientation-independent placements may omit support and face hints if the skill resolves visible adjacent supports.' +
+                            (nextVantages.length > 0 ? " After this batch, nextVantages[0] reaches additional remaining cells in this phase." : "") +
+                            (canComplete ? ` ${completionHint}` : "")
                     : phaseComplete
                       ? 'This phase is complete! Call operation:"next_batch" (without phaseId) to advance to the next incomplete phase.'
                       : reconciled.complete
