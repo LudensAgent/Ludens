@@ -73,7 +73,7 @@ import {
   isOneOf,
 } from "@ludensagent/cognitive-resources/knowledge/validation";
 
-const SNIPPET_MAX_CHARS = 320;
+const SNIPPET_MAX_CHARS = 800;
 
 export interface SqliteKnowledgeBackendOptions {
   readonly filePath: string;
@@ -1840,7 +1840,7 @@ export async function openSqliteKnowledgeBackend(
                  activeMatch === undefined
                    ? ""
                    : `, highlight(knowledge_chunk_fts, 7, '[', ']') AS highlighted_content,
-                       snippet(knowledge_chunk_fts, 7, '[', ']', '…', 32) AS fts_snippet`
+                       snippet(knowledge_chunk_fts, 7, '[', ']', '…', 64) AS fts_snippet`
                }
         FROM knowledge_chunks c
         JOIN knowledge_document_revisions r

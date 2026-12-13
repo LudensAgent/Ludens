@@ -855,7 +855,7 @@ test("documents without applicability or verification omit those fields", async 
       CONTEXT,
     );
     const snippet = longSearch.items[0]?.snippet ?? "";
-    assert.equal(Array.from(snippet).length, 320);
+    assert.equal(Array.from(snippet).length, 800);
     assert.equal(snippet.endsWith("…"), true);
   });
 });
@@ -2575,13 +2575,18 @@ test("mixed-language search ranks body chunks before auxiliary sections and keep
   });
 });
 
-test("snippet windows depend on where a ranked query matched", async () => {
+test("snippet windows depend on where a ranked query matched and preserve opening paragraphs of mid-sized sections", async () => {
   await withProvider(async (provider) => {
     const start = "Start of the long body. ";
-    const body = `${start}${"baseline ".repeat(60)}needle ${"tail ".repeat(45)}`;
-    const short = `needle ${"x".repeat(313)}`;
+    const body = `${start}${"baseline ".repeat(100)}needle ${"tail ".repeat(45)}`;
+    const short = `needle ${"x".repeat(793)}`;
+    const midSectionOpening = "Opening paragraph with 432x432 spacing parameters. ";
+    const midSection = `${midSectionOpening}${"details ".repeat(65)}pillar needle tail.`;
     await provider.ingest(
-      ingestionInput(`${short}\n\n## Headingtoken\n\n${body}`, { title: "Titletoken" }),
+      ingestionInput(
+        `${short}\n\n## Headingtoken\n\n${body}\n\n## Midsection\n\n${midSection}`,
+        { title: "Titletoken" },
+      ),
       CONTEXT,
     );
 
@@ -2592,10 +2597,14 @@ test("snippet windows depend on where a ranked query matched", async () => {
       if (query === "needle") {
         assert.match(longSnippet, /^….*\[needle\]/u);
         assert.equal(result.items.find((item) => item.headingPath?.length === 0)?.snippet, short);
+        const midSnippet = result.items.find((item) => item.headingPath?.at(-1) === "Midsection")?.snippet;
+        assert.ok(midSnippet, "mid-sized section should match needle");
+        assert.equal(midSnippet.startsWith(midSectionOpening), true, "opening paragraph must stay intact");
+        assert.equal(midSnippet.includes("[needle]"), true);
       } else {
-        assert.equal(longSnippet, `${start}${"baseline ".repeat(32)}baselin…`, query);
+        assert.equal(longSnippet, `${start}${"baseline ".repeat(86)}b…`, query);
       }
-      assert.ok(Array.from(longSnippet).length <= 320, query);
+      assert.ok(Array.from(longSnippet).length <= 800, query);
     }
   });
 });

@@ -19,7 +19,7 @@ import type {
   ToolHandlerResult,
 } from "@ludensagent/core/tools/types.ts";
 
-const MAX_SUMMARY_CHARS = 500;
+const MAX_SUMMARY_CHARS = 2_000;
 const TERMINAL_POLL_MS = 25;
 /** Keep the wait below the default 30 s tool timeout to leave margin. */
 const MAX_TERMINAL_WAIT_MS = 20_000;
