@@ -659,6 +659,116 @@ describe("SessionService", () => {
     });
   }
 
+  it("does not leak withMacroRetrospectiveGate onto a concurrent non-retrospective Run awaiting delivery", async (t) => {
+    const key = "session-1";
+    const move = { skill: "grid.move_step", inputs: { target: "east" } };
+    let deliveryEntered!: () => void;
+    const onDeliveryEntered = new Promise<void>((resolve) => {
+      deliveryEntered = resolve;
+    });
+    let releaseDelivery!: () => void;
+    const deliveryGate = new Promise<void>((resolve) => {
+      releaseDelivery = resolve;
+    });
+    const observedGateByCall: boolean[] = [];
+    let callIndex = 0;
+    const fx = await fixture({
+      observeSkillCalls: true,
+      stripEventSource: true,
+      modelFor: () => ({
+        id: "probe",
+        async generate(request) {
+          const index = callIndex++;
+          const promptText = request.messages.map((m) => m.content ?? "").join("\n");
+          observedGateByCall.push(promptText.includes("session.macro-retrospective-gate"));
+          if (index === 0) {
+            deliveryEntered();
+            await deliveryGate;
+            return {
+              ...stopResponse(),
+              finishReason: "tool_calls",
+              toolCalls: [{ id: "delivery-execute", name: "skill__execute", arguments: move }],
+            };
+          }
+          if (index === 1) {
+            return stopResponse();
+          }
+          if (index === 2) {
+            return {
+              ...stopResponse(),
+              finishReason: "tool_calls",
+              toolCalls: [{ id: "retro-execute", name: "skill__execute", arguments: move }],
+            };
+          }
+          return stopResponse();
+        },
+      }),
+    });
+    t.after(() => fx.cleanup());
+    await seedProfile(fx);
+    await fx.service.createSession(spec({ driver: { shortActionWaitMs: 2_000 } }));
+    await fx.service.start(key);
+    const port = await fx.service.driverPort(key);
+    assert.ok(port);
+
+    // Start a non-retrospective event Run and hold it mid-flight before entering the retrospective gate.
+    const deliveryRun = port.runtime.run({
+      trigger: {
+        type: "game_event",
+        event: "execution_failed",
+        payload: { executionId: "exec_concurrent_1", urgency: "normal" },
+      },
+    });
+    await onDeliveryEntered;
+
+    // Enter withMacroRetrospectiveGate while the non-retrospective delivery Run is still executing
+    // (mirroring runtime.run() waiting inside awaitDeliveryTail() for an active delivery Run).
+    const retroRun = fx.service.withMacroRetrospectiveGate(key, async () => {
+      await deliveryRun;
+      return port.runtime.run({ trigger: { type: "scheduled", reason: "macro_retrospective" } });
+    });
+    releaseDelivery();
+
+    await retroRun;
+
+    const transcript = await fx.stores.sessionStorage.read((stores) =>
+      stores.transcript.read(port.sessionId)
+    );
+    const deliveryReply = transcript.find(
+      ({ message }) => message.role === "tool" && message.toolCallId === "delivery-execute"
+    )?.message;
+    const retroReply = transcript.find(
+      ({ message }) => message.role === "tool" && message.toolCallId === "retro-execute"
+    )?.message;
+
+    assert.equal(
+      observedGateByCall[0],
+      false,
+      "first model call of the concurrent delivery Run must not see the retrospective gate signal"
+    );
+    assert.equal(
+      observedGateByCall[1],
+      false,
+      "second model call of the concurrent delivery Run must remain ungated after withMacroRetrospectiveGate is entered"
+    );
+    assert.doesNotMatch(
+      deliveryReply?.content ?? "",
+      /macro_retrospective turn:/,
+      "concurrent delivery Run must not have skill__execute blocked by the queued retrospective gate"
+    );
+    assert.equal(fx.skillCalls.count, 1, "only the delivery Run dispatches skill__execute");
+    assert.equal(
+      observedGateByCall[2],
+      true,
+      "the actual macro_retrospective Run must receive the retrospective gate signal"
+    );
+    assert.match(
+      retroReply?.content ?? "",
+      /macro_retrospective turn: external action dispatch/,
+      "the actual macro_retrospective Run must still block skill__execute"
+    );
+  });
+
   it("keeps one-shot baseline facts fresh across offline recovery", async (t) => {
     const cases = [
       { method: "start", baselineAt: 4_100, offlineTo: 4_000 },

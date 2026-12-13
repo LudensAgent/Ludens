@@ -234,6 +234,139 @@ describe("project approach expenditure", () => {
     assert.equal(tracker.readApproachLedger(1_300)?.projectSinceLastMilestone, undefined);
   });
 
+  it("enforces project-wide cooldown on projectSwitchGate after a retrospective or reaffirmation and avoids false rework ratios on brand-new approaches", () => {
+    const projectWith = (
+      approachId: string,
+      reaffirmedAt?: number
+    ): WorkingContext => ({
+      ...project,
+      approach: {
+        id: approachId,
+        summary: `Approach ${approachId}`,
+        targetMilestoneId: "m1",
+        declaredAt: 0,
+        ...(reaffirmedAt !== undefined ? { reaffirmedAt } : {}),
+      },
+      milestones: [
+        { id: "m1", title: "Milestone 1", status: "active", updatedAt: 0 },
+        { id: "m2", title: "Milestone 2", status: "pending", updatedAt: 0 },
+      ],
+    });
+    const stage1 = child("s1", "exploration");
+    const stage2 = child("s2", "exploration");
+    const stage3 = child("s3", "gathering");
+
+    const cases = [
+      {
+        label: "consumed retrospective followed by immediate approach switch + short gathering stage",
+        action: "consume" as const,
+        legacyBeforeSwitch: false,
+        expectImmediateReview: false,
+        expectReviewAfterCooldown: ["repeated_setbacks", "milestone_stalled"],
+      },
+      {
+        label: "reaffirmed approach followed by immediate approach switch + short gathering stage",
+        action: "reaffirm" as const,
+        legacyBeforeSwitch: false,
+        expectImmediateReview: false,
+        expectReviewAfterCooldown: ["repeated_setbacks", "milestone_stalled"],
+      },
+      {
+        label: "legacy checkpoint with lastRetrospectiveAtOnlineMs only still enforces project cooldown across approach switch",
+        action: "consume" as const,
+        legacyBeforeSwitch: true,
+        expectImmediateReview: false,
+        expectReviewAfterCooldown: ["repeated_setbacks", "milestone_stalled"],
+      },
+      {
+        label: "restored (skipped) retrospective does not suppress projectSwitchGate after approach switch",
+        action: "consume_and_restore" as const,
+        legacyBeforeSwitch: false,
+        expectImmediateReview: true,
+        expectReviewAfterCooldown: ["repeated_setbacks", "milestone_stalled"],
+      },
+    ];
+
+    for (const row of cases) {
+      let tracker = createGoalProgressTracker({
+        sessionKey: `switch-cooldown-${row.label}`,
+        macroRetrospectiveMinOnlineMs: 1_000,
+        macroRetrospectiveCooldownOnlineMs: 1_000,
+      });
+      // Build 1 switch + 1,200ms online + 3 setbacks so app_2 triggers a duration retrospective at t=1,200.
+      tracker.recordRun({ at: 0, workspace: stage1, parentProject: projectWith("app_1"), hasToolCalls: true });
+      tracker.recordSetback();
+      tracker.recordSetback();
+      tracker.recordRun({ at: 200, workspace: stage1, parentProject: projectWith("app_1"), hasToolCalls: true });
+      tracker.recordRun({ at: 200, workspace: stage2, parentProject: projectWith("app_2"), hasToolCalls: true });
+      tracker.recordSetback();
+      tracker.recordRun({ at: 1_200, workspace: stage2, parentProject: projectWith("app_2"), hasToolCalls: true });
+      assert.ok(tracker.peekMacroRetrospective(1_200), `${row.label}: baseline retrospective ready on app_2`);
+
+      if (row.action === "consume") {
+        assert.ok(tracker.consumeMacroRetrospective(1_200));
+      } else if (row.action === "reaffirm") {
+        tracker.recordRun({ at: 1_200, workspace: stage2, parentProject: projectWith("app_2", 1_200), hasToolCalls: false });
+      } else {
+        const receipt = tracker.consumeMacroRetrospective(1_200)!;
+        receipt.restore();
+      }
+
+      if (row.legacyBeforeSwitch) {
+        const exported = tracker.exportExplorationLedger(1_200);
+        const legacyLedger = exported.approachLedger
+          ? (() => {
+              const { lastRetrospectiveAtProjectOnlineMs: _omitted, ...rest } =
+                exported.approachLedger as typeof exported.approachLedger & {
+                  lastRetrospectiveAtProjectOnlineMs?: number;
+                };
+              return rest;
+            })()
+          : undefined;
+        tracker = createGoalProgressTracker({
+          sessionKey: `switch-cooldown-legacy-${row.label}`,
+          macroRetrospectiveMinOnlineMs: 1_000,
+          macroRetrospectiveCooldownOnlineMs: 1_000,
+          initialApproachLedger: legacyLedger,
+        });
+      }
+
+      // Immediately switch app_2 -> app_3 (approachSwitches becomes 2) and spend 100ms in a new gathering stage.
+      tracker.recordRun({ at: 1_200, workspace: stage3, parentProject: projectWith("app_3"), hasToolCalls: true });
+      tracker.recordRun({ at: 1_300, workspace: stage3, parentProject: projectWith("app_3"), hasToolCalls: true });
+
+      const immediate = tracker.peekMacroRetrospective(1_300);
+      if (row.expectImmediateReview) {
+        assert.ok(immediate, `${row.label}: restored retrospective must still trigger`);
+        assert.deepEqual(immediate.triggerReasons, row.expectReviewAfterCooldown, row.label);
+        continue;
+      }
+      assert.equal(immediate, undefined, `${row.label}: must not re-fire 100ms after retrospective`);
+
+      // Verify persistence across restart preserves the project-level cooldown baseline.
+      const parsed = parseExplorationLedgerFile(tracker.exportExplorationLedger(1_300));
+      const resumed = createGoalProgressTracker({
+        sessionKey: `switch-cooldown-resumed-${row.label}`,
+        macroRetrospectiveMinOnlineMs: 1_000,
+        macroRetrospectiveCooldownOnlineMs: 1_000,
+        initialApproachLedger: parsed?.initialApproachLedger,
+      });
+      resumed.recordRun({ at: 1_300, workspace: stage3, parentProject: projectWith("app_3"), hasToolCalls: true });
+      resumed.recordRun({ at: 2_199, workspace: stage3, parentProject: projectWith("app_3"), hasToolCalls: true });
+      assert.equal(resumed.peekMacroRetrospective(2_199), undefined, `${row.label}: still inside cooldown at +999ms`);
+
+      // Once project online time reaches +1,000ms past the last retrospective (total 2,200ms, app_3 online 999ms < 1,000ms),
+      // projectSwitchGate fires milestone_stalled + repeated_setbacks without false high_rework_ratio on the brief gathering stage.
+      // (At t=2,200 app_3 has 1,000ms online which hits durationGate too; test via switching to app_4 at t=2,150 + 50ms on app_4.)
+      const stage4 = child("s4", "gathering");
+      resumed.recordRun({ at: 2_199, workspace: stage4, parentProject: projectWith("app_4"), hasToolCalls: true });
+      resumed.recordRun({ at: 2_250, workspace: stage4, parentProject: projectWith("app_4"), hasToolCalls: true });
+      const afterCooldown = resumed.peekMacroRetrospective(2_250);
+      assert.ok(afterCooldown, `${row.label}: projectSwitchGate must fire once cooldown elapses`);
+      assert.deepEqual(afterCooldown.triggerReasons, row.expectReviewAfterCooldown, row.label);
+    }
+  });
+
   it("triggers each expenditure threshold independently after three closed stages", () => {
     for (const [label, expectedStages, reworkMs, movementMs, commuteM, setbacks, available, reason] of [
       ["stage overrun", 2, 0, 0, 0, 0, undefined, "expected_stages_exceeded"],

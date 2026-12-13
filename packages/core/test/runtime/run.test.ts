@@ -1869,3 +1869,48 @@ test("reasoning.resolveRunProfile rejects an invalid per-run profile", async (t)
 
   await runtime.closeSession(session.id);
 });
+
+test("getActiveRunTrigger exposes the active Run trigger scoped by session and clears on exit", async (t) => {
+  let observedDuringRun: {
+    unscoped: unknown;
+    matchingSession: unknown;
+    otherSession: unknown;
+  } | null = null;
+  let runtime!: ReturnType<typeof createMindRuntimeInst>;
+  let sessionId = "";
+  const provider = createFakeProvider([
+    async () => {
+      observedDuringRun = {
+        unscoped: runtime.getActiveRunTrigger?.(),
+        matchingSession: runtime.getActiveRunTrigger?.(sessionId),
+        otherSession: runtime.getActiveRunTrigger?.("ses_other"),
+      };
+      return textResponse("done");
+    },
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_active_run_trigger",
+  });
+  sessionId = session.id;
+
+  assert.equal(runtime.getActiveRunTrigger?.(), null, "idle runtime has no active trigger");
+  assert.equal(runtime.getActiveRunTrigger?.(session.id), null);
+
+  const trigger = { type: "scheduled" as const, reason: "macro_retrospective" };
+  const result = await runtime.run({ trigger });
+  assert.equal(result.status, "completed");
+  assert.deepEqual(observedDuringRun, {
+    unscoped: trigger,
+    matchingSession: trigger,
+    otherSession: null,
+  });
+  assert.equal(runtime.getActiveRunTrigger?.(), null, "trigger clears when Run finishes");
+  assert.equal(runtime.getActiveRunTrigger?.(session.id), null);
+
+  await runtime.closeSession(session.id);
+});
