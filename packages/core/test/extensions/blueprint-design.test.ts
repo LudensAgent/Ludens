@@ -3013,3 +3013,55 @@ test("blueprint__design prunes buried unobserved subgrade before validation whil
   assert.deepEqual(res2.blueprint?.route?.phases.map((p) => p.phaseId), ["p2_top"]);
   assert.equal(res2.blueprint?.route?.phases[0]?.dependsOn, undefined);
 });
+
+test("blueprint__design runs optional domainSpec.normalizeDesign before validateDesign", async () => {
+  const siteBounds = { min: { x: 0, y: 78, z: 0 }, max: { x: 1, y: 80, z: 0 } };
+  const observed: SpatialBlueprintObservedCell[] = [
+    { x: 0, y: 78, z: 0, status: "observed", actual: "stone", empty: false },
+    { x: 0, y: 79, z: 0, status: "observed", actual: "empty", empty: true },
+    { x: 0, y: 80, z: 0, status: "observed", actual: "empty", empty: true },
+  ];
+  const draft = JSON.stringify({
+    title: "Normalized footing",
+    cells: [[0, 80, 0, "cobble", "p1_base"]],
+    route: { phases: [{ phaseId: "p1_base", title: "Base" }] },
+  });
+  let sawNormalizedBeforeValidate = false;
+  const { provider } = fakeModel([draft]);
+  const { tool, completed } = makeDesigner({
+    store: createInMemorySpatialBlueprintStore(),
+    model: provider,
+    modelName: "test",
+    readObservedRegion: async () => observed,
+    domainSpec: {
+      domainId: "test.normalize",
+      representation: "voxel-3d",
+      designPrompt: "Fill pits.",
+      normalizeDesign: ({ cells, route }) => {
+        const fill = { x: 0, y: 79, z: 0, expect: "dirt", role: "subgrade" as const };
+        return {
+          cells: [fill, ...cells],
+          route: {
+            ...route,
+            phases: route.phases.map((phase, index) =>
+              index === 0 ? { ...phase, cells: [{ x: 0, y: 79, z: 0 }, ...phase.cells] } : phase
+            ),
+          },
+        };
+      },
+      validateDesign: ({ cells, phases }) => {
+        sawNormalizedBeforeValidate =
+          cells.some((c) => c.x === 0 && c.y === 79 && c.z === 0 && c.role === "subgrade") &&
+          (phases?.[0]?.cells.some((c) => c.x === 0 && c.y === 79 && c.z === 0) ?? false);
+        return sawNormalizedBeforeValidate
+          ? []
+          : [{ code: "missing_fill", severity: "error", message: "missing normalized subgrade" }];
+      },
+    },
+  });
+  await startDesign(tool, { blueprintId: "norm_test", intent: "Build base", siteBounds });
+  const { job, blueprint } = await completed;
+  assert.equal(job.status, "completed", job.errorMessage);
+  assert.equal(sawNormalizedBeforeValidate, true);
+  assert.equal(blueprint?.cells.some((c) => c.x === 0 && c.y === 79 && c.z === 0 && c.role === "subgrade"), true);
+});

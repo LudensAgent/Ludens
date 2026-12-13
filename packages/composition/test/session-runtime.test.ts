@@ -7240,4 +7240,193 @@ describe("createSessionRuntime", () => {
       }
     });
   });
+
+  it("invalidates cached blueprint patrol on completed mutating executions without bypassing throttle on read-only probes", async () => {
+    await withRuntime(async (input) => {
+      const base = GRIDWORLD_BASE_SKILLS[0];
+      const baseDef = gridworldBaseDefinitionFor(base.skillId);
+      const skillRefs = new Map<string, SkillRef>();
+      for (const skillId of ["world.inspect_box", "block.place"]) {
+        const { ref } = await input.stores.registry.registerBase(
+          {
+            definition: { ...baseDef, skillId },
+            providerRegistrationRevision: "r1",
+            contract: baseDef.execution.contract,
+            implementation: {
+              bindingKey: base.bindingKey,
+              implementationId: base.implementationId,
+              implementationVersion: base.implementationVersion,
+            },
+            mutationId: `patrol-${skillId}`,
+            expectedRevision: 0,
+          },
+          {
+            actorId: "installer",
+            source: "test",
+            providerId: "gridworld-package",
+            permissions: ["registry.read", "registry.base.register"],
+            readableNamespaces: ["gridworld"],
+          }
+        );
+        skillRefs.set(skillId, ref);
+      }
+
+      const plotCells = [
+        { x: 0, y: 0, z: 0, expect: "bed" },
+        { x: 1, y: 0, z: 0, expect: "bed" },
+        { x: 2, y: 0, z: 0, expect: "bed" },
+        { x: 3, y: 0, z: 0, expect: "bed" },
+      ];
+      const plotBlueprint = {
+        blueprintId: "farm_plot",
+        title: "Farm plot",
+        status: "completed" as const,
+        revision: 1,
+        updatedAt: 1_000,
+        spaceId: "space-a",
+        cells: plotCells,
+        ...buildBlueprintMetadata(plotCells),
+      };
+      const blueprintDir = join(input.stores.dataDir, "profiles", input.profileId, "cognitive", input.partition, "blueprints");
+      await createDirectorySpatialBlueprintStore(blueprintDir).save(plotBlueprint);
+
+      let planted = false;
+      let patrolReads = 0;
+      let now = 10_000;
+      let nextCall: { readonly ref: SkillRef; readonly callId: string } | undefined;
+      const seenPrompts: string[] = [];
+      const seenLastUserMessages: string[] = [];
+
+      const host: GameAdapterHost = Object.create(input.host);
+      host.readEnvironmentIdentity = async () => ({
+        ...(await input.host.readEnvironmentIdentity()),
+        dimension: "space-a",
+        stateSnapshot: { selfSubject: { kind: "entity", id: "agent" }, fields: { position: "gridworld:position" } },
+      });
+      host.observeSpatialRegion = async () => {
+        patrolReads += 1;
+        return plotCells.flatMap(({ x, y, z, expect }) => [
+          { x, y, z, status: "observed" as const, actual: expect, empty: false },
+          {
+            x, y: y + 1, z, status: "observed" as const,
+            actual: planted ? "grain" : "empty",
+            empty: !planted,
+            ...(planted ? { properties: { stage: 1 } } : {}),
+          },
+        ]);
+      };
+      let receive: ((batch: WorldObservationBatch) => void) | undefined;
+      host.subscribeObservations = (listener) => { receive = listener; return () => { receive = undefined; }; };
+
+      const handle = await createSessionRuntime({
+        ...input,
+        clock: () => now,
+        host,
+        leaseManager: createLeaseManager(host),
+        module: {
+          ...input.module,
+          blueprintDesign: {
+            domainId: "test.geometry",
+            representation: "voxel-3d",
+            designPrompt: "Beds support crops.",
+            cultivationRules: {
+              substrateLabels: ["bed"],
+              crops: [{ crop: "grain", property: "stage", matureValue: 3, plantWith: "kernel" }],
+            },
+          },
+        },
+        stores: {
+          ...input.stores,
+          l4: {
+            ...input.stores.l4,
+            async start({ executionId }) {
+              return {
+                executionId,
+                status: "completed",
+                summary: `${executionId} done`,
+                updatedAt: now,
+                completeness: "complete",
+              };
+            },
+          },
+        },
+        profiles: {
+          ...input.profiles,
+          fast: {
+            ...input.profiles.fast,
+            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 64_000, maxOutputTokens: 2_048 } },
+          },
+        },
+        model: {
+          id: "patrol-invalidation-model",
+          async generate(request) {
+            const userMessages = request.messages.filter((m) => m.role === "user").map((m) => m.content ?? "");
+            seenPrompts.push(userMessages.join("\n"));
+            seenLastUserMessages.push(userMessages.at(-1) ?? "");
+            if (nextCall !== undefined) {
+              const call = nextCall;
+              nextCall = undefined;
+              return {
+                finishReason: "tool_calls",
+                content: "",
+                toolCalls: [{ id: call.callId, name: "skill__execute", arguments: { skill: call.ref, inputs: { target: "east" } } }],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            return { finishReason: "stop", content: "ok", metadata: { providerId: "fake", model: request.model } };
+          },
+        },
+      });
+      const events = new EventEmitter();
+      const stopObs = handle.observer.subscribe(({ kind }) => { if (kind === "observation_ingested") events.emit("position"); });
+      try {
+        const world = { worldId: WORLD.worldId, generation: WORLD.generation, adapterId: "gridworld", gameId: "gridworld" };
+        const seenPos = once(events, "position", { signal: AbortSignal.timeout(2_000) });
+        assert.ok(receive);
+        receive({ world, observations: [{
+          observationId: "farm-pos", kind: "assertion", world, origin: "observed", observedAt: now, recordedAt: now,
+          source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: now }, evidenceRefs: [],
+          subject: { worldId: WORLD.worldId, kind: "entity", entityId: "agent" }, property: { namespace: "gridworld", name: "position" },
+          value: { type: "json", schemaId: "position-v1", value: { x: 0, y: 1, z: 0 } },
+        }] });
+        await seenPos;
+
+        // Seed initial patrol (bare 4).
+        const deadline = AbortSignal.timeout(3_000);
+        do {
+          await handle.runtime.run({ trigger: { type: "user_input", content: "initial" } });
+          if ((seenPrompts.at(-1) ?? "").includes("[signal:blueprint:cultivation]")) break;
+          await delay(10);
+        } while (!deadline.aborted);
+        assert.equal(patrolReads, 1);
+        assert.match(seenPrompts.at(-1) ?? "", /\[signal:blueprint:cultivation\][\s\S]*bare 4/);
+
+        // A completed read-only probe within 15s must NOT invalidate the patrol throttle.
+        planted = true;
+        now += 1_000;
+        nextCall = { ref: skillRefs.get("world.inspect_box")!, callId: "call-ro" };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "probe" } });
+        assert.equal(patrolReads, 1, "read-only probe preserves 15s patrol throttle");
+
+        // A completed mutating skill invalidates patrol and immediately clears stale bare 4 within 15s.
+        now += 1_000;
+        nextCall = { ref: skillRefs.get("block.place")!, callId: "call-mut" };
+        await handle.runtime.run({ trigger: { type: "user_input", content: "plant" } });
+        assert.equal(patrolReads, 2, "mutating skill triggers immediate patrol refresh");
+        assert.match(
+          seenLastUserMessages.at(-1) ?? "",
+          /\[signal:blueprint:cultivation\] \(cleared/,
+          "Step 2 runtime delta explicitly clears stale blueprint:cultivation signal"
+        );
+        assert.doesNotMatch(
+          seenLastUserMessages.at(-1) ?? "",
+          /bare 4/,
+          "Step 2 runtime delta no longer reports stale bare 4"
+        );
+      } finally {
+        stopObs();
+        await handle.close();
+      }
+    });
+  });
 });
