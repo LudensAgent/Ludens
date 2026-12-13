@@ -30,6 +30,7 @@ export {
 export {
   createWorkspaceTools,
   createContextManagementPackage,
+  type WorkspacePromoteArchiveEvent,
   type WorkspaceToolsOptions,
 } from "@ludensagent/core/context-state/workspace-tools.ts";
 export {

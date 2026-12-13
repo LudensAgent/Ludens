@@ -183,7 +183,7 @@ export class AffectSessionController {
   private stage: AffectStageSnapshot | undefined;
   private recentStages: readonly AffectStageHistoryEntry[] = [];
   private recentDrivers: readonly AffectDriver[] = [];
-  private executions: { ok: boolean; skillId: string; frontierExpanded?: true }[] = [];
+  private executions: { ok: boolean; skillId: string; frontierExpanded?: true; externalProgress?: true }[] = [];
   private stageStartedAt = 0;
   private lastProgressAt = 0;
   private milestoneDone = 0;
@@ -243,7 +243,15 @@ export class AffectSessionController {
       const frontierExpanded = "frontierExpanded" in sample ? sample.frontierExpanded : undefined;
       if (frontierExpanded !== undefined && typeof frontierExpanded !== "boolean")
         throw new Error("Invalid affect-state execution");
-      return { ok: sample.ok, skillId: sample.skillId, ...(frontierExpanded ? { frontierExpanded: true } : {}) };
+      const externalProgress = "externalProgress" in sample ? sample.externalProgress : undefined;
+      if (externalProgress !== undefined && typeof externalProgress !== "boolean")
+        throw new Error("Invalid affect-state execution");
+      return {
+        ok: sample.ok,
+        skillId: sample.skillId,
+        ...(frontierExpanded ? { frontierExpanded: true } : {}),
+        ...(externalProgress ? { externalProgress: true } : {}),
+      };
     });
     this.vector = state.vector;
     this.updatedAt = Math.max(state.now, observingSince ?? state.now);
@@ -426,6 +434,7 @@ export class AffectSessionController {
       status: string;
       repetitionDetected: boolean;
       frontierExpanded?: boolean;
+      externalStageProgress?: boolean;
     },
   ) {
     const definitive = input.status === "completed" || input.status === "failed";
@@ -442,30 +451,38 @@ export class AffectSessionController {
     this.lastMode = "working";
     const ok = input.status === "completed";
     const frontierExpanded = definitive && ok && input.frontierExpanded === true;
+    const externalStageProgress = definitive && ok && input.externalStageProgress === true;
+    const steadyExternalProgress = frontierExpanded || externalStageProgress;
     const stalled = this.advance(
       input.at,
       input.offlineIntervals,
       input.pausedIntervals,
       this.lastMode,
       undefined,
-      frontierExpanded,
+      steadyExternalProgress,
     );
     const allBlocked = !!this.stage && this.stage.blockedCount > 0 && !this.stage.pendingCount;
     if (definitive) {
-      const entry: { ok: boolean; skillId: string; frontierExpanded?: true } = frontierExpanded
-        ? { ok, skillId: input.skillId, frontierExpanded: true }
-        : { ok, skillId: input.skillId };
+      const entry: { ok: boolean; skillId: string; frontierExpanded?: true; externalProgress?: true } = {
+        ok,
+        skillId: input.skillId,
+        ...(frontierExpanded ? { frontierExpanded: true } : {}),
+        ...(externalStageProgress ? { externalProgress: true } : {}),
+      };
       this.executions = [...this.executions, entry].slice(-this.config.recentFailureWindow);
-      const sameActionStreak = frontierExpanded
+      const sameActionStreak = steadyExternalProgress
         ? 0
         : this.executions.reduce(
-            (count, sample) => (sample.skillId === input.skillId && !sample.frontierExpanded ? count + 1 : 0),
+            (count, sample) =>
+              sample.skillId === input.skillId && !sample.frontierExpanded && !sample.externalProgress
+                ? count + 1
+                : 0,
             0,
           );
       this.vector = applyAffectEvent(
         this.vector,
         ok ? { type: "execution_completed", sameActionStreak } : { type: "execution_failed" },
-        { stalled: stalled && !(frontierExpanded && !allBlocked) },
+        { stalled: stalled && !(steadyExternalProgress && !allBlocked) },
       );
       if (!ok) this.driver("execution_failed", input.skillId, input.at);
     }
@@ -477,6 +494,7 @@ export class AffectSessionController {
     if (this.stage)
       this.stage = {
         ...this.stage,
+        ...(externalStageProgress && !allBlocked ? { stalledOnlineMs: 0, runsSinceLastProgress: 0 } : {}),
         recentExecutionsCount: this.executions.length,
         recentFailuresCount: this.executions.filter((sample) => !sample.ok).length,
       };
@@ -493,6 +511,7 @@ export class AffectSessionController {
       previousWorkspace?: WorkingContext | null;
       parentProject?: WorkingContext | null;
       activelyExpandingFrontier?: boolean;
+      externalStageProgress?: boolean;
       unvisitedHorizontalSectors?: number;
       recentUnfinishedSwitches?: number;
     },
@@ -500,13 +519,15 @@ export class AffectSessionController {
     const { at, hasToolCalls, offlineIntervals, pausedIntervals } = input;
     const mode: AffectMode = input.isWaiting ? "waiting" : hasToolCalls ? "working" : "idle";
     this.lastMode = mode;
+    const activeNonStalledProgress =
+      input.activelyExpandingFrontier === true || input.externalStageProgress === true;
     const previousStalled = this.advance(
       at,
       offlineIntervals,
       pausedIntervals,
       mode,
       undefined,
-      input.activelyExpandingFrontier === true,
+      activeNonStalledProgress,
     );
     this.reviewClock = { ...this.reviewClock, totalRuns: this.reviewClock.totalRuns + Number(hasToolCalls) };
     const ws = input.workspace?.lifecycle === "open" ? input.workspace : null;
@@ -610,6 +631,9 @@ export class AffectSessionController {
           type: "checklist_progress", ...(microStageChurn ? { microStageChurn: true } : {}),
         });
       }
+      const allBlocked = blockedCount > 0 && !pendingCount;
+      const resetStallCounters =
+        progress || (!switched && input.externalStageProgress === true && !allBlocked);
       if (switched) this.stageStartedAt = at;
       this.lastProgressAt = ws.lastProgressAt ?? 0;
       this.stage = {
@@ -618,8 +642,10 @@ export class AffectSessionController {
         goal: ws.goal?.trim() || ws.summary.trim() || ws.workspaceId,
         stageOnlineMs: this.stage?.stageOnlineMs ?? 0,
         stageRuns: (this.stage?.stageRuns ?? 0) + Number(hasToolCalls),
-        stalledOnlineMs: progress ? 0 : (this.stage?.stalledOnlineMs ?? 0),
-        runsSinceLastProgress: progress ? 0 : (this.stage?.runsSinceLastProgress ?? 0) + Number(hasToolCalls),
+        stalledOnlineMs: resetStallCounters ? 0 : (this.stage?.stalledOnlineMs ?? 0),
+        runsSinceLastProgress: resetStallCounters
+          ? 0
+          : (this.stage?.runsSinceLastProgress ?? 0) + Number(hasToolCalls),
         checklistDone,
         checklistTotal: checklist.length,
         blockedCount,
@@ -640,11 +666,10 @@ export class AffectSessionController {
           this.driver("novelty", `frontier_expansion:${frontierSectors}`, at);
         }
       }
-      const allBlocked = blockedCount > 0 && !pendingCount;
       if (
         !progress &&
         hasToolCalls &&
-        !(input.activelyExpandingFrontier === true && !allBlocked) &&
+        !(activeNonStalledProgress && !allBlocked) &&
         evaluateAffectReview(this.readCognitionState(at, offlineIntervals, pausedIntervals)).stalled
       ) {
         this.vector = applyAffectEvent(this.vector, {

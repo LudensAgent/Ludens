@@ -407,6 +407,7 @@ test("one-shot runtime signals leave the volatile tail without clearing the Epoc
     ["signal:continuation:terminal:exec1:2", false],
     ["signal:pending_event:evt_1", false],
     ["signal:session.in-flight-execution", false],
+    ["signal:session.macro-retrospective-gate", false],
     ["signal:session.repetition-facts", false],
     ["signal:session.focus-alignment-facts", false],
     ["signal:session.last-run-handoff", false],

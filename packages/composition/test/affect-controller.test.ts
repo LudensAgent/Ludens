@@ -1392,3 +1392,130 @@ test("summarizeCurrentMethodForAudit and stage_review surface stale currentMetho
   assert.match(payload.note, /scoped negative findings/);
   assert.deepEqual(staleStage, before, "stage_review must remain read-only and never mutate workspace");
 });
+
+test("externalStageProgress relieves construction stall/boredom without fabricating checklist_progress or masking failures/all-blocked", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ludens-affect-ext-progress-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = createWorkingContextStore({
+    persistence: createInMemoryWorkingContextPersistence(),
+    clock: () => 0,
+  });
+  const openStage = await store.create({
+    sessionId: "s",
+    horizon: "stage",
+    goalKind: "construction",
+    summary: "Build 9x9 farm",
+    checklist: ["Complete blueprint"],
+  });
+  const blockedStage = await store.update({
+    sessionId: "s",
+    workspaceId: openStage.workspaceId,
+    expectedRevision: openStage.revision,
+    operationId: "block-item",
+    checklistOps: [{ op: "mark_blocked", id: openStage.checklist![0]!.id, note: "missing material" }],
+  });
+
+  const cases = [
+    {
+      label: "steady externalStageProgress clears stall counters and avoids same-action boredom",
+      workspace: openStage,
+      execStatus: "completed" as const,
+      externalStageProgress: true,
+      expectStalledMs: 0,
+      expectRunsSinceProgress: 0,
+      expectMaxBoredom: 0.145,
+    },
+    {
+      label: "without externalStageProgress stall clock and boredom accumulate",
+      workspace: openStage,
+      execStatus: "completed" as const,
+      externalStageProgress: false,
+      expectStalledMs: 600_000,
+      expectRunsSinceProgress: 2,
+      expectMinBoredom: 0.18,
+    },
+    {
+      label: "failed execution ignores externalStageProgress and still records execution_failed",
+      workspace: openStage,
+      execStatus: "failed" as const,
+      externalStageProgress: true,
+      expectStalledMs: 0,
+      expectRunsSinceProgress: 0,
+      expectFailureDriver: true,
+    },
+    {
+      label: "all-blocked stage still receives stagnant_run despite externalStageProgress",
+      workspace: blockedStage,
+      execStatus: "completed" as const,
+      externalStageProgress: true,
+      expectAllBlockedStagnant: true,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    const subDir = join(dir, row.label.replace(/[^a-z0-9]+/gi, "_"));
+    const ctrl = new AffectSessionController({
+      sessionDir: subDir,
+      sessionKey: "s",
+      clock: () => 0,
+      config: { enabled: true, overdueStageMinutes: 5, stallOnlineMinutes: 5 },
+    });
+    const baseRun = {
+      workspace: row.workspace,
+      hasToolCalls: true,
+      isWaiting: false,
+      offlineIntervals: [],
+      pausedIntervals: [],
+      openAgendas: [],
+      suspendedStages: [],
+    };
+    await ctrl.recordRun({ ...baseRun, at: 0 });
+    for (let i = 1; i <= 6; i += 1) {
+      await ctrl.recordExecution({
+        at: i * 100_000,
+        skillId: "build.apply_batch",
+        status: row.execStatus,
+        repetitionDetected: false,
+        externalStageProgress: row.externalStageProgress,
+        offlineIntervals: [],
+        pausedIntervals: [],
+      });
+    }
+    await ctrl.recordRun({
+      ...baseRun,
+      at: 600_000,
+      externalStageProgress: row.externalStageProgress,
+    });
+    const state = ctrl.readCognitionState(600_000, [], []);
+    if ("expectMaxBoredom" in row && row.externalStageProgress) {
+      assert.equal(state.stage?.stalledOnlineMs, row.expectStalledMs, row.label);
+      assert.equal(state.stage?.runsSinceLastProgress, row.expectRunsSinceProgress, row.label);
+      assert.ok(state.vector.boredom <= row.expectMaxBoredom, `${row.label}: boredom=${state.vector.boredom}`);
+      assert.ok(
+        !(state.recentDrivers ?? []).some((d) => d.kind === "checklist_progress"),
+        `${row.label}: must not fabricate checklist_progress`,
+      );
+      // Verify snapshot reload preserves externalProgress metadata on recent executions.
+      const reloaded = new AffectSessionController({
+        sessionDir: subDir,
+        sessionKey: "s",
+        clock: () => 600_000,
+        config: { enabled: true, overdueStageMinutes: 5, stallOnlineMinutes: 5 },
+      });
+      await reloaded.load(600_000);
+      assert.equal(reloaded.readCognitionState(600_000, [], []).stage?.stalledOnlineMs, 0, `${row.label}: reload`);
+    } else if ("expectMinBoredom" in row) {
+      assert.equal(state.stage?.stalledOnlineMs, row.expectStalledMs, row.label);
+      assert.equal(state.stage?.runsSinceLastProgress, row.expectRunsSinceProgress, row.label);
+      assert.ok(state.vector.boredom >= row.expectMinBoredom, `${row.label}: expected boredom >= ${row.expectMinBoredom}, got ${state.vector.boredom}`);
+    } else if ("expectFailureDriver" in row) {
+      assert.ok(
+        (state.recentDrivers ?? []).some((d) => d.kind === "execution_failed"),
+        `${row.label}: expected execution_failed driver`,
+      );
+      assert.ok(state.vector.frustration > 0, `${row.label}: expected frustration > 0`);
+    } else if ("expectAllBlockedStagnant" in row) {
+      assert.ok(state.vector.frustration > 0, `${row.label}: all-blocked must still raise frustration`);
+    }
+  }
+});

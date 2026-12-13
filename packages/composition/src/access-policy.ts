@@ -95,7 +95,7 @@ export function createToolAccessPolicy(
         return {
           allowed: false as const,
           code: "unavailable" as const,
-          reason: "macro_retrospective turn: external action dispatch (skill__execute, skill__sequence, skill__queue_next) is paused for this single review turn. Inspect world/knowledge/economic facts and record your workspace decision (update milestones/approach, switch agenda, or reaffirmApproach to keep the current plan), then stop calling tools and reply with a brief text summary to end this review turn so full action tools resume immediately on the next turn.",
+          reason: "macro_retrospective turn: external action dispatch (skill__execute, skill__sequence, skill__queue_next) is paused for this single review turn. Inspect world/knowledge/economic facts and record your workspace decision (pass the open horizon:\"project\" workspaceId for approach/milestone/reaffirmApproach edits, update or suspend the stage, or switch agenda), then stop calling tools and reply with a brief text summary to end this review turn so full action tools resume immediately on the next turn.",
         };
       }
       return { allowed: true as const };

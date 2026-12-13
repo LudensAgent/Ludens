@@ -908,6 +908,13 @@ export function createSessionDriver(
               }>;
             }
           | undefined;
+        let parentProject:
+          | {
+              readonly workspaceId: string;
+              readonly revision: number;
+              readonly approachId?: string;
+            }
+          | undefined;
         let openAgendaItems:
           | ReadonlyArray<{
               readonly id: string;
@@ -929,6 +936,7 @@ export function createSessionDriver(
             projectConstraints = ctx.projectConstraints;
             projectAnchors = ctx.projectAnchors;
             projectFindings = ctx.projectFindings;
+            parentProject = ctx.parentProject;
             openAgendaItems = ctx.openAgendaItems;
           } catch {
             // Read-only retrospective context is best-effort; never block review delivery.
@@ -1006,6 +1014,7 @@ export function createSessionDriver(
               openLearningOpportunities,
             }),
             ...(activeReflexCount !== undefined && { activeReflexCount }),
+            ...(parentProject !== undefined && { parentProject }),
             ...(stageCurrentMethod !== undefined && { stageCurrentMethod }),
             ...(stageConstraints !== undefined && { stageConstraints }),
             ...(projectConstraints !== undefined && { projectConstraints }),

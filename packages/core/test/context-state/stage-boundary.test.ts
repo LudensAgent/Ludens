@@ -266,9 +266,8 @@ test("invalid cross-horizon close requests preserve both revisions and selection
     ["invalid milestone", { milestoneOps: [{ op: "mark_done", id: "missing" }] }, "invalid_request"],
     ["stage budget", { milestoneOps, summary: "s".repeat(limits.maxSummaryChars + 1) }, "budget_exceeded"],
     ["disabled agent addConstraints on close", { promoteToParent: true, addConstraints: [{ text: "A", appliesWhen: "X", revisitWhen: "Y" }] }, "invalid_request"],
-    ["parent budget", { promoteToParent: true, addFindings: [
-      { kind: "extracted", statement: "A" },
-      { kind: "extracted", statement: "B" },
+    ["parent statement budget", { promoteToParent: true, addFindings: [
+      { kind: "extracted", statement: "A".repeat(limits.maxStatementChars + 1) },
     ] }, "budget_exceeded"],
     ["stale stage revision", { expectedRevision: 2, milestoneOps }, "revision_conflict"],
     ["project target", { workspaceId: parent.workspaceId, promoteToParent: true }, "invalid_request"],
@@ -285,6 +284,92 @@ test("invalid cross-horizon close requests preserve both revisions and selection
   const ordinary = await tool.handler(input, context);
   assert.equal(ordinary.status, "completed");
   assert.equal(JSON.parse(ordinary.content).parentProject, undefined);
+});
+
+test("project promotion rotates oldest anchors and findings at capacity and invokes archive hook", async () => {
+  const { store, limits } = createTestStore({ limits: { maxFindings: 2 } });
+  const archived: Array<{
+    readonly stageWorkspaceId: string;
+    readonly parentWorkspaceId: string;
+    readonly anchorLabels: readonly string[];
+    readonly findingStatements: readonly string[];
+  }> = [];
+  const [tool] = createWorkspaceTools({
+    store,
+    limits,
+    onPromoteToParent: (event) => {
+      archived.push({
+        stageWorkspaceId: event.stageWorkspaceId,
+        parentWorkspaceId: event.parentWorkspaceId,
+        anchorLabels: event.anchors.map((a) => a.label),
+        findingStatements: event.findings.map((f) => f.statement),
+      });
+    },
+  });
+  const seedAnchors = Array.from({ length: 12 }, (_, idx) => ({
+    label: `Seed ${idx + 1}`,
+    location: `(${idx}, 64, 0)`,
+    space: "overworld",
+  }));
+  const parent = await store.create({
+    sessionId: SESSION,
+    select: false,
+    horizon: "project",
+    milestones: ["Reach nether"],
+    anchors: seedAnchors,
+  });
+  await store.update({
+    sessionId: SESSION,
+    workspaceId: parent.workspaceId,
+    expectedRevision: parent.revision,
+    operationId: "seed_findings",
+    addFindings: [
+      { kind: "extracted", statement: "Old finding 1" },
+      { kind: "extracted", statement: "Old finding 2" },
+    ],
+  });
+  const stage = await store.create({
+    sessionId: SESSION,
+    horizon: "stage",
+    parentWorkspaceId: parent.workspaceId,
+    checklist: ["Scout"],
+    anchors: [
+      { label: "New gate", location: "(10, 78, -12)", space: "the_nether" },
+      { label: "West ridge", location: "(-80, 75, 10)", space: "the_nether" },
+    ],
+  });
+  const closed = await tool.handler(
+    {
+      operation: "close",
+      workspaceId: stage.workspaceId,
+      promoteToParent: true,
+      addFindings: [
+        { kind: "extracted", statement: "New finding 3" },
+        { kind: "inferred", statement: "New finding 4" },
+      ],
+    },
+    { ...testContext(), sessionId: SESSION, toolCallId: "promote_full" }
+  );
+  assert.equal(closed.status, "completed", closed.content);
+  const updatedParent = await store.get(SESSION, parent.workspaceId);
+  assert.equal(updatedParent?.anchors?.length, 12);
+  assert.deepEqual(
+    updatedParent?.anchors?.slice(-2).map((a) => a.label),
+    ["New gate", "West ridge"]
+  );
+  assert.equal(updatedParent?.anchors?.[0]?.label, "Seed 3");
+  assert.deepEqual(
+    updatedParent?.findings.map((f) => f.statement),
+    ["New finding 3", "New finding 4"]
+  );
+  assert.deepEqual(archived, [
+    {
+      stageWorkspaceId: stage.workspaceId,
+      parentWorkspaceId: parent.workspaceId,
+      anchorLabels: ["New gate", "West ridge"],
+      findingStatements: ["New finding 3", "New finding 4"],
+    },
+  ]);
 });
 
 test("removeFindingIds on update and parent retirement via removeAnchorIds/removeFindingIds/removeConstraintIds on close", async () => {

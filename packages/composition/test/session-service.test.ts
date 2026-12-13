@@ -8435,6 +8435,7 @@ describe("Retrospective run profile", () => {
       retrospectiveTemplate: { reasoning: { enabled: true, effort: "max" as const } },
     };
     const defaultCapped = buildSessionRetrospectiveProfile(models);
+    assert.equal(DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS, 8);
     assert.equal(defaultCapped?.maxModelCalls, DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS);
 
     const explicit = buildSessionRetrospectiveProfile({
@@ -9047,5 +9048,243 @@ describe("Unified non-urgent completion escalation", () => {
       overworldPositions.some(([x, y, z]) => x === 10 && y === 64 && z === 20),
       `expected fresh overworld position (10,64,20) recorded after resume, got ${JSON.stringify(ledger.visitedPositions)}`
     );
+  });
+
+  it("createLearningAwareModePolicy escalates strategic boundaries on non-emergency planning triggers only", () => {
+    const cases = [
+      {
+        name: "idle_heartbeat escalates to deliberate when strategic boundary is pending",
+        trigger: { type: "scheduled" as const, reason: "idle_heartbeat" },
+        suggestedMode: "fast" as const,
+        emergency: false,
+        budgetPressure: false,
+        boundaryReason: "runtime escalation: stage boundary planning",
+        expectedMode: "deliberate" as const,
+        expectedConsumed: 1,
+      },
+      {
+        name: "execution_completed escalates to deliberate for pending stage_review",
+        trigger: { type: "execution_completed" as const, externalExecutionId: "e1", result: {} },
+        suggestedMode: "fast" as const,
+        emergency: false,
+        budgetPressure: false,
+        boundaryReason: "runtime escalation: pending stage review",
+        expectedMode: "deliberate" as const,
+        expectedConsumed: 1,
+      },
+      {
+        name: "execution_failed escalates to deliberate when strategic boundary is pending",
+        trigger: { type: "execution_failed" as const, externalExecutionId: "e2", error: { message: "blocked" } },
+        suggestedMode: "fast" as const,
+        emergency: false,
+        budgetPressure: false,
+        boundaryReason: "runtime escalation: stage boundary planning",
+        expectedMode: "deliberate" as const,
+        expectedConsumed: 1,
+      },
+      {
+        name: "game_event execution_completed escalates when not emergency",
+        trigger: { type: "game_event" as const, event: "execution_completed", payload: {} },
+        suggestedMode: "fast" as const,
+        emergency: false,
+        budgetPressure: false,
+        boundaryReason: "runtime escalation: stage boundary planning",
+        expectedMode: "deliberate" as const,
+        expectedConsumed: 1,
+      },
+      {
+        name: "pre_plan does not consume strategic boundary escalation",
+        trigger: { type: "scheduled" as const, reason: "pre_plan" },
+        suggestedMode: "fast" as const,
+        emergency: false,
+        budgetPressure: false,
+        boundaryReason: "runtime escalation: stage boundary planning",
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "urgent game_event does not consume strategic boundary escalation",
+        trigger: { type: "game_event" as const, event: "entity.approached", payload: {} },
+        suggestedMode: "fast" as const,
+        emergency: false,
+        budgetPressure: false,
+        boundaryReason: "runtime escalation: stage boundary planning",
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "emergency window suppresses strategic boundary escalation without consuming",
+        trigger: { type: "scheduled" as const, reason: "idle_heartbeat" },
+        suggestedMode: "fast" as const,
+        emergency: true,
+        budgetPressure: false,
+        boundaryReason: "runtime escalation: stage boundary planning",
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "budgetPressure suppresses strategic boundary escalation without consuming",
+        trigger: { type: "scheduled" as const, reason: "idle_heartbeat" },
+        suggestedMode: "fast" as const,
+        emergency: false,
+        budgetPressure: true,
+        boundaryReason: "runtime escalation: stage boundary planning",
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+    ] as const;
+
+    for (const c of cases) {
+      let consumed = 0;
+      const policy = createLearningAwareModePolicy(new Set(), {
+        isEmergencyActive: () => c.emergency,
+        consumeStrategicBoundaryEscalation: () => {
+          consumed += 1;
+          return c.boundaryReason;
+        },
+      });
+      const decision = policy.evaluate({
+        currentMode: "fast",
+        trigger: c.trigger,
+        recentFailures: 0,
+        suggestedMode: c.suggestedMode,
+        suggestionSource: "runtime",
+        budgetPressure: c.budgetPressure,
+      });
+      assert.equal(decision.mode, c.expectedMode, c.name);
+      assert.equal(consumed, c.expectedConsumed, `${c.name}: consumed count`);
+    }
+  });
+
+  it("closing a stage with promoteToParent archives anchors/findings to searchable memory and escalates the next planning turn once", async (t) => {
+    const modelsSeen: string[] = [];
+    let toolPlan: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
+    const fx = await fixture({
+      modelFor: () => ({
+        id: "boundary-model",
+        async generate(request: ModelRequest) {
+          modelsSeen.push(request.model);
+          const next = toolPlan.shift();
+          if (next !== undefined) {
+            return {
+              finishReason: "tool_calls" as const,
+              toolCalls: [next],
+              metadata: { providerId: "fake", model: request.model },
+            };
+          }
+          return stopResponse();
+        },
+      }),
+    });
+    t.after(() => fx.cleanup());
+    await fx.profiles.create({
+      profileId: "alpha",
+      displayName: "Alpha",
+      persona: "I am careful.",
+      models: {
+        provider: { providerId: "fake" },
+        fast: "fast-model",
+        deliberate: "deliberate-model",
+        fastTemplate: {
+          context: {
+            mode: "fast",
+            budget: { maxInputTokens: 64_000, maxOutputTokens: 2_048 },
+            maxHistoryMessages: 20,
+            historyRetainMessages: 10,
+            maxDynamicEntries: 14,
+            retrieval: "minimal",
+          },
+        },
+        deliberateTemplate: {
+          context: {
+            mode: "deliberate",
+            budget: { maxInputTokens: 64_000, maxOutputTokens: 4_000 },
+            maxHistoryMessages: 80,
+            historyRetainMessages: 40,
+            maxDynamicEntries: 24,
+            retrieval: "full",
+          },
+        },
+      },
+      memoryScope: "per_world",
+    });
+    await fx.service.createSession(
+      spec({
+        driver: {
+          idleHeartbeatSeconds: 10,
+          modeDefaults: { first_run: "fast", idle_heartbeat: "fast" },
+        },
+      }),
+    );
+    await fx.service.start("session-1");
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+
+    const store = createWorkingContextStore({
+      persistence: createFileWorkingContextPersistence({
+        dataDir: join(fx.dataDir, "sessions", "session-1", "workspace"),
+      }),
+    });
+    const project = await store.create({
+      sessionId: port.sessionId,
+      horizon: "project",
+      goal: "Build permanent base",
+      select: false,
+    });
+    const stage = await store.create({
+      sessionId: port.sessionId,
+      horizon: "stage",
+      parentWorkspaceId: project.workspaceId,
+      goalKind: "exploration",
+      summary: "Survey east river",
+      checklist: ["Map east river crossing"],
+    });
+
+    // Close the stage via context__workspace with promoteToParent: true (omitting expectedRevision).
+    toolPlan = [
+      {
+        id: "close-stage",
+        name: "context__workspace",
+        arguments: {
+          operation: "close",
+          workspaceId: stage.workspaceId,
+          promoteToParent: true,
+          checklistOps: [{ op: "mark_done", id: stage.checklist![0]!.id }],
+          addAnchors: [{ label: "East River Ford", location: "(120,64,40)", space: "overworld", note: "Shallow crossing" }],
+          addFindings: [
+            { kind: "extracted", statement: "East river bank has flat clay flats suitable for farming" },
+            { kind: "inferred", statement: "Village likely lies further southeast along the river" },
+          ],
+        },
+      },
+    ];
+    const closeRun = await port.runtime.run({ trigger: { type: "scheduled", reason: "idle_heartbeat" } });
+    assert.equal(closeRun.status, "completed", `close run failed: ${closeRun.endReason}`);
+    assert.equal((await store.get(port.sessionId, stage.workspaceId))?.lifecycle, "closed", "stage must be closed");
+
+    // Promoted anchors and findings must be searchable in memory with truthful provenance.
+    const memory = await fx.stores.getMemoryProvider({ kind: "session", sessionKey: "session-1" });
+    const scope = { type: "agent" as const, agentId: "session-1" };
+    const anchorHits = await memory.retrieve({ query: "East River Ford", scope, limit: 5 }, { scope });
+    assert.equal(anchorHits.items.length, 1, "promoted anchor archived in memory");
+    assert.equal(anchorHits.items[0]!.category, "landmark");
+    assert.equal(anchorHits.items[0]!.claim, "summary");
+    assert.equal(anchorHits.items[0]!.provenance.kind, "agent_experience");
+
+    const extractedHits = await memory.retrieve({ query: "flat clay flats", scope, limit: 5 }, { scope });
+    assert.equal(extractedHits.items.length, 1, "promoted extracted finding archived as fact");
+    assert.equal(extractedHits.items[0]!.claim, "fact");
+    assert.equal(extractedHits.items[0]!.provenance.kind, "agent_experience");
+
+    const inferredHits = await memory.retrieve({ query: "Village likely lies", scope, limit: 5 }, { scope });
+    assert.equal(inferredHits.items.length, 1, "promoted inferred finding archived as interpretation");
+    assert.equal(inferredHits.items[0]!.claim, "interpretation");
+    assert.equal(inferredHits.items[0]!.provenance.kind, "model_inference");
+
+    // Next idle_heartbeat after stage close must escalate once to deliberate, then return to fast.
+    modelsSeen.length = 0;
+    await port.runtime.run({ trigger: { type: "scheduled", reason: "idle_heartbeat" } });
+    await port.runtime.run({ trigger: { type: "scheduled", reason: "idle_heartbeat" } });
+    assert.deepEqual(modelsSeen, ["deliberate-model", "fast-model"]);
   });
 });

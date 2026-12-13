@@ -144,6 +144,7 @@ import {
   type ExtractedWorkspaceAnchorLocation,
   type WorkingContext,
   type WorkingContextStore,
+  type WorkspacePromoteArchiveEvent,
 } from "@ludensagent/core/context-state";
 import { createHookManager, HOOK_EVENT_NAMES } from "@ludensagent/core/hooks";
 import {
@@ -301,6 +302,13 @@ export interface SessionRuntimeHandle {
   listReflexSkillContracts?: () => Promise<readonly ReflexDesignSkillContract[]>;
   /** Refreshes the cached standing-reflex tail summary after out-of-band mutations. */
   refreshReflexCache?: () => Promise<void>;
+  /** Snapshot of active spatial blueprint matched cells and latest completion timestamp. */
+  readBlueprintProgressState?: () => {
+    readonly matchedById: Readonly<Record<string, number>>;
+    readonly lastCompletedAt: number;
+  };
+  /** Consumes a pending closed-stage boundary id so strategic planning can escalate once. */
+  consumeClosedStageBoundary?: () => string | undefined;
   /** Checks static inputs against the readable pinned contract and optional base adapter. */
   readonly validateSkillInputs?: SkillInputValidator;
   /** Validates a SkillRef and inputs against its pinned contract without dispatching. */
@@ -421,6 +429,8 @@ export interface CreateSessionRuntimeInput {
   readonly onSkillAuthorCompleted?: (record: SkillAuthorJobRecord) => void;
   /** Optional read-only snapshot of recent `reflex__design` jobs for the volatile context tail. */
   readonly readReflexDesignJobs?: (sessionId: string) => readonly ReflexDesignJobRecord[];
+  /** True while this session is inside an action-paused `macro_retrospective` turn. */
+  readonly isMacroRetrospectiveActive?: () => boolean;
   readonly prompts: ContextPromptSource;
   readonly profiles: ReasoningProfiles;
   readonly spatial?: CognitionSpatialOptions;
@@ -2683,14 +2693,7 @@ export async function createSessionRuntime(
   const refreshObservationsBeforeRun = async (sid: SessionId) => {
     await verifyCarriedInventory();
     if (workspaceStore === undefined) return;
-    if (spatialDwellTracker.evaluate(clock()) !== undefined) {
-      await observeOpenWorkspaces(workspaceStore, sid).catch(() => undefined);
-      return;
-    }
-    await workspaceStore
-      .getActive(sid)
-      .then((active) => syncActiveChecklistItem(active, true))
-      .catch(() => undefined);
+    await observeOpenWorkspaces(workspaceStore, sid).catch(() => undefined);
   };
   async function syncWorkspaceAgenda(updated: WorkingContext, previous: WorkingContext | null = null) {
     if (!agenda || updated.horizon === "project") return;
@@ -2733,6 +2736,7 @@ export async function createSessionRuntime(
       )
       .catch(() => undefined);
   }
+  let pendingClosedStageBoundaryId: string | undefined;
   const observedWorkspaceStore: WorkingContextStore | undefined =
     workspaceStore === undefined
       ? undefined
@@ -2743,6 +2747,9 @@ export async function createSessionRuntime(
               ? await workspaceStore.getActive(createInput.sessionId)
               : null;
             const created = await workspaceStore.create(createInput);
+            if (created.horizon !== "project" && created.lifecycle === "open") {
+              pendingClosedStageBoundaryId = undefined;
+            }
             if (previous && previous.horizon !== "project") {
               await agenda?.releaseWorkspace(previous.workspaceId).catch(() => undefined);
             }
@@ -2767,6 +2774,7 @@ export async function createSessionRuntime(
               updated.horizon === "stage" &&
               updated.lifecycle === "closed"
             ) {
+              pendingClosedStageBoundaryId = updated.workspaceId;
               await retireClosedStageMemories(updated.workspaceId);
             }
             syncActiveChecklistItem(updated, false);
@@ -2784,6 +2792,7 @@ export async function createSessionRuntime(
               updated.horizon === "stage" &&
               updated.lifecycle === "closed"
             ) {
+              pendingClosedStageBoundaryId = updated.workspaceId;
               await retireClosedStageMemories(updated.workspaceId);
             }
             syncActiveChecklistItem(updated, false);
@@ -2793,6 +2802,9 @@ export async function createSessionRuntime(
           async select(sid, wid, options) {
             const previous = agenda && await workspaceStore.getActive(sid);
             const selected = await workspaceStore.select(sid, wid, options);
+            if (selected.horizon !== "project" && selected.lifecycle === "open") {
+              pendingClosedStageBoundaryId = undefined;
+            }
             if (previous && previous.workspaceId !== wid && previous.horizon !== "project") {
               await agenda?.releaseWorkspace(previous.workspaceId).catch(() => undefined);
             }
@@ -3519,15 +3531,11 @@ export async function createSessionRuntime(
     });
   };
   stopObservations = attachObservationFeed();
-  let lastExecutionFailedAt = -Infinity;
   let lastExplosionAt = -Infinity;
   let lastBlueprintCompletedAt = -Infinity;
   const isExplosionEventName = (event: unknown): boolean =>
     typeof event === "string" && event.toLowerCase().includes("explosion");
   stopExecution = input.stores.l4.subscribe((event) => {
-    if (event.type === "failed" || event.status === "failed") {
-      lastExecutionFailedAt = event.occurredAt ?? clock();
-    }
     if (
       event.type === "completed" ||
       event.type === "failed" ||
@@ -3581,16 +3589,43 @@ export async function createSessionRuntime(
     const filter = readNearbyBlueprintFilter();
     return filter === undefined ? [] : cognition.readBlueprintIntegrityAlerts(filter);
   };
-  const readNearbyActiveBlueprints = (): readonly SpatialBlueprintRecord[] => {
+  const DORMANT_BLUEPRINT_WINDOW_MS = 30 * 60_000;
+  const stageReferencesBlueprint = (
+    stage: WorkingContext | undefined,
+    blueprintId: string
+  ): boolean => {
+    if (stage === undefined || stage.lifecycle !== "open") return false;
+    if (stage.goalKind === "construction") return true;
+    if (stage.goal?.includes(blueprintId) || stage.summary.includes(blueprintId)) return true;
+    return (stage.checklist ?? []).some(
+      (item) => item.status !== "dropped" && (item.text.includes(blueprintId) || item.note?.includes(blueprintId))
+    );
+  };
+  const readNearbyActiveBlueprints = (
+    sid?: SessionId,
+    alertIds?: ReadonlySet<string>
+  ): readonly SpatialBlueprintRecord[] => {
+    let records: readonly SpatialBlueprintRecord[];
     if (!hasPositionField) {
-      return input.host.readHealth().state !== "ready"
-        ? []
-        : cognition.readActiveBlueprints(
-            lastDimension === undefined ? undefined : { spaceId: lastDimension }
-          );
+      records =
+        input.host.readHealth().state !== "ready"
+          ? []
+          : cognition.readActiveBlueprints(
+              lastDimension === undefined ? undefined : { spaceId: lastDimension }
+            );
+    } else {
+      const filter = readNearbyBlueprintFilter();
+      records = filter === undefined ? [] : cognition.readActiveBlueprints(filter);
     }
-    const filter = readNearbyBlueprintFilter();
-    return filter === undefined ? [] : cognition.readActiveBlueprints(filter);
+    if (records.length === 0) return records;
+    const now = clock();
+    const activeStage = sid === undefined ? undefined : workspaceSnapshots.get(sid)?.active;
+    return records.filter(
+      (record) =>
+        alertIds?.has(record.blueprintId) === true ||
+        now - record.updatedAt <= DORMANT_BLUEPRINT_WINDOW_MS ||
+        stageReferencesBlueprint(activeStage, record.blueprintId)
+    );
   };
 
   const resourceBinding: ResourceBinding = {
@@ -4094,10 +4129,13 @@ export async function createSessionRuntime(
           });
         }
         const allActiveBlueprints = cognition.readActiveBlueprints();
-        const activeBlueprints = readNearbyActiveBlueprints();
         const integrityAlerts = readNearbyIntegrityAlerts();
-        const blueprintTail = formatActiveBlueprintsTail(activeBlueprints,
-          integrityAlerts.length === 0 ? undefined : new Set(integrityAlerts.map(({ blueprintId }) => blueprintId)));
+        const integrityAlertIds =
+          integrityAlerts.length === 0
+            ? undefined
+            : new Set(integrityAlerts.map(({ blueprintId }) => blueprintId));
+        const activeBlueprints = readNearbyActiveBlueprints(sessionId, integrityAlertIds);
+        const blueprintTail = formatActiveBlueprintsTail(activeBlueprints, integrityAlertIds);
         if (blueprintTail !== undefined) {
           const latestUpdatedAt = activeBlueprints.reduce(
             (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
@@ -4288,6 +4326,26 @@ export async function createSessionRuntime(
               createdAt: latestReflexAt || clock(),
             });
           }
+        }
+        if (input.isMacroRetrospectiveActive?.() === true) {
+          const snap = workspaceSnapshots.get(sessionId);
+          const project =
+            snap?.project ??
+            (snap?.active?.horizon === "project" ? snap.active : undefined);
+          const projectRef =
+            project === undefined
+              ? 'no open horizon:"project" workspace'
+              : `parent project workspaceId=${project.workspaceId} (revision=${project.revision}${project.approach?.id ? `, approachId=${project.approach.id}` : ""})`;
+          out.push({
+            id: "session.macro-retrospective-gate",
+            kind: "observation" as const,
+            source: "macro_retrospective",
+            summary:
+              `Macro retrospective gate active for this turn only: external action dispatch (skill__execute, skill__sequence, skill__queue_next) is PAUSED and will reject calls. ` +
+              `Current project target: ${projectRef}. ` +
+              `Complete read-only queries and workspace/agenda/memory updates (pass the project workspaceId for approach/milestone/reaffirmApproach edits), then stop calling tools and reply with a brief text summary so actions resume next turn.`,
+            createdAt: clock(),
+          });
         }
         if (hasScheduleWakeupTool) {
           const now = clock();
@@ -4706,7 +4764,7 @@ export async function createSessionRuntime(
           ...(facilityPerimeterFact === undefined ? {} : {
             facilityPerimeterFact,
             showFacilityPerimeterInActiveStage:
-              clock() - lastExecutionFailedAt <= 90_000 ||
+              workspaceSnapshots.get(sid)?.active?.goalKind === "construction" ||
               clock() - lastExplosionAt <= 180_000 ||
               clock() - lastBlueprintCompletedAt <= 180_000,
           }),
@@ -4716,10 +4774,83 @@ export async function createSessionRuntime(
           }),
         };
       };
+      const baseOnPromoteToParent = workspaceOptions?.onPromoteToParent;
+      const onPromoteToParent = async (event: WorkspacePromoteArchiveEvent): Promise<void> => {
+        if (baseOnPromoteToParent !== undefined) {
+          await baseOnPromoteToParent(event);
+        }
+        if (cognition.memoryProvider.store === undefined) {
+          return;
+        }
+        const now = clock();
+        const relatedGoalIds =
+          event.stageWorkspaceId === event.parentWorkspaceId
+            ? [event.parentWorkspaceId]
+            : [event.parentWorkspaceId, event.stageWorkspaceId];
+        const storeOptions = {
+          scope: input.resourceScope,
+          actorId: input.profileId,
+        };
+        const writes: Promise<unknown>[] = [];
+        for (const anchor of event.anchors) {
+          const spaceTag = anchor.space === undefined ? "" : ` [${anchor.space}]`;
+          const noteTag = anchor.note === undefined ? "" : ` - ${anchor.note}`;
+          const anchorKey = `${anchor.label.trim().toLowerCase()}:${anchor.location.trim().toLowerCase()}`.slice(0, 120);
+          writes.push(
+            cognition.memoryProvider.store(
+              {
+                kind: "semantic",
+                claim: "summary",
+                category: "landmark",
+                content: `Promoted landmark "${anchor.label}" at ${anchor.location}${spaceTag}${noteTag}`,
+                scope: input.resourceScope,
+                provenance: {
+                  kind: "agent_experience",
+                  recordedAt: now,
+                  actorId: input.profileId,
+                  method: "context__workspace.promoteToParent",
+                },
+                occurredAt: now,
+                relatedGoalIds,
+                idempotencyKey: `ws_anchor:${event.parentWorkspaceId}:${anchorKey}`,
+              },
+              storeOptions
+            )
+          );
+        }
+        for (const finding of event.findings) {
+          const isExtracted = finding.kind === "extracted";
+          const findingKey = `${finding.kind}:${finding.statement.trim().toLowerCase()}`.slice(0, 120);
+          writes.push(
+            cognition.memoryProvider.store(
+              {
+                kind: "semantic",
+                claim: isExtracted ? "fact" : "interpretation",
+                category: "project_finding",
+                content: finding.statement,
+                scope: input.resourceScope,
+                provenance: {
+                  kind: isExtracted ? "agent_experience" : "model_inference",
+                  recordedAt: now,
+                  actorId: input.profileId,
+                  method: "context__workspace.promoteToParent",
+                },
+                occurredAt: now,
+                relatedGoalIds,
+                idempotencyKey: `ws_finding:${event.parentWorkspaceId}:${findingKey}`,
+              },
+              storeOptions
+            )
+          );
+        }
+        if (writes.length > 0) {
+          await Promise.allSettled(writes);
+        }
+      };
       if (input.contextState === undefined) {
         return {
           enabled: true,
-          workspace: { store: observedWorkspaceStore, readRuntimeFacts },
+          workspace: { store: observedWorkspaceStore, readRuntimeFacts, onPromoteToParent },
           projection: { minProjectedChars: 100 },
         };
       }
@@ -4733,6 +4864,7 @@ export async function createSessionRuntime(
           ...(workspaceOptions?.store === undefined ? {} : workspaceOptions),
           store: observedWorkspaceStore,
           readRuntimeFacts,
+          onPromoteToParent,
         },
       };
     })(),
@@ -5427,6 +5559,20 @@ export async function createSessionRuntime(
       resolveSkillHandle: (handle) => activeHandles?.resolveSkillRef(handle),
       listReflexSkillContracts: () => skills.listReflexSkillContracts(),
       refreshReflexCache,
+      readBlueprintProgressState: () => {
+        const matchedById: Record<string, number> = {};
+        for (const record of cognition.readActiveBlueprints()) {
+          if (record.progress !== undefined) {
+            matchedById[record.blueprintId] = record.progress.matchedCells;
+          }
+        }
+        return { matchedById, lastCompletedAt: lastBlueprintCompletedAt };
+      },
+      consumeClosedStageBoundary: () => {
+        const id = pendingClosedStageBoundaryId;
+        pendingClosedStageBoundaryId = undefined;
+        return id;
+      },
       validateSkillInputs: (skill, inputs) =>
         validateSkillInputs(skill, inputs, "reflex").catch((error: unknown) => ({
           ok: false,
