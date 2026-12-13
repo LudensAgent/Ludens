@@ -50,10 +50,12 @@ import {
   type SpatialInterpretQuery,
   type SpatialOverviewQuery,
   type SpatialQuery,
+  type SpatialRecallQuery,
   type SpatialRelateQuery,
   type SpatialResult,
   type SpatialWorkStats,
 } from "@ludensagent/cognitive-resources/spatial/contracts/query";
+import { evaluateSpatialRecall } from "@ludensagent/cognitive-resources/spatial/recall/evaluate";
 import {
   deriveSpatialReadLimits,
   type SpatialFactsBridge,
@@ -1594,6 +1596,90 @@ export function createSpatialCognitionProvider(
     };
   }
 
+  async function runRecall(
+    query: SpatialRecallQuery,
+    context: SpatialFactsContext,
+  ): Promise<SpatialResult> {
+    const readSummaries = options.facts.readPartitionSummaries;
+    if (readSummaries === undefined) {
+      throw new DomainProviderError(
+        "unsupported_operation",
+        "spatial backend does not support partition summaries for recall",
+      );
+    }
+    const start = monotonicNow();
+    const timeoutMs = Math.max(
+      1,
+      Math.floor(
+        Math.min(
+          remainingWallTimeMs(start, query.limits),
+          SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
+        ),
+      ),
+    );
+    const maxPartitions = Math.max(
+      1,
+      Math.min(
+        query.limits.maxPartitions,
+        SPATIAL_FACTS_LIMITS.maxPartitionsPerRead,
+      ),
+    );
+    const summaryResult = await readSummaries(
+      {
+        scope: query.scope,
+        ...(query.predicate.reference === undefined
+          ? {}
+          : { center: query.predicate.reference }),
+        maxPartitions,
+        timeoutMs,
+      },
+      context,
+    );
+    context.signal?.throwIfAborted();
+    const evaluated = evaluateSpatialRecall(summaryResult.summaries, query.predicate);
+    const partialReasons: SpatialPartialReason[] = [];
+    if (summaryResult.truncated || evaluated.truncated) {
+      partialReasons.push("budget");
+    }
+    if (summaryResult.diagnostics.completeness === "partial" && partialReasons.length === 0) {
+      partialReasons.push("read");
+    }
+    const completion: SpatialCompletionStatus =
+      partialReasons.length === 0 ? "complete" : "partial";
+    const resultBytes = Buffer.byteLength(JSON.stringify(evaluated.regions), "utf8");
+    const elapsedMs = Math.max(0, monotonicNow() - start);
+    return {
+      operation: "recall",
+      scope: query.scope,
+      recalledRegions: evaluated.regions,
+      completion,
+      ...(partialReasons.length === 0 ? {} : { partialReasons }),
+      assessment: evaluated.regions.length > 0 ? "supported" : "undetermined",
+      validity:
+        query.evidenceUse === "current-assessment" &&
+        evaluated.regions.some((region) => region.stale)
+          ? "unverifiable"
+          : "valid",
+      diagnostics: diagnosticsFor(
+        providerId,
+        {
+          ...summaryResult.diagnostics,
+          truncated: summaryResult.diagnostics.truncated || summaryResult.truncated || evaluated.truncated,
+        },
+        completion,
+        partialReasons,
+      ),
+      work: {
+        ...emptyWork(),
+        partitionsRead: summaryResult.summaries.length,
+        elementsAnalyzed: evaluated.matchedPartitions,
+        resultBytes,
+        elapsedMs,
+      },
+      refs: [],
+    };
+  }
+
   async function runQuery(
     query: SpatialQuery,
     context: SpatialCallContext,
@@ -1620,6 +1706,9 @@ export function createSpatialCognitionProvider(
       }
       if (query.operation === "interpret") {
         return await runInterpret(query, parsedContext);
+      }
+      if (query.operation === "recall") {
+        return await runRecall(query, parsedContext);
       }
       throw new DomainProviderError(
         "unsupported_operation",

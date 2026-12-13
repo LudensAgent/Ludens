@@ -64,6 +64,7 @@ import {
   deriveSpatialReadLimits,
   SPATIAL_DEFAULT_LIMITS,
   type SpatialReadTarget,
+  type SpatialRecallConcept,
   type SpatialScope,
   type SpatialWorkLimits,
   type SpatialWorldBinding,
@@ -166,6 +167,8 @@ export interface CognitionSpatialOptions {
   readonly readVisitedCells?: (spaceId?: string) => ReadonlyArray<readonly number[]>;
   readonly limits?: SpatialWorkLimits;
   readonly sourceProviderId: string;
+  /** Optional declarative domain concepts mapping query terms to generic recall predicates. */
+  readonly recallVocabulary?: readonly SpatialRecallConcept[];
   /**
    * Adapter-owned scope identity, when the adapter exposes one. It carries
    * the adapter's own session/epoch fields that composition cannot derive
@@ -598,6 +601,7 @@ export async function createCognitionLayer(
         scope: cached.scope,
         resourceScope: options.scope,
         target: spatial.target,
+        ...(spatial.recallVocabulary === undefined ? {} : { recallVocabulary: spatial.recallVocabulary }),
         ...(spatial.readVisitedCells === undefined ? {} : { visitedCells: spatial.readVisitedCells(cached.scope.spaceId) }),
         resolveContext: async () => {
           const { bridge, provider, scope } = resolveContext(await spatial.resolveSpaceId?.());

@@ -33,6 +33,8 @@ import {
   type SpatialFactsContext,
   type SpatialFactsPort,
   type SpatialReadLimits,
+  type SpatialReadPartitionSummariesQuery,
+  type SpatialReadPartitionSummariesResult,
   type SpatialReadWindowQuery,
   type SpatialReadWindowResult,
   type SpatialSubscription,
@@ -46,6 +48,8 @@ import {
   parseSpatialDescribeQuery,
   parseSpatialDescribeResult,
   parseSpatialFactsContext,
+  parseSpatialReadPartitionSummariesQuery,
+  parseSpatialReadPartitionSummariesResult,
   parseSpatialReadWindowQuery,
   parseSpatialReadWindowResult,
   parseSpatialValidateRefsQuery,
@@ -100,6 +104,10 @@ export interface SpatialFactsBridge {
     query: SpatialAnchorSearchQuery,
     context: SpatialFactsContext,
   ): Promise<SpatialAnchorSearchResult>;
+  readPartitionSummaries?(
+    query: SpatialReadPartitionSummariesQuery,
+    context: SpatialFactsContext,
+  ): Promise<SpatialReadPartitionSummariesResult>;
   stats(): SpatialFactsBridgeStats;
 }
 
@@ -636,6 +644,73 @@ export function createSpatialFactsBridge(
                     ),
                 ),
               );
+            } finally {
+              release();
+            }
+          },
+        }),
+
+    ...(options.port.readPartitionSummaries === undefined
+      ? {}
+      : {
+          async readPartitionSummaries(
+            query: SpatialReadPartitionSummariesQuery,
+            context: SpatialFactsContext,
+          ): Promise<SpatialReadPartitionSummariesResult> {
+            const readSummaries = options.port.readPartitionSummaries;
+            if (readSummaries === undefined) {
+              throw new DomainProviderError(
+                "unsupported_operation",
+                "spatial backend does not support partition summaries",
+              );
+            }
+            const parsedQuery = parseSpatialReadPartitionSummariesQuery(query);
+            const parsedContext = parseSpatialFactsContext(context);
+            verifyTrustedScope(parsedQuery.scope, parsedContext);
+            if (parsedContext.signal?.aborted) {
+              stats.cancelled += 1;
+              throw new DomainProviderError(
+                "cancelled",
+                "spatial partition summary read was cancelled",
+              );
+            }
+            const timeoutMs = Math.min(
+              parsedQuery.timeoutMs ?? SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
+              SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
+            );
+            const maxPartitions = Math.max(
+              1,
+              Math.min(
+                parsedQuery.maxPartitions ?? SPATIAL_FACTS_LIMITS.maxPartitionsPerRead,
+                SPATIAL_FACTS_LIMITS.maxPartitionsPerRead,
+              ),
+            );
+            const acquireStartedAt = Date.now();
+            await acquire(parsedContext.signal, timeoutMs);
+            try {
+              const raw = await withinDeadline(
+                Math.max(1, timeoutMs - (Date.now() - acquireStartedAt)),
+                parsedContext.signal,
+                (signal) =>
+                  readSummaries(
+                    { ...parsedQuery, maxPartitions, timeoutMs },
+                    { ...parsedContext, signal },
+                  ),
+              );
+              const parsed = parseSpatialReadPartitionSummariesResult(
+                raw,
+                "result",
+                maxPartitions,
+              );
+              const bytes = utf8Bytes(parsed);
+              if (bytes > SPATIAL_FACTS_LIMITS.maxResultBytes) {
+                throw invalidResult(
+                  "spatial backend exceeded the partition summary result byte budget",
+                );
+              }
+              stats.reads += 1;
+              stats.snapshotBytes += bytes;
+              return parsed;
             } finally {
               release();
             }

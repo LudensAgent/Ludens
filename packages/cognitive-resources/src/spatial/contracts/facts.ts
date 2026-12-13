@@ -43,6 +43,7 @@ export const SPATIAL_OPERATION_IDS = [
   "spatial.read.heightfield-window/v1",
   "spatial.read.topology-neighborhood/v1",
   "spatial.read.object-geometry/v1",
+  "spatial.read.partition-summaries/v1",
   "spatial.changes.partition-events/v1",
   "spatial.geometry.collision-query/v1",
   "spatial.motion.assess-transition/v1",
@@ -549,10 +550,104 @@ export const SPATIAL_ANCHOR_SEARCH_RESULT_KEYS = [
 ] as const;
 
 /**
+ * Coarse, representation-agnostic digest of one observed spatial partition
+ * (e.g., a 3D voxel section, 2D grid chunk, layered room sector, or topology
+ * region). All morphological and activity facets are optional so each backend
+ * reports only properties that genuinely exist in its representation.
+ */
+export interface SpatialPartitionSummary {
+  readonly partitionId: string;
+  readonly bounds?: SpatialBounds;
+  readonly center: readonly number[];
+  readonly observedAt: number;
+  readonly stale?: boolean;
+  /** Fraction of partition elements observed (0..1). */
+  readonly observedRatio?: number;
+  /** Count of observed open/traversable space elements. */
+  readonly openCount?: number;
+  /** Fraction of open space that is enclosed (e.g., roofed cavity or walled interior) (0..1). */
+  readonly enclosedRatio?: number;
+  /** Largest contiguous horizontal span (e.g., inscribed square width) of open space. */
+  readonly maxHorizontalSpan?: number;
+  /** Observed vertical clearance range `[min, max]` in open space (3D/layered spaces). */
+  readonly verticalClearanceRange?: readonly [number, number];
+  /** Count of standable/walkable elements. */
+  readonly walkableCount?: number;
+  /** Observed open-space elevation range `[min, max]` along the vertical axis. */
+  readonly elevationRange?: readonly [number, number];
+  /** Surface/walkable elevation relief (`max - min`), distinguishing flat vs steep terrain. */
+  readonly terrainRelief?: number;
+  /** Opaque domain material/medium/feature tags mapped to positive observed counts. */
+  readonly tags?: Readonly<Record<string, number>>;
+  /** Fraction of elements traversed by the Agent (0..1). */
+  readonly traversedRatio?: number;
+  /** Fraction of elements modified by the Agent (0..1). */
+  readonly modifiedRatio?: number;
+  /** Fraction of observed open space bordering unobserved space (0..1). */
+  readonly frontierRatio?: number;
+  /** Optional opaque hazard or event tags observed in this partition. */
+  readonly hazardTags?: readonly string[];
+}
+
+export const SPATIAL_PARTITION_SUMMARY_KEYS = [
+  "partitionId",
+  "bounds",
+  "center",
+  "observedAt",
+  "stale",
+  "observedRatio",
+  "openCount",
+  "enclosedRatio",
+  "maxHorizontalSpan",
+  "verticalClearanceRange",
+  "walkableCount",
+  "elevationRange",
+  "terrainRelief",
+  "tags",
+  "traversedRatio",
+  "modifiedRatio",
+  "frontierRatio",
+  "hazardTags",
+] as const;
+
+export interface SpatialReadPartitionSummariesQuery {
+  readonly scope: SpatialScope;
+  /** Optional reference position used to prioritize nearer partitions when capped. */
+  readonly center?: readonly number[];
+  /** Maximum partitions to return, clamped by the bridge. */
+  readonly maxPartitions?: number;
+  /** Positive integer budget in milliseconds, capped by the bridge. */
+  readonly timeoutMs?: number;
+}
+
+export const SPATIAL_READ_PARTITION_SUMMARIES_QUERY_KEYS = [
+  "scope",
+  "center",
+  "maxPartitions",
+  "timeoutMs",
+] as const;
+
+export interface SpatialReadPartitionSummariesResult {
+  readonly summaries: readonly SpatialPartitionSummary[];
+  readonly truncated: boolean;
+  /** Total observed partitions available in this scope before applying caps. */
+  readonly totalPartitions?: number;
+  readonly diagnostics: ResourceDiagnostics;
+}
+
+export const SPATIAL_READ_PARTITION_SUMMARIES_RESULT_KEYS = [
+  "summaries",
+  "truncated",
+  "totalPartitions",
+  "diagnostics",
+] as const;
+
+/**
  * Read-only fact port. `describe`, `readWindow` and `validateRefs` are
- * mandatory for a usable backend; change subscription and anchor search are
- * optional. Without a subscription, a consumer must validate its dependencies
- * before reusing any cached result; the read itself does not claim freshness.
+ * mandatory for a usable backend; change subscription, anchor search and
+ * partition summary reads are optional. Without a subscription, a consumer
+ * must validate its dependencies before reusing any cached result; the read
+ * itself does not claim freshness.
  */
 export interface SpatialFactsPort {
   describe(
@@ -579,6 +674,11 @@ export interface SpatialFactsPort {
     query: SpatialAnchorSearchQuery,
     context: SpatialFactsContext,
   ): Promise<SpatialAnchorSearchResult>;
+
+  readPartitionSummaries?(
+    query: SpatialReadPartitionSummariesQuery,
+    context: SpatialFactsContext,
+  ): Promise<SpatialReadPartitionSummariesResult>;
 }
 
 /** Fixed counts and byte caps applied at the L5 consumption boundary. */
@@ -604,6 +704,10 @@ export const SPATIAL_FACTS_LIMITS = Object.freeze({
   maxGeometryPredicates: 32,
   maxIssues: 64,
   maxProviderIds: 64,
+  maxTagsPerSummary: 32,
+  maxHazardTagsPerSummary: 16,
+  maxRecallTags: 16,
+  maxRecallRegions: 16,
 });
 
 export type SpatialFactsLimits = typeof SPATIAL_FACTS_LIMITS;

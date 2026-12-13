@@ -74,7 +74,10 @@ import {
   SPATIAL_OPERATION_CAPABILITY_KEYS,
   SPATIAL_PARTITION_READ_STATES,
   SPATIAL_PARTITION_SNAPSHOT_KEYS,
+  SPATIAL_PARTITION_SUMMARY_KEYS,
   SPATIAL_READ_LIMITS_KEYS,
+  SPATIAL_READ_PARTITION_SUMMARIES_QUERY_KEYS,
+  SPATIAL_READ_PARTITION_SUMMARIES_RESULT_KEYS,
   SPATIAL_READ_WINDOW_QUERY_KEYS,
   SPATIAL_READ_WINDOW_RESULT_KEYS,
   SPATIAL_REF_STATUSES,
@@ -97,7 +100,10 @@ import {
   type SpatialObservedInterface,
   type SpatialOperationCapability,
   type SpatialPartitionSnapshot,
+  type SpatialPartitionSummary,
   type SpatialReadLimits,
+  type SpatialReadPartitionSummariesQuery,
+  type SpatialReadPartitionSummariesResult,
   type SpatialReadWindowQuery,
   type SpatialReadWindowResult,
   type SpatialRefValidation,
@@ -114,9 +120,17 @@ import {
   SPATIAL_INTERPRET_QUERY_KEYS,
   SPATIAL_OPERATIONS,
   SPATIAL_OVERVIEW_QUERY_KEYS,
+  SPATIAL_RECALL_ACTIVITIES,
+  SPATIAL_RECALL_CONCEPT_KEYS,
+  SPATIAL_RECALL_ENCLOSURES,
+  SPATIAL_RECALL_PREDICATE_KEYS,
+  SPATIAL_RECALL_QUERY_KEYS,
+  SPATIAL_RECALL_TAG_MATCHES,
   SPATIAL_RELATE_QUERY_KEYS,
   type SpatialCallContext,
   type SpatialQuery,
+  type SpatialRecallConcept,
+  type SpatialRecallPredicate,
 } from "@ludensagent/cognitive-resources/spatial/contracts/query";
 import {
   SPATIAL_CONNECTION_DIRECTIONS,
@@ -1094,6 +1108,211 @@ export function parseSpatialAnchorSearchQuery(
   });
 }
 
+function readUnitRatio(
+  value: unknown,
+  path: string,
+  error: (path: string, message: string) => DomainProviderError = invalid,
+): number {
+  const num = readFiniteNumber(value, path, error);
+  if (num < 0 || num > 1) {
+    throw error(path, "must be a finite number between 0 and 1");
+  }
+  return num;
+}
+
+function readRangeTuple(
+  value: unknown,
+  path: string,
+  options: { readonly nonNegative?: boolean } = {},
+  error: (path: string, message: string) => DomainProviderError = invalid,
+): readonly [number, number] {
+  const items = readArray(value, path, error);
+  if (items.length !== 2) {
+    throw error(path, "must contain exactly 2 finite numbers [min, max]");
+  }
+  const min = readFiniteNumber(items[0], `${path}[0]`, error);
+  const max = readFiniteNumber(items[1], `${path}[1]`, error);
+  if (options.nonNegative === true && min < 0) {
+    throw error(`${path}[0]`, "must be non-negative");
+  }
+  if (min > max) {
+    throw error(path, "must have min <= max");
+  }
+  return [min, max];
+}
+
+function readNonNegativeFinite(
+  value: unknown,
+  path: string,
+  error: (path: string, message: string) => DomainProviderError = invalid,
+): number {
+  const num = readFiniteNumber(value, path, error);
+  if (num < 0) {
+    throw error(path, "must be non-negative");
+  }
+  return num;
+}
+
+function readPointCoords(
+  value: unknown,
+  path: string,
+  error: (path: string, message: string) => DomainProviderError = invalid,
+): readonly number[] {
+  const items = readArray(value, path, error);
+  if (items.length < 1 || items.length > 3) {
+    throw error(path, "must contain between 1 and 3 coordinates");
+  }
+  return items.map((entry, index) =>
+    readFiniteNumber(entry, `${path}[${index}]`, error),
+  );
+}
+
+export function parseSpatialReadPartitionSummariesQuery(
+  value: unknown,
+  path = "query",
+): SpatialReadPartitionSummariesQuery {
+  const record = readRecord(value, path);
+  assertKnownKeys(record, SPATIAL_READ_PARTITION_SUMMARIES_QUERY_KEYS, path);
+  const center =
+    record.center === undefined
+      ? undefined
+      : readPointCoords(record.center, `${path}.center`);
+  const maxPartitions =
+    record.maxPartitions === undefined
+      ? undefined
+      : readPositiveInteger(record.maxPartitions, `${path}.maxPartitions`);
+  const timeoutMs =
+    record.timeoutMs === undefined
+      ? undefined
+      : readPositiveInteger(record.timeoutMs, `${path}.timeoutMs`);
+  return deepFreeze({
+    scope: parseSpatialScope(record.scope, `${path}.scope`),
+    ...(center === undefined ? {} : { center }),
+    ...(maxPartitions === undefined ? {} : { maxPartitions }),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+  });
+}
+
+export function parseSpatialRecallPredicate(
+  value: unknown,
+  path = "predicate",
+): SpatialRecallPredicate {
+  const record = readRecord(value, path);
+  assertKnownKeys(record, SPATIAL_RECALL_PREDICATE_KEYS, path);
+  const enclosure =
+    record.enclosure === undefined
+      ? undefined
+      : readOneOf(record.enclosure, SPATIAL_RECALL_ENCLOSURES, `${path}.enclosure`);
+  const minOpenCount =
+    record.minOpenCount === undefined
+      ? undefined
+      : readNonNegativeInteger(record.minOpenCount, `${path}.minOpenCount`);
+  const minWalkableCount =
+    record.minWalkableCount === undefined
+      ? undefined
+      : readNonNegativeInteger(record.minWalkableCount, `${path}.minWalkableCount`);
+  const minHorizontalSpan =
+    record.minHorizontalSpan === undefined
+      ? undefined
+      : readNonNegativeFinite(record.minHorizontalSpan, `${path}.minHorizontalSpan`);
+  const minVerticalClearance =
+    record.minVerticalClearance === undefined
+      ? undefined
+      : readNonNegativeFinite(record.minVerticalClearance, `${path}.minVerticalClearance`);
+  const maxTerrainRelief =
+    record.maxTerrainRelief === undefined
+      ? undefined
+      : readNonNegativeFinite(record.maxTerrainRelief, `${path}.maxTerrainRelief`);
+  const elevationRange =
+    record.elevationRange === undefined
+      ? undefined
+      : readRangeTuple(record.elevationRange, `${path}.elevationRange`);
+  const includeTags =
+    record.includeTags === undefined
+      ? undefined
+      : readStringArray(record.includeTags, `${path}.includeTags`, SPATIAL_FACTS_LIMITS.maxRecallTags);
+  const tagMatch =
+    record.tagMatch === undefined
+      ? undefined
+      : readOneOf(record.tagMatch, SPATIAL_RECALL_TAG_MATCHES, `${path}.tagMatch`);
+  const minTagCount =
+    record.minTagCount === undefined
+      ? undefined
+      : readPositiveInteger(record.minTagCount, `${path}.minTagCount`);
+  const excludeTags =
+    record.excludeTags === undefined
+      ? undefined
+      : readStringArray(record.excludeTags, `${path}.excludeTags`, SPATIAL_FACTS_LIMITS.maxRecallTags);
+  const hazardTags =
+    record.hazardTags === undefined
+      ? undefined
+      : readStringArray(record.hazardTags, `${path}.hazardTags`, SPATIAL_FACTS_LIMITS.maxRecallTags);
+  const activity =
+    record.activity === undefined
+      ? undefined
+      : readOneOf(record.activity, SPATIAL_RECALL_ACTIVITIES, `${path}.activity`);
+  const reference =
+    record.reference === undefined
+      ? undefined
+      : readPointCoords(record.reference, `${path}.reference`);
+  const minDistance =
+    record.minDistance === undefined
+      ? undefined
+      : readNonNegativeFinite(record.minDistance, `${path}.minDistance`);
+  const maxDistance =
+    record.maxDistance === undefined
+      ? undefined
+      : readNonNegativeFinite(record.maxDistance, `${path}.maxDistance`);
+  if (minDistance !== undefined && maxDistance !== undefined && minDistance > maxDistance) {
+    throw invalid(`${path}.minDistance`, "must be <= maxDistance");
+  }
+  const limit =
+    record.limit === undefined
+      ? undefined
+      : readPositiveInteger(record.limit, `${path}.limit`);
+  return deepFreeze({
+    ...(enclosure === undefined ? {} : { enclosure }),
+    ...(minOpenCount === undefined ? {} : { minOpenCount }),
+    ...(minWalkableCount === undefined ? {} : { minWalkableCount }),
+    ...(minHorizontalSpan === undefined ? {} : { minHorizontalSpan }),
+    ...(minVerticalClearance === undefined ? {} : { minVerticalClearance }),
+    ...(maxTerrainRelief === undefined ? {} : { maxTerrainRelief }),
+    ...(elevationRange === undefined ? {} : { elevationRange }),
+    ...(includeTags === undefined ? {} : { includeTags }),
+    ...(tagMatch === undefined ? {} : { tagMatch }),
+    ...(minTagCount === undefined ? {} : { minTagCount }),
+    ...(excludeTags === undefined ? {} : { excludeTags }),
+    ...(hazardTags === undefined ? {} : { hazardTags }),
+    ...(activity === undefined ? {} : { activity }),
+    ...(reference === undefined ? {} : { reference }),
+    ...(minDistance === undefined ? {} : { minDistance }),
+    ...(maxDistance === undefined ? {} : { maxDistance }),
+    ...(limit === undefined ? {} : { limit }),
+  });
+}
+
+export function parseSpatialRecallConcept(
+  value: unknown,
+  path = "concept",
+): SpatialRecallConcept {
+  const record = readRecord(value, path);
+  assertKnownKeys(record, SPATIAL_RECALL_CONCEPT_KEYS, path);
+  const aliases = readStringArray(record.aliases, `${path}.aliases`, 32);
+  if (aliases.length === 0) {
+    throw invalid(`${path}.aliases`, "must contain at least one alias");
+  }
+  const spaceIds =
+    record.spaceIds === undefined
+      ? undefined
+      : readStringArray(record.spaceIds, `${path}.spaceIds`, 16);
+  return deepFreeze({
+    concept: readNonEmptyString(record.concept, `${path}.concept`),
+    aliases,
+    predicate: parseSpatialRecallPredicate(record.predicate, `${path}.predicate`),
+    ...(spaceIds === undefined ? {} : { spaceIds }),
+  });
+}
+
 export function parseSpatialReadWindowQuery(
   value: unknown,
   path = "query",
@@ -1284,6 +1503,14 @@ export function parseSpatialQuery(
       ...common,
       left,
       ...(right === undefined ? {} : { right }),
+    });
+  }
+  if (operation === "recall") {
+    assertKnownKeys(record, SPATIAL_RECALL_QUERY_KEYS, path);
+    return deepFreeze({
+      operation,
+      ...common,
+      predicate: parseSpatialRecallPredicate(record.predicate, `${path}.predicate`),
     });
   }
   assertKnownKeys(record, SPATIAL_INTERPRET_QUERY_KEYS, path);
@@ -2132,6 +2359,156 @@ export function parseSpatialAnchorSearchResult(
     truncated: readBoolean(record.truncated, `${path}.truncated`, invalidResult),
     ...(totalMatched === undefined ? {} : { totalMatched }),
     ...(labelCounts === undefined ? {} : { labelCounts }),
+    diagnostics: parseDiagnostics(record.diagnostics, `${path}.diagnostics`),
+  });
+}
+
+export function parseSpatialPartitionSummary(
+  value: unknown,
+  path = "summary",
+): SpatialPartitionSummary {
+  const record = readRecord(value, path, invalidResult);
+  assertKnownKeys(record, SPATIAL_PARTITION_SUMMARY_KEYS, path, invalidResult);
+  const bounds =
+    record.bounds === undefined
+      ? undefined
+      : parseProviderBounds(record.bounds, `${path}.bounds`);
+  const stale =
+    record.stale === undefined
+      ? undefined
+      : readBoolean(record.stale, `${path}.stale`, invalidResult);
+  const observedRatio =
+    record.observedRatio === undefined
+      ? undefined
+      : readUnitRatio(record.observedRatio, `${path}.observedRatio`, invalidResult);
+  const openCount =
+    record.openCount === undefined
+      ? undefined
+      : readNonNegativeInteger(record.openCount, `${path}.openCount`, invalidResult);
+  const enclosedRatio =
+    record.enclosedRatio === undefined
+      ? undefined
+      : readUnitRatio(record.enclosedRatio, `${path}.enclosedRatio`, invalidResult);
+  const maxHorizontalSpan =
+    record.maxHorizontalSpan === undefined
+      ? undefined
+      : readNonNegativeFinite(record.maxHorizontalSpan, `${path}.maxHorizontalSpan`, invalidResult);
+  const verticalClearanceRange =
+    record.verticalClearanceRange === undefined
+      ? undefined
+      : readRangeTuple(
+          record.verticalClearanceRange,
+          `${path}.verticalClearanceRange`,
+          { nonNegative: true },
+          invalidResult,
+        );
+  const walkableCount =
+    record.walkableCount === undefined
+      ? undefined
+      : readNonNegativeInteger(record.walkableCount, `${path}.walkableCount`, invalidResult);
+  const elevationRange =
+    record.elevationRange === undefined
+      ? undefined
+      : readRangeTuple(record.elevationRange, `${path}.elevationRange`, {}, invalidResult);
+  const terrainRelief =
+    record.terrainRelief === undefined
+      ? undefined
+      : readNonNegativeFinite(record.terrainRelief, `${path}.terrainRelief`, invalidResult);
+  let tags: Record<string, number> | undefined;
+  if (record.tags !== undefined) {
+    const rawTags = readRecord(record.tags, `${path}.tags`, invalidResult);
+    const entries = Object.entries(rawTags);
+    if (entries.length > SPATIAL_FACTS_LIMITS.maxTagsPerSummary) {
+      throw invalidResult(
+        `${path}.tags`,
+        `must contain at most ${SPATIAL_FACTS_LIMITS.maxTagsPerSummary} entries`,
+      );
+    }
+    tags = {};
+    for (const [key, count] of entries) {
+      readNonEmptyString(key, `${path}.tags key`, invalidResult);
+      tags[key] = readPositiveInteger(count, `${path}.tags.${key}`, invalidResult);
+    }
+  }
+  const traversedRatio =
+    record.traversedRatio === undefined
+      ? undefined
+      : readUnitRatio(record.traversedRatio, `${path}.traversedRatio`, invalidResult);
+  const modifiedRatio =
+    record.modifiedRatio === undefined
+      ? undefined
+      : readUnitRatio(record.modifiedRatio, `${path}.modifiedRatio`, invalidResult);
+  const frontierRatio =
+    record.frontierRatio === undefined
+      ? undefined
+      : readUnitRatio(record.frontierRatio, `${path}.frontierRatio`, invalidResult);
+  const hazardTags =
+    record.hazardTags === undefined
+      ? undefined
+      : readStringArray(
+          record.hazardTags,
+          `${path}.hazardTags`,
+          SPATIAL_FACTS_LIMITS.maxHazardTagsPerSummary,
+          invalidResult,
+        );
+  return deepFreeze({
+    partitionId: readNonEmptyString(record.partitionId, `${path}.partitionId`, invalidResult),
+    ...(bounds === undefined ? {} : { bounds }),
+    center: readPointCoords(record.center, `${path}.center`, invalidResult),
+    observedAt: readNonNegativeInteger(record.observedAt, `${path}.observedAt`, invalidResult),
+    ...(stale === undefined ? {} : { stale }),
+    ...(observedRatio === undefined ? {} : { observedRatio }),
+    ...(openCount === undefined ? {} : { openCount }),
+    ...(enclosedRatio === undefined ? {} : { enclosedRatio }),
+    ...(maxHorizontalSpan === undefined ? {} : { maxHorizontalSpan }),
+    ...(verticalClearanceRange === undefined ? {} : { verticalClearanceRange }),
+    ...(walkableCount === undefined ? {} : { walkableCount }),
+    ...(elevationRange === undefined ? {} : { elevationRange }),
+    ...(terrainRelief === undefined ? {} : { terrainRelief }),
+    ...(tags === undefined ? {} : { tags }),
+    ...(traversedRatio === undefined ? {} : { traversedRatio }),
+    ...(modifiedRatio === undefined ? {} : { modifiedRatio }),
+    ...(frontierRatio === undefined ? {} : { frontierRatio }),
+    ...(hazardTags === undefined ? {} : { hazardTags }),
+  });
+}
+
+export function parseSpatialReadPartitionSummariesResult(
+  value: unknown,
+  path = "result",
+  maxPartitions: number = SPATIAL_FACTS_LIMITS.maxPartitionsPerRead,
+): SpatialReadPartitionSummariesResult {
+  const record = readRecord(value, path, invalidResult);
+  assertKnownKeys(
+    record,
+    SPATIAL_READ_PARTITION_SUMMARIES_RESULT_KEYS,
+    path,
+    invalidResult,
+  );
+  const rawSummaries = readArray(record.summaries, `${path}.summaries`, invalidResult);
+  if (rawSummaries.length > maxPartitions) {
+    throw invalidResult(
+      `${path}.summaries`,
+      `must contain at most ${maxPartitions} summaries`,
+    );
+  }
+  const summaries = rawSummaries.map((entry, index) =>
+    parseSpatialPartitionSummary(entry, `${path}.summaries[${index}]`),
+  );
+  const totalPartitions =
+    record.totalPartitions === undefined
+      ? undefined
+      : readNonNegativeInteger(record.totalPartitions, `${path}.totalPartitions`, invalidResult);
+  if (totalPartitions !== undefined && totalPartitions < summaries.length) {
+    throw invalidResult(
+      `${path}.totalPartitions`,
+      "must be at least the number of returned summaries",
+    );
+  }
+  return deepFreeze({
+    summaries,
+    truncated: readBoolean(record.truncated, `${path}.truncated`, invalidResult),
+    ...(totalPartitions === undefined ? {} : { totalPartitions }),
     diagnostics: parseDiagnostics(record.diagnostics, `${path}.diagnostics`),
   });
 }
