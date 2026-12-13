@@ -2124,7 +2124,7 @@ export function createSessionService(
   };
   const live = new Map<string, LiveSession>();
   const ledgerReader = createWorldLedgerReader();
-  const macroRetrospectiveSessions = new Set<string>();
+  const macroRetrospectiveSessions = new Map<string, number>();
   const macroRetrospectiveDeferrals = new Map<
     string,
     () => boolean | Promise<boolean>
@@ -2987,13 +2987,31 @@ export function createSessionService(
       const sessionStores = { ...options.stores,
         [readCognitionObjectSnapshot]: () => worldLedger.readObjectSnapshot(latestOfflineBoundary(offlineIntervalsRef.current)),
       };
+      const isMacroRetrospectiveRunActive = (): boolean => {
+        if ((macroRetrospectiveSessions.get(record.sessionKey) ?? 0) <= 0) {
+          return false;
+        }
+        if (handle === undefined) {
+          return false;
+        }
+        const readActiveTrigger = handle.runtime.getActiveRunTrigger;
+        if (readActiveTrigger === undefined) {
+          return true;
+        }
+        const activeTrigger = readActiveTrigger(handle.sessionId);
+        return (
+          activeTrigger !== null &&
+          activeTrigger.type === "scheduled" &&
+          activeTrigger.reason === "macro_retrospective"
+        );
+      };
       const readWorkspaceRuntimeFacts = () => {
         const now = clock();
         const offline = offlineIntervalsRef.current;
         return { ...goalProgress.runtimeFacts(now, offline, pausedIntervalsRef.current), ...worldLedger.runtimeFacts(latestOfflineBoundary(offline)),
           ...(facts.resourceMetrics && { resourceMetrics: facts.resourceMetrics }),
           ...(affectController && { affectSummary: affectController.readOverviewSummary(now, offline, pausedIntervalsRef.current) }),
-          ...(macroRetrospectiveSessions.has(record.sessionKey) && { isMacroRetrospective: true }) };
+          ...(isMacroRetrospectiveRunActive() && { isMacroRetrospective: true }) };
       };
       const toolActivity = { seenInRun: false };
       const hazardTracker = createSessionHazardTracker();
@@ -3315,7 +3333,7 @@ export function createSessionService(
             .filter((signal): signal is ContextSignal => signal !== undefined),
         accessPolicy: createToolAccessPolicy({
           ...(reflexEnabled && { allowedTools: [...DEFAULT_ALLOWED_TOOLS, ...Object.values(REFLEX_TOOL_NAMES)] }),
-          isMacroRetrospectiveActive: () => macroRetrospectiveSessions.has(record.sessionKey),
+          isMacroRetrospectiveActive: isMacroRetrospectiveRunActive,
         }),
         onSignal: (signal) => {
           const signalNow = clock();
@@ -3436,7 +3454,7 @@ export function createSessionService(
               readReflexDesignJobs: (sessionId) =>
                 reflexDesignSubagent?.readJobs(sessionId) ?? [],
             }),
-        isMacroRetrospectiveActive: () => macroRetrospectiveSessions.has(record.sessionKey),
+        isMacroRetrospectiveActive: isMacroRetrospectiveRunActive,
         prompts: createCompositionPrompts(
           profile.persona,
           { ...(spec.actionThought && { actionThought: spec.actionThought }), ...(affectEnabled && { affect: spec.affect }) }
@@ -5165,11 +5183,17 @@ export function createSessionService(
     },
 
     async withMacroRetrospectiveGate(sessionKey, fn) {
-      macroRetrospectiveSessions.add(sessionKey);
+      const depth = (macroRetrospectiveSessions.get(sessionKey) ?? 0) + 1;
+      macroRetrospectiveSessions.set(sessionKey, depth);
       try {
         return await fn();
       } finally {
-        macroRetrospectiveSessions.delete(sessionKey);
+        const remaining = (macroRetrospectiveSessions.get(sessionKey) ?? 1) - 1;
+        if (remaining <= 0) {
+          macroRetrospectiveSessions.delete(sessionKey);
+        } else {
+          macroRetrospectiveSessions.set(sessionKey, remaining);
+        }
       }
     },
 

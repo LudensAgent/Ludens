@@ -909,6 +909,13 @@ export interface MindRuntimeInst {
   hasUrgentPendingEvents?(sessionId: SessionId): Promise<boolean>;
 
   /**
+   * Synchronously returns the trigger of the currently executing Run (scoped to
+   * `sessionId` when supplied), or `null` when no Run is active. Lock-free so
+   * per-Run access policies and observation sources never race queued callers.
+   */
+  getActiveRunTrigger?(sessionId?: SessionId): MindTrigger | null;
+
+  /**
    * Applies an operator's manual mode choice to the Session. The current Run
    * keeps its fixed mode; the next Run uses this one. A pending Agent/Event
    * request is acknowledged so an explicit operator choice takes precedence.

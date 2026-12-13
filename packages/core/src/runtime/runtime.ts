@@ -517,6 +517,7 @@ interface ActiveRun {
   sessionId: SessionId;
   turnId: TurnId;
   runId: RunId;
+  trigger: MindTrigger;
   startedAt: number;
   controller: AbortController;
   preemptController: AbortController;
@@ -6551,6 +6552,7 @@ export function createMindRuntimeInst(
           sessionId: input.sessionId,
           turnId: activeTurn.id,
           runId: activeRunRecord.id,
+          trigger: activeTurn.trigger,
           startedAt: clock(),
           controller,
           preemptController,
@@ -7587,6 +7589,16 @@ export function createMindRuntimeInst(
     return shutdownInFlight;
   };
 
+  const getActiveRunTrigger = (sessionId?: SessionId): MindTrigger | null => {
+    if (activeRun === null) {
+      return null;
+    }
+    if (sessionId !== undefined && activeRun.sessionId !== sessionId) {
+      return null;
+    }
+    return activeRun.trigger;
+  };
+
   return {
     createSession,
     restoreSession,
@@ -7595,6 +7607,7 @@ export function createMindRuntimeInst(
     processPendingEvents,
     getPendingEventCount,
     hasUrgentPendingEvents,
+    getActiveRunTrigger,
     interruptRun,
     setNextRunMode,
     deliverPendingNotices,
