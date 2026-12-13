@@ -92,6 +92,7 @@ test("stage guidance is stable and affect guidance follows the session switch", 
     assert.match(system, /retire outdated constraints with removeConstraintIds/i);
     assert.match(system, /one bounded horizon:'stage' at a time/i);
     assert.match(system, /concrete, meaningful outcome rather than repeatedly opening and closing brief/i);
+    assert.match(system, /distinct new goal or an explicit operator-requested task.*create a fresh bounded stage.*constraints.*rather than overwriting an older stalled stage/i);
     assert.match(system, /running executions notify you automatically on completion/i);
     assert.match(system, /end the turn or stage a follow-up with skill__queue_next/i);
     assert.match(system, /session__schedule_wakeup only when no execution is running/i);

@@ -290,7 +290,7 @@ describe("subgrade material rules", () => {
       { x: 1, y: 1, z: 0, expect: "crust" },
     ] });
     for (const [actual, matched, misplaced, action] of [
-      ["grit", 1, 1, undefined], ["empty", 0, 1, "place_or_set"], ["panel", 0, 2, "clear_then_place"],
+      ["grit", 1, 1, undefined], ["empty", 0, 1, "place_or_set"], ["panel", 0, 2, "clear"],
     ] as const) {
       const observed = [
         { x: 0, y: 0, z: 0, actual: "footing" },
@@ -298,8 +298,11 @@ describe("subgrade material rules", () => {
       ];
       const report = await call<ReturnType<typeof reconcileBlueprintData>>("reconcile", { observed });
       assert.partialDeepStrictEqual(report, { counts: { matched, misplaced },
-        misplaced: [{ x: action === "clear_then_place" ? 0 : 1 }] }, actual);
-      const { batch } = await call<{ batch: Array<Record<string, unknown>> }>("next_batch", { observed });
+        misplaced: [{ x: action === "clear" ? 0 : 1 }] }, actual);
+      const batchObserved = actual === "empty"
+        ? [{ x: 0, y: 0, z: 0, actual: "footing" }, { x: 0, y: 1, z: 0, actual }, { x: 1, y: 1, z: 0, actual: "fill" }]
+        : observed;
+      const { batch } = await call<{ batch: Array<Record<string, unknown>> }>("next_batch", { observed: batchObserved });
       const step = batch.find(({ x }) => x === 0);
       if (action === undefined) assert.equal(step, undefined, actual);
       else assert.partialDeepStrictEqual(step, { expect: "loam", role: "subgrade", action,
@@ -1488,7 +1491,7 @@ describe("blueprint__plan", () => {
       assert.deepEqual(result.deferredUnobservedPhases, deferred, label);
       assert.deepEqual(result.batch.map(({ action, x }) => ({ action, x })),
         served === "p2" ? [{ action: "place_or_set", x: 9 }]
-          : served === "p3" ? [{ action: "clear_then_place", x: 16 }] : [], label);
+          : served === "p3" ? [{ action: "clear", x: 16 }] : [], label);
       const progress = await store.getProgress?.(blueprintId);
       assert.equal(progress?.currentPhaseId, served, label);
       assert.equal(progress?.matchedCells, matched, label);
@@ -2602,10 +2605,10 @@ describe("blueprint__plan", () => {
     }
   });
 
-  it("chains from an earlier replacement only when its expected label provides support", async () => {
-    for (const [expect, actions] of [
-      ["panel", ["clear_then_place", "place_or_set"]],
-      ["cover", ["clear_then_place"]],
+  it("clears wrong-material cells in Stage 1 and chains Stage 2 placements only from supporting labels", async () => {
+    for (const [expect, placeActions] of [
+      ["panel", ["place_or_set", "place_or_set"]],
+      ["cover", ["place_or_set"]],
     ] as const) {
       const [tool] = createBlueprintTools({
         store: createInMemorySpatialBlueprintStore(), nonSupportingLabels: ["cover", "fixture"],
@@ -2616,7 +2619,7 @@ describe("blueprint__plan", () => {
       parseBody(await tool!.handler({
         operation: "define", blueprintId, title: "Replacement", cells: [replacement, missing],
       }, CTX));
-      const result = parseBody<{ batch: Array<{ action: string; chainedFromBatch?: boolean; support?: unknown }> }>(
+      const clearStage = parseBody<{ batchMode?: string; batch: Array<{ action: string }> }>(
         await tool!.handler({
           operation: "next_batch", blueprintId,
           actorEyePosition: { x: 0.5, y: 2.62, z: 0.5 },
@@ -2626,9 +2629,22 @@ describe("blueprint__plan", () => {
           ],
         }, CTX)
       );
-      assert.deepEqual(result.batch.map(({ action }) => action), actions, expect);
+      assert.equal(clearStage.batchMode, "clear", expect);
+      assert.deepEqual(clearStage.batch.map(({ action }) => action), ["clear"], expect);
+      const placeStage = parseBody<{ batchMode?: string; batch: Array<{ action: string; chainedFromBatch?: boolean; support?: unknown }> }>(
+        await tool!.handler({
+          operation: "next_batch", blueprintId,
+          actorEyePosition: { x: 0.5, y: 2.62, z: 0.5 },
+          observed: [
+            { ...replacement, actual: "empty" }, { ...missing, actual: "empty" },
+            { x: 4, y: 3, z: 0, actual: "beam" },
+          ],
+        }, CTX)
+      );
+      assert.equal(placeStage.batchMode, "place", expect);
+      assert.deepEqual(placeStage.batch.map(({ action }) => action), placeActions, expect);
       if (expect === "panel") {
-        assert.partialDeepStrictEqual(result.batch[1], { chainedFromBatch: true, support: { x: 3, y: 3, z: 0 } });
+        assert.partialDeepStrictEqual(placeStage.batch[1], { chainedFromBatch: true, support: { x: 3, y: 3, z: 0 } });
       }
     }
   });
@@ -2753,9 +2769,9 @@ describe("blueprint__plan", () => {
     const blueprintId = "surface";
     for (const [expect, actual, action, placement, targetExpect, inPlaceTransform] of [
       ["turf", "empty", "place_or_set", "soil", undefined, undefined],
-      ["turf", "gravel", "clear_then_place", "soil", undefined, undefined],
-      ["turf", "tilled_soil", "clear_then_place", "soil", undefined, undefined],
-      ["soil", "tilled_soil", "clear_then_place", "soil", undefined, undefined],
+      ["turf", "gravel", "clear", "soil", undefined, undefined],
+      ["turf", "tilled_soil", "clear", "soil", undefined, undefined],
+      ["soil", "tilled_soil", "clear", "soil", undefined, undefined],
       ["ore", "empty", "place_or_set", "ore", undefined, undefined],
       ["tilled_soil", "empty", "place_or_set", "soil", "tilled_soil", undefined],
       ["tilled_soil", "soil", "transform_in_place", "tilled_soil", undefined, true],
@@ -2816,8 +2832,8 @@ describe("blueprint__plan", () => {
         observed: [support, ...cells.map((cell, i) => ({ ...cell, actual: i === soilIndex ? "gravel" : expectedMaterials[i] ?? "empty" }))],
       });
       assert.partialDeepStrictEqual(wrongNonSource.batch[0], {
-        ...cells[soilIndex], expect: "soil", targetExpect: "tilled_soil", actual: "gravel", action: "clear_then_place",
-      }, `${label}: wrong non-source block uses placeWhenEmpty on clear_then_place`);
+        ...cells[soilIndex], expect: "soil", targetExpect: "tilled_soil", actual: "gravel", action: "clear",
+      }, `${label}: wrong non-source block clears in Stage 1 with placeWhenEmpty target`);
     }
   });
 
@@ -2851,8 +2867,8 @@ describe("blueprint__plan", () => {
       ["turf", "tilled_soil", true, ["transform_in_place", "place_or_set"]],
       ["fixture", "tilled_soil", true, ["transform_in_place", "place_or_set"]],
       ["soil", "cover", true, ["transform_in_place"]],
-      ["soil", "fluid", false, ["clear_then_place"]],
-      ["coarse_soil", "tilled_soil", false, ["clear_then_place", "place_or_set"]],
+      ["soil", "fluid", false, ["clear"]],
+      ["coarse_soil", "tilled_soil", false, ["clear"]],
     ] as const) {
       const label = `${actual} to ${expect}`;
       const blueprintId = "conversion";
@@ -2878,7 +2894,11 @@ describe("blueprint__plan", () => {
       if (actions.length === 2) {
         assert.partialDeepStrictEqual(batch[1], { ...missing, support: { x: 3, y: 3, z: 0 } }, label);
       }
-      assert.match(hint, /convert transform_in_place cells directly without clearing them to empty first/, label);
+      if (inPlace) {
+        assert.match(hint, /convert transform_in_place cells directly without clearing them to empty first/, label);
+      } else {
+        assert.match(hint, /Clear stage:/, label);
+      }
     }
   });
 
@@ -2897,7 +2917,7 @@ describe("blueprint__plan", () => {
         operation: "define", blueprintId, title: "Covered surface", cells: [overhead, surface],
       }, CTX));
       for (const [label, actorEyePosition, reachLimit, actual, expected] of [
-        ["both reachable", above, 4.2, "cover", [[71, "clear", true], [70, "transform_in_place", true]]],
+        ["both reachable", above, 4.2, "cover", [[71, "clear", true]]],
         ["only surface reachable", beside, 2.1, "cover", [[71, "clear", false]]],
         ["both out of reach", beside, 1, "cover", [[71, "clear", false]]],
         ["overhead already empty", above, 4.2, "empty", [[70, "transform_in_place", true]]],
@@ -2950,9 +2970,19 @@ describe("blueprint__plan", () => {
       );
       assert.equal(result.misplaced[0]?.actual, "cover", label);
       assert.deepEqual(result.constructionAnalysis.readyNow.map((cell) => cell.x), expected, label);
-      const batch = parseBody<{ batch: Array<{ x: number; action: string }>; needsVantageCount?: number }>(
+      const clearBatch = parseBody<{ batchMode?: string; batch: Array<{ x: number; action: string }> }>(
         await tool!.handler({ operation: "next_batch", ...args }, CTX)
       );
+      assert.equal(clearBatch.batchMode, "clear", label);
+      assert.deepEqual(clearBatch.batch.map(({ x, action }) => [x, action]), [[0, "clear"]], label);
+      const clearedArgs = {
+        ...args,
+        observed: args.observed.map((obs) => obs.x === 0 ? { ...obs, actual: "empty" } : obs),
+      };
+      const batch = parseBody<{ batchMode?: string; batch: Array<{ x: number; action: string }>; needsVantageCount?: number }>(
+        await tool!.handler({ operation: "next_batch", ...clearedArgs }, CTX)
+      );
+      assert.equal(batch.batchMode, "place", label);
       assert.deepEqual(batch.batch.filter((cell) => cell.action === "place_or_set").map((cell) => cell.x), expected, label);
       assert.equal(batch.needsVantageCount ?? 0, hint, label);
     }
@@ -2994,7 +3024,7 @@ describe("blueprint__plan", () => {
   it("uses the sightlines left by earlier cleanup steps", async (t) => {
     for (const [label, frontExpected, frontActual, actions, occluded] of [
       ["clearing the front exposes the rear", "empty", "temporary", ["clear", "clear"], false],
-      ["replacing a fixture blocks the rear", "panel", "fixture", ["clear_then_place"], true],
+      ["clearing a wrong-material fixture also exposes the rear", "panel", "fixture", ["clear", "clear"], false],
     ] as const) {
       await t.test(label, async () => {
         const [tool] = createBlueprintTools({
@@ -3042,11 +3072,11 @@ describe("blueprint__plan", () => {
     }, CTX));
     for (const [label, actorX, batch, vantages] of [
       ["adjacent wall blocks the only front face", 3.5, [], [
-        { x: -3, y: 1, z: 0, reachableTargets: 3, distanceFromActor: 6 },
-        { x: -1, y: 1, z: 0, reachableTargets: 2, distanceFromActor: 4 },
-        { x: -4, y: 1, z: 0, reachableTargets: 2, distanceFromActor: 7 },
+        { x: -1, y: 1, z: 0, reachableTargets: 1, distanceFromActor: 4 },
+        { x: -3, y: 1, z: 0, reachableTargets: 1, distanceFromActor: 6 },
+        { x: -4, y: 1, z: 0, reachableTargets: 1, distanceFromActor: 7 },
       ]],
-      ["opposite side has visible faces", -2.5, ["clear", "place_or_set"], undefined],
+      ["opposite side has visible faces", -2.5, ["clear"], undefined],
     ] as const) {
       const result = parseBody<{
         batch: Array<{ action: string }>;
@@ -3063,10 +3093,21 @@ describe("blueprint__plan", () => {
         actorEyePosition: { x: actorX, y: 2.62, z: 0.5 },
       }, CTX));
       assert.deepEqual(result.batch.map(({ action }) => action), batch, label);
-      assert.equal(result.needsVantageCount, batch.length === 0 ? 2 : undefined, label);
+      assert.equal(result.needsVantageCount, batch.length === 0 ? 1 : undefined, label);
       assert.equal(result.needsVantageSample?.[0]?.reason, batch.length === 0 ? "occluded" : undefined, label);
       assert.deepEqual(result.candidateVantages, vantages, label);
     }
+    const stage2 = parseBody<{ batchMode?: string; batch: Array<{ action: string }> }>(await tool.handler({
+      operation: "next_batch", blueprintId,
+      observed: [
+        { ...target, actual: "empty" }, wall,
+        { ...missing, actual: "empty" }, { x: 1, y: 2, z: -1, actual: "beam" }, ...stances,
+      ],
+      actorPosition: { x: -2.5, y: 1, z: 0.5 },
+      actorEyePosition: { x: -2.5, y: 2.62, z: 0.5 },
+    }, CTX));
+    assert.equal(stage2.batchMode, "place");
+    assert.deepEqual(stage2.batch.map(({ action }) => action), ["place_or_set"]);
   });
 
   it("distinguishes sealed cleanup cells from cleanup cells visible from another vantage", async (t) => {
@@ -3166,12 +3207,13 @@ describe("blueprint__plan", () => {
   });
 
   it("matches brute-force vantage counts and ordering for dense, sparse and boundary geometry", async (t) => {
-    for (const [label, width, offset, reach, hasActor, fringe] of [
-      ["dense occluded faces", 31, 0, 4.2, true, false],
-      ["sparse negative coordinates and tied stances", 3, -301, 4.2, false, false],
-      ["large coordinates and short reach", 5, 30_000_000, 1.75, true, false],
-      ["custom reach across distant columns", 7, -30_000_000, 12.75, false, false],
-      ["face just inside a fractional reach boundary", 1, 0, 13.4999, false, true],
+    for (const [label, width, offset, reach, hasActor, fringe, withObstructions] of [
+      ["dense occluded faces (Stage 1 removals)", 31, 0, 4.2, true, false, true],
+      ["dense occluded faces (Stage 2 placements)", 31, 0, 4.2, true, false, false],
+      ["sparse negative coordinates and tied stances", 3, -301, 4.2, false, false, true],
+      ["large coordinates and short reach", 5, 30_000_000, 1.75, true, false, true],
+      ["custom reach across distant columns", 7, -30_000_000, 12.75, false, false, true],
+      ["face just inside a fractional reach boundary", 1, 0, 13.4999, false, true, true],
     ] as const) await t.test(label, async () => {
       const targets = fringe ? [
         { x: 1, y: 2, z: 0, expect: "empty" }, { x: 14, y: 2, z: 0, expect: "empty" },
@@ -3189,8 +3231,10 @@ describe("blueprint__plan", () => {
           { x: x + 5_000, y: 0, z: offset, status: "observed", actual: "floor", empty: false }
         )) : []),
         { x: offset + 1, y: 2, z: offset, status: "observed", actual: "barrier", empty: false },
-        ...targets.filter((cell, i) => cell.expect === "empty" && i % 3 === 0)
-          .map((cell) => ({ ...cell, status: "observed", actual: "obstruction", empty: false })),
+        ...(withObstructions
+          ? targets.filter((cell, i) => cell.expect === "empty" && i % 3 === 0)
+              .map((cell) => ({ ...cell, status: "observed", actual: "obstruction", empty: false }))
+          : []),
       ];
       const key = (x: number, y: number, z: number) => [x, y, z].join(",");
       const observed = new Map(observations.map((cell) => [key(cell.x, cell.y, cell.z), cell]));
@@ -3200,7 +3244,17 @@ describe("blueprint__plan", () => {
         observed.get(key(x, y, z))?.empty && (designed.get(key(x, y, z)) ?? "empty") === "empty";
       const directions = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
       const actor = { x: offset - 100.5, y: 1, z: offset - 100.5 };
-      const remaining = targets.filter(({ x, y, z, expect }) => observed.get(key(x, y, z))?.actual !== expect);
+      const hasRemovals = targets.some(({ x, y, z, expect }) => {
+        const obs = observed.get(key(x, y, z));
+        return obs?.status === "observed" && !obs.empty && obs.actual !== expect;
+      });
+      // Stage 1B scopes vantages strictly to known removals; Stage 2 (no removals) considers all remaining targets.
+      const remaining = hasRemovals
+        ? targets.filter(({ x, y, z, expect }) => {
+            const obs = observed.get(key(x, y, z));
+            return obs?.status === "observed" && !obs.empty && obs.actual !== expect;
+          })
+        : targets.filter(({ x, y, z, expect }) => observed.get(key(x, y, z))?.actual !== expect);
       const extent = Math.max(4.2, reach);
       const h = Math.floor(extent + 0.5), low = Math.min(-3, Math.ceil(0.62 - extent)), high = Math.floor(1.62 + extent);
       const expected = [...observed.values()].flatMap(({ x, y, z }) => {
@@ -4836,7 +4890,8 @@ describe("blueprint__plan", () => {
       { x: 82, y: 67, z: -239, actual: "empty" },
       { x: 82, y: 67, z: -240, actual: "empty" },
     ];
-    const res = parseBody<{
+    const clearRes = parseBody<{
+      batchMode?: string;
       batch: Array<{ x: number; y: number; z: number; action: string }>;
     }>(
       await tool.handler(
@@ -4852,10 +4907,37 @@ describe("blueprint__plan", () => {
         CTX
       )
     );
+    assert.equal(clearRes.batchMode, "clear");
+    assert.deepEqual(
+      clearRes.batch.map((c) => `${c.action}@${c.x},${c.y},${c.z}`),
+      ["clear@84,67,-236"],
+      "Stage 1 clears misplaced cells without mixing placements"
+    );
+
+    const clearedObserved = observed.map((c) =>
+      c.x === 84 && c.y === 67 && c.z === -236 ? { ...c, actual: "empty" } : c
+    );
+    const res = parseBody<{
+      batchMode?: string;
+      batch: Array<{ x: number; y: number; z: number; action: string }>;
+    }>(
+      await tool.handler(
+        {
+          operation: "next_batch",
+          blueprintId: "wall-row",
+          observed: clearedObserved,
+          actorPosition: { x: 82.6, y: 67, z: -234.5 },
+          actorEyePosition: { x: 82.6, y: 68.62, z: -234.5 },
+          reachLimit: 7,
+          maxCells: 10,
+        },
+        CTX
+      )
+    );
+    assert.equal(res.batchMode, "place");
     assert.deepEqual(
       res.batch.map((c) => `${c.action}@${c.x},${c.y},${c.z}`),
       [
-        "clear@84,67,-236",
         "place_or_set@83,66,-238",
         "place_or_set@83,66,-237",
         "place_or_set@82,67,-240",
@@ -4863,7 +4945,7 @@ describe("blueprint__plan", () => {
         "place_or_set@82,67,-238",
         "place_or_set@82,67,-237",
       ],
-      "clear stays first; placements run y-ascending and farthest-to-nearest per layer"
+      "Stage 2 placements run y-ascending and farthest-to-nearest per layer"
     );
 
     // When maxCells caps the batch, select the nearest reachable cells first, then order them back-to-front.
@@ -5402,6 +5484,7 @@ describe("blueprint__plan", () => {
       const res = parseBody<{
         candidateVantages?: Array<{ y: number; reachableTargets: number }>;
         stepReachableVantage?: { x: number; y: number; z: number; reachableTargets: number };
+        hint: string;
       }>(await tool!.handler({
         operation: "next_batch", blueprintId: "elevated_vantages", observed,
         actorPosition: { x: 0.5, y: 70, z: 10.5 }, actorEyePosition: { x: 0.5, y: 71.62, z: 10.5 },
@@ -5409,6 +5492,7 @@ describe("blueprint__plan", () => {
       assert.equal(res.candidateVantages?.length, 3);
       assert.ok(res.candidateVantages!.every((v) => v.y === 74));
       assert.partialDeepStrictEqual(res.stepReachableVantage, { x: 9, y: 70, z: 10, reachableTargets: 1 });
+      assert.match(res.hint, /stepReachableVantage/);
     });
 
     await t.test("does not cap a horizontally enclosed lower-layer floor solid in the same phase", async () => {
@@ -5527,6 +5611,461 @@ describe("blueprint__plan", () => {
       );
       assert.equal(audit.degraded, true);
       assert.equal(audit.breachedSolidCount, 1);
+    });
+
+    await t.test("two-stage homogeneous next_batch separates Stage 1 pure clearing from Stage 2 strict layer-by-layer DAG placement", async (st) => {
+      await st.test("Stage 1 emits pure top-down near-to-far clear batches (mixing empty & wrong_material) without placements, unlocks occluded removals, and preserves maxCells truncation", async () => {
+        const store = createInMemorySpatialBlueprintStore();
+        const cells = [
+          { x: 0, y: 81, z: 1, expect: "empty" },
+          { x: 0, y: 80, z: 1, expect: "cobble" },
+          { x: 0, y: 80, z: 2, expect: "cobble" },
+          { x: 1, y: 80, z: 1, expect: "cobble" }, // missing placement ready right beside actor
+        ];
+        await store.save({
+          blueprintId: "stage1_pure_clear", revision: 1, status: "planned", title: "Stage 1 clear",
+          ...buildBlueprintMetadata(cells), cells, updatedAt: 1,
+        });
+        const [tool] = createBlueprintTools({ store });
+        // (0,81,1) is required-empty obstruction above (0,80,1); (0,80,1) & (0,80,2) are wrong_material soil;
+        // (1,80,1) is already empty and ready to place -> MUST NOT be mixed into Stage 1!
+        const observed = [
+          { x: 0, y: 79, z: 1, actual: "soil" },
+          { x: 0, y: 79, z: 2, actual: "soil" },
+          { x: 1, y: 79, z: 1, actual: "soil" },
+          { x: 0, y: 81, z: 1, actual: "temp_block" },
+          { x: 0, y: 80, z: 1, actual: "soil" },
+          { x: 0, y: 80, z: 2, actual: "soil" },
+          { x: 1, y: 80, z: 1, actual: "empty" },
+        ];
+        const stage1 = parseBody<{
+          batchMode?: string;
+          batch: Array<{ x: number; y: number; z: number; action: string }>;
+          clearFirst?: unknown;
+          hint: string;
+        }>(await tool!.handler({
+          operation: "next_batch", blueprintId: "stage1_pure_clear", observed,
+          actorPosition: { x: 0.5, y: 81, z: -0.5 }, actorEyePosition: { x: 0.5, y: 82.62, z: -0.5 },
+        }, CTX));
+        assert.equal(stage1.batchMode, "clear");
+        assert.equal(stage1.clearFirst, undefined);
+        assert.deepEqual(
+          stage1.batch.map(({ x, y, z, action }) => [x, y, z, action]),
+          [
+            [0, 81, 1, "clear"],
+            [0, 80, 1, "clear"],
+            [0, 80, 2, "clear"],
+          ],
+          "Stage 1 clears top-down, near-to-far and excludes ready placement (1,80,1)"
+        );
+        assert.match(stage1.hint, /Clear stage:.*Placements begin automatically once clearing finishes/);
+
+        // maxCells=1 truncation must NOT mark remaining reachable removals as occluded.
+        const truncated = parseBody<{
+          batchMode?: string;
+          batch: Array<{ y: number; z: number; action: string }>;
+          needsVantageCount?: number;
+        }>(await tool!.handler({
+          operation: "next_batch", blueprintId: "stage1_pure_clear", observed, maxCells: 1,
+          actorPosition: { x: 0.5, y: 81, z: -0.5 }, actorEyePosition: { x: 0.5, y: 82.62, z: -0.5 },
+        }, CTX));
+        assert.equal(truncated.batchMode, "clear");
+        assert.deepEqual(truncated.batch.map(({ y, z, action }) => [y, z, action]), [[81, 1, "clear"]]);
+        assert.equal(truncated.needsVantageCount, undefined);
+
+        // Once all removals are cleared, Stage 2 emits pure bottom-up, far-to-near placements.
+        const stage2Obs = observed.map((c) =>
+          c.y >= 80 ? { ...c, actual: "empty" } : c
+        );
+        const stage2 = parseBody<{
+          batchMode?: string;
+          batch: Array<{ x: number; y: number; z: number; action: string; face?: string }>;
+          hint: string;
+        }>(await tool!.handler({
+          operation: "next_batch", blueprintId: "stage1_pure_clear", observed: stage2Obs,
+          actorPosition: { x: 0.5, y: 81, z: -0.5 }, actorEyePosition: { x: 0.5, y: 82.62, z: -0.5 },
+        }, CTX));
+        assert.equal(stage2.batchMode, "place");
+        assert.deepEqual(
+          stage2.batch.map(({ x, y, z, action, face }) => [x, y, z, action, face]),
+          [
+            [0, 80, 2, "place_or_set", "up"],
+            [1, 80, 1, "place_or_set", "up"],
+            [0, 80, 1, "place_or_set", "up"],
+          ],
+          "Stage 2 places farthest-to-nearest with verified supports"
+        );
+        assert.match(stage2.hint, /Place stage:.*bottom-up, far-to-near/);
+      });
+
+      await st.test("Stage 1 hard gate keeps removal-only vantages when removals exist elsewhere and falls through to Stage 2 when all removals are sealed", async () => {
+        const cases = [
+          {
+            label: "unsealed distant removal keeps batchMode clear with removal-only vantage",
+            sealRemoval: false,
+            expectedMode: "clear",
+            expectedBatchActions: [] as readonly string[],
+            expectedVantages: [[10, 81, 12]],
+          },
+          {
+            label: "sealed removal falls through to Stage 2 placement immediately",
+            sealRemoval: true,
+            expectedMode: "place",
+            expectedBatchActions: ["place_or_set"],
+            expectedVantages: undefined,
+          },
+        ] as const;
+
+        for (const row of cases) {
+          const store = createInMemorySpatialBlueprintStore();
+          const cells = [
+            { x: 10, y: 80, z: 10, expect: "empty" }, // distant removal
+            { x: 0, y: 80, z: 2, expect: "cobble" }, // ready placement right in front of actor
+          ];
+          await store.save({
+            blueprintId: `stage1_gate_${row.sealRemoval}`, revision: 1, status: "planned", title: "Stage 1 gate",
+            ...buildBlueprintMetadata(cells), cells, updatedAt: 1,
+          });
+          const [tool] = createBlueprintTools({ store });
+          const observed = [
+            // Ready placement near actor at (0.5, 81, 0.5)
+            { x: 0, y: 79, z: 2, actual: "soil" },
+            { x: 0, y: 80, z: 2, actual: "empty" },
+            // Distant removal at (10,80,10) behind a wall from actor, with a valid stance at (10,81,12)
+            { x: 10, y: 80, z: 10, actual: "rubbish" },
+            { x: 9, y: 80, z: 10, actual: "stone" },
+            { x: 10, y: 79, z: 10, actual: "stone" },
+            { x: 10, y: 81, z: 10, actual: "stone" },
+            { x: 11, y: 80, z: 10, actual: "stone" },
+            { x: 10, y: 80, z: 9, actual: "stone" },
+            ...(row.sealRemoval ? [{ x: 10, y: 80, z: 11, actual: "stone" }] : [{ x: 10, y: 80, z: 11, actual: "empty" }]),
+            // Stance near distant removal (cannot reach (0,80,2))
+            { x: 10, y: 80, z: 12, actual: "stone" },
+            { x: 10, y: 81, z: 12, actual: "empty" },
+            { x: 10, y: 82, z: 12, actual: "empty" },
+          ];
+          const res = parseBody<{
+            batchMode?: string;
+            batch: Array<{ action: string }>;
+            candidateVantages?: Array<{ x: number; y: number; z: number }>;
+          }>(await tool!.handler({
+            operation: "next_batch", blueprintId: `stage1_gate_${row.sealRemoval}`, observed,
+            actorPosition: { x: 0.5, y: 81, z: 0.5 }, actorEyePosition: { x: 0.5, y: 82.62, z: 0.5 },
+          }, CTX));
+          assert.equal(res.batchMode, row.expectedMode, row.label);
+          assert.deepEqual(res.batch.map(({ action }) => action), row.expectedBatchActions, row.label);
+          assert.deepEqual(
+            res.candidateVantages?.map(({ x, y, z }) => [x, y, z]),
+            row.expectedVantages,
+            row.label,
+          );
+        }
+      });
+
+      await st.test("Stage 2 strict phase-wide layer barrier defers y+1 even across >2 blocks, unlocks in same batch, releases on deadlock, and excludes below-eye pit vantage", async () => {
+        const cases = [
+          {
+            label: "defers nearby y=81 when lower y=80 has a vantage",
+            upperX: 1,
+            includeLowerVantage: true,
+            expectUpperScheduled: false,
+            expectCandidateVantages: true,
+          },
+          {
+            label: "strict phase-wide barrier also defers distant y=81 (>2 blocks away) until y=80 finishes",
+            upperX: 10,
+            includeLowerVantage: true,
+            expectUpperScheduled: false,
+            expectCandidateVantages: true,
+          },
+          {
+            label: "deadlock fail-safe releases y=81 when lower y=80 has no reachable vantage",
+            upperX: 1,
+            includeLowerVantage: false,
+            expectUpperScheduled: true,
+            expectCandidateVantages: false,
+          },
+        ] as const;
+
+        for (const row of cases) {
+          const store = createInMemorySpatialBlueprintStore();
+          const cells = [
+            { x: 1, y: 80, z: 2, expect: "cobble" },
+            { x: row.upperX, y: 81, z: 1, expect: "cobble" },
+          ];
+          await store.save({
+            blueprintId: `barrier_${row.upperX}_${row.includeLowerVantage}`, revision: 1, status: "planned", title: "Strict layer barrier",
+            ...buildBlueprintMetadata(cells), cells,
+            route: { phases: [{ phaseId: "p1", title: "Site", cells }] },
+            updatedAt: 1,
+          });
+          const [tool] = createBlueprintTools({ store });
+          const observed = [
+            { x: row.upperX, y: 80, z: 1, actual: "cobble" },
+            { x: row.upperX, y: 81, z: 1, actual: "empty" },
+            { x: 1, y: 79, z: 2, actual: "soil" },
+            { x: 1, y: 80, z: 2, actual: "empty" },
+            { x: 1, y: 81, z: 2, actual: "stone" },
+            ...(row.includeLowerVantage
+              ? [
+                  { x: 1, y: 80, z: 4, actual: "stone" },
+                  { x: 1, y: 81, z: 4, actual: "empty" },
+                  { x: 1, y: 82, z: 4, actual: "empty" },
+                  { x: 1, y: 80, z: 3, actual: "empty" },
+                ]
+              : []),
+          ];
+          const res = parseBody<{
+            batchMode?: string;
+            batch: Array<{ x: number; y: number; z: number }>;
+            candidateVantages?: Array<{ x: number; y: number; z: number }>;
+          }>(await tool!.handler({
+            operation: "next_batch", blueprintId: `barrier_${row.upperX}_${row.includeLowerVantage}`, observed,
+            actorPosition: { x: row.upperX + 0.5, y: 81, z: -0.5 },
+            actorEyePosition: { x: row.upperX + 0.5, y: 82.62, z: -0.5 },
+          }, CTX));
+          assert.equal(res.batchMode, "place", row.label);
+          assert.equal(
+            res.batch.some((c) => c.x === row.upperX && c.y === 81 && c.z === 1),
+            row.expectUpperScheduled,
+            row.label,
+          );
+          if (row.expectCandidateVantages) {
+            assert.ok((res.candidateVantages?.length ?? 0) > 0, `${row.label}: surfaces lower vantage`);
+          }
+        }
+
+        // Stage 2 placement vantage search excludes below-eye pit stance (eye.y < support top y).
+        const pitStore = createInMemorySpatialBlueprintStore();
+        const pitCells = [{ x: 10, y: 80, z: 10, expect: "cobble" }];
+        await pitStore.save({
+          blueprintId: "pit_vantage_stage2", revision: 1, status: "planned", title: "Stage 2 pit vantage",
+          ...buildBlueprintMetadata(pitCells), cells: pitCells, updatedAt: 1,
+        });
+        const [pitTool] = createBlueprintTools({ store: pitStore });
+        const pitObs = [
+          { x: 10, y: 79, z: 10, actual: "soil" },
+          { x: 10, y: 80, z: 10, actual: "empty" },
+          { x: 10, y: 77, z: 12, actual: "stone" },
+          { x: 10, y: 78, z: 12, actual: "empty" },
+          { x: 10, y: 79, z: 12, actual: "empty" },
+          { x: 10, y: 80, z: 12, actual: "stone" },
+          { x: 10, y: 81, z: 12, actual: "empty" },
+          { x: 10, y: 82, z: 12, actual: "empty" },
+        ];
+        const pitRes = parseBody<{ candidateVantages?: Array<{ x: number; y: number; z: number }> }>(
+          await pitTool!.handler({
+            operation: "next_batch", blueprintId: "pit_vantage_stage2", observed: pitObs,
+            actorPosition: { x: 0.5, y: 81, z: 10.5 }, actorEyePosition: { x: 0.5, y: 82.62, z: 10.5 },
+          }, CTX)
+        );
+        assert.deepEqual(pitRes.candidateVantages?.map(({ x, y, z }) => [x, y, z]), [[10, 81, 12]]);
+      });
+
+      await st.test("barrier-deferred upper cell unlocks in the same batch after its lower neighbor is placed, and stepReachableVantage hint is surfaced", async () => {
+        const store = createInMemorySpatialBlueprintStore();
+        const cells = [
+          { x: 2, y: 80, z: 1, expect: "cobble" },
+          { x: 1, y: 81, z: 1, expect: "cobble" },
+        ];
+        await store.save({
+          blueprintId: "barrier_same_batch_unlock", revision: 1, status: "planned", title: "Same-batch unlock",
+          ...buildBlueprintMetadata(cells), cells,
+          route: { phases: [{ phaseId: "p1", title: "Site", cells }] },
+          updatedAt: 1,
+        });
+        const [tool] = createBlueprintTools({ store });
+        const observed = [
+          { x: 2, y: 79, z: 1, actual: "soil" },
+          { x: 2, y: 80, z: 1, actual: "empty" },
+          { x: 1, y: 80, z: 1, actual: "cobble" },
+          { x: 1, y: 81, z: 1, actual: "empty" },
+        ];
+        const unlocked = parseBody<{ batchMode?: string; batch: Array<{ x: number; y: number }> }>(await tool!.handler({
+          operation: "next_batch", blueprintId: "barrier_same_batch_unlock", observed,
+          actorPosition: { x: 1.5, y: 81, z: 0.3 }, actorEyePosition: { x: 1.5, y: 82.62, z: 0.3 },
+        }, CTX));
+        assert.equal(unlocked.batchMode, "place");
+        assert.deepEqual(unlocked.batch.map(({ x, y }) => [x, y]), [[2, 80], [1, 81]]);
+
+        // Verify stepReachableVantage hint on occluded cleanup case (cleanupHint branch).
+        const clearCells = [
+          { x: 10, y: 77, z: 10, expect: "empty" },
+          { x: 11, y: 77, z: 10, expect: "empty" },
+          { x: 12, y: 77, z: 10, expect: "empty" },
+          { x: 10, y: 70, z: 10, expect: "empty" },
+        ];
+        await store.save({
+          blueprintId: "step_vantage_cleanup_hint", revision: 1, status: "planned", title: "Step vantage hint",
+          ...buildBlueprintMetadata(clearCells), cells: clearCells, updatedAt: 1,
+        });
+        const cleanupObs = [
+          ...[70, 71, 72, 73, 74, 75, 76, 77, 78].flatMap((y) =>
+            [9, 10, 11].map((z) => ({ x: 8, y, z, actual: "stone" }))
+          ),
+          { x: 10, y: 77, z: 10, actual: "rubbish" }, { x: 11, y: 77, z: 10, actual: "rubbish" },
+          { x: 12, y: 77, z: 10, actual: "rubbish" }, { x: 10, y: 70, z: 10, actual: "rubbish" },
+          ...[9, 10, 11].flatMap((x) => [
+            { x, y: 75, z: 11, actual: "stone" },
+            { x, y: 76, z: 11, actual: "empty" },
+            { x, y: 77, z: 11, actual: "empty" },
+          ]),
+          { x: 9, y: 69, z: 10, actual: "stone" },
+          { x: 9, y: 70, z: 10, actual: "empty" },
+          { x: 9, y: 71, z: 10, actual: "empty" },
+        ];
+        const hinted = parseBody<{
+          batchMode?: string;
+          batch: unknown[];
+          stepReachableVantage?: { y: number };
+          hint: string;
+        }>(await tool!.handler({
+          operation: "next_batch", blueprintId: "step_vantage_cleanup_hint", observed: cleanupObs,
+          actorPosition: { x: 7.5, y: 70, z: 10.5 }, actorEyePosition: { x: 7.5, y: 71.62, z: 10.5 },
+        }, CTX));
+        assert.equal(hinted.batchMode, "clear");
+        assert.equal(hinted.batch.length, 0);
+        assert.equal(hinted.stepReachableVantage?.y, 70);
+        assert.match(hinted.hint, /cleanup cell\(s\).*stepReachableVantage/);
+      });
+
+      await st.test("terrain-damage repair never clears intact matched blocks and jumps directly to Stage 2 fill for crater holes", async () => {
+        const store = createInMemorySpatialBlueprintStore();
+        const [tool] = createBlueprintTools({ store, clock: () => 1_000 });
+        const floor = [0, 1, 2, 3, 4].map((x) => ({ x, y: 70, z: 2, expect: "cobble" }));
+        const wall = [0, 1, 2, 3, 4].map((x) => ({ x, y: 71, z: 2, expect: "cobble" }));
+        const clearance = [{ x: 1, y: 71, z: 1, expect: "empty" }];
+        const cells = [...floor, ...wall, ...clearance];
+        parseBody(await tool!.handler({
+          operation: "define", blueprintId: "repair_safety", title: "Repair safety wall", cells,
+          route: { phases: [{ phaseId: "structure", title: "Structure", cells }] },
+        }, CTX));
+        const intactObs = [
+          ...[0, 1, 2, 3, 4].map((x) => ({ x, y: 69, z: 2, actual: "soil" })),
+          ...floor.map((c) => ({ ...c, actual: "cobble" })),
+          ...wall.map((c) => ({ ...c, actual: "cobble" })),
+          { x: 1, y: 71, z: 1, actual: "empty" },
+        ];
+        parseBody(await tool!.handler({ operation: "complete", blueprintId: "repair_safety", observed: intactObs }, CTX));
+
+        // Explosion blows 4 wall cells (1..4,71,2) into empty holes while 6 other solid blocks stay intact.
+        const damagedObs = intactObs.map((c) =>
+          c.y === 71 && c.z === 2 && c.x >= 1 ? { ...c, actual: "empty" } : c
+        );
+        const completedRecord = await store.get("repair_safety");
+        assert.ok(completedRecord);
+        const audit = auditBlueprintIntegrity(completedRecord, damagedObs.map((c) => ({
+          ...c, status: "observed" as const, empty: c.actual === "empty",
+        })), { clock: () => 2_000 });
+        assert.equal(audit.degraded, true);
+        assert.ok(audit.progress);
+        await store.save({ ...completedRecord, status: "in_progress", progress: { ...audit.progress, status: "in_progress" } });
+
+        const repair = parseBody<{
+          batchMode?: string;
+          batch: Array<{ x: number; y: number; z: number; action: string }>;
+        }>(await tool!.handler({
+          operation: "next_batch", blueprintId: "repair_safety", observed: damagedObs,
+          actorPosition: { x: 2.5, y: 71, z: 0.5 }, actorEyePosition: { x: 2.5, y: 72.62, z: 0.5 },
+        }, CTX));
+        assert.equal(repair.batchMode, "place", "crater holes skip Stage 1 and go straight to Stage 2 fill");
+        assert.deepEqual(
+          repair.batch.map(({ x, y, z, action }) => [x, y, z, action]),
+          [[4, 71, 2, "place_or_set"], [1, 71, 2, "place_or_set"], [3, 71, 2, "place_or_set"], [2, 71, 2, "place_or_set"]],
+          "only the 4 damaged holes are filled; none of the 6 intact blocks are ever cleared or touched"
+        );
+      });
+
+      await st.test("Stage 2 orders transform_in_place bottom-up far-to-near, deduplicates occluded barrier unlocks without maxCells starvation, and keeps clear batchMode on sealed-only removals", async () => {
+        // 1. Stage 2 transform_in_place ordering: bottom-up (y ASC), farthest-to-nearest (distance DESC).
+        const tStore = createInMemorySpatialBlueprintStore();
+        const [tTool] = createBlueprintTools({
+          store: tStore,
+          inPlaceTransformations: [{ from: ["soil"], to: "tilled_soil" }],
+        });
+        const tCells = [
+          { x: 0, y: 80, z: 1, expect: "tilled_soil" },
+          { x: 0, y: 80, z: 2, expect: "tilled_soil" },
+          { x: 1, y: 81, z: 1, expect: "tilled_soil" },
+        ];
+        parseBody(await tTool!.handler({ operation: "define", blueprintId: "transform_order", title: "Transform order", cells: tCells }, CTX));
+        const tRes = parseBody<{ batchMode?: string; batch: Array<{ y: number; z: number; action: string }> }>(
+          await tTool!.handler({
+            operation: "next_batch", blueprintId: "transform_order",
+            observed: tCells.map((c) => ({ ...c, actual: "soil" })),
+            actorPosition: { x: 0.5, y: 80, z: 0.3 }, actorEyePosition: { x: 0.5, y: 81.62, z: 0.3 },
+          }, CTX)
+        );
+        assert.equal(tRes.batchMode, "place");
+        assert.deepEqual(
+          tRes.batch.map(({ y, z, action }) => [y, z, action]),
+          [[80, 2, "transform_in_place"], [80, 1, "transform_in_place"], [81, 1, "transform_in_place"]],
+          "Stage 2 transform_in_place runs bottom-up and farthest-to-nearest"
+        );
+
+        // 2. Occluded barrier-unlocked cell under maxCells=3 must not duplicate needsVantageCount or starve later placeable cells.
+        const uStore = createInMemorySpatialBlueprintStore();
+        const uCells = [
+          { x: 0, y: 80, z: 2, expect: "cobble" }, // lower layer; placing it occludes (0,81,3)'s north-face support at (0,81,4)
+          { x: 0, y: 81, z: 3, expect: "cobble" }, // A: nearest y=81, becomes occluded after (0,80,2) is placed
+          { x: 2, y: 81, z: 3, expect: "cobble" }, // B: placeable y=81
+          { x: -2, y: 81, z: 3, expect: "cobble" }, // C: placeable y=81 (would be starved if A were retried)
+        ];
+        await uStore.save({
+          blueprintId: "unlock_no_dup_starve", revision: 1, status: "planned", title: "Unlock dedupe",
+          ...buildBlueprintMetadata(uCells), cells: uCells,
+          route: { phases: [{ phaseId: "p1", title: "Site", cells: uCells }] },
+          updatedAt: 1,
+        });
+        const [uTool] = createBlueprintTools({ store: uStore });
+        const uObs = [
+          { x: 0, y: 79, z: 2, actual: "soil" },
+          { x: 0, y: 80, z: 2, actual: "empty" },
+          { x: 0, y: 81, z: 3, actual: "empty" },
+          { x: 0, y: 81, z: 4, actual: "stone" },
+          { x: 2, y: 81, z: 3, actual: "empty" },
+          { x: 2, y: 81, z: 4, actual: "stone" },
+          { x: -2, y: 81, z: 3, actual: "empty" },
+          { x: -2, y: 81, z: 4, actual: "stone" },
+        ];
+        const uRes = parseBody<{
+          batchMode?: string;
+          batch: Array<{ x: number; y: number; z: number }>;
+          needsVantageCount?: number;
+        }>(await uTool!.handler({
+          operation: "next_batch", blueprintId: "unlock_no_dup_starve", observed: uObs,
+          actorPosition: { x: 0.5, y: 79, z: 0.5 }, actorEyePosition: { x: 0.5, y: 80.62, z: 0.5 },
+          reachLimit: 6, maxCells: 3,
+        }, CTX));
+        assert.equal(uRes.batchMode, "place");
+        assert.deepEqual(
+          uRes.batch.map(({ x, y, z }) => [x, y, z]),
+          [[0, 80, 2], [-2, 81, 3], [2, 81, 3]],
+          "all 3 placeable cells fill maxCells without starving C"
+        );
+        assert.equal(uRes.needsVantageCount, 1, "occluded unlocked cell A is recorded once, never duplicated");
+
+        // 3. Sealed-only removal with no Stage 2 targets keeps batchMode: "clear".
+        const sStore = createInMemorySpatialBlueprintStore();
+        const sCells = [{ x: 0, y: 80, z: 0, expect: "empty" }];
+        await sStore.save({
+          blueprintId: "sealed_clear_only", revision: 1, status: "planned", title: "Sealed clear",
+          ...buildBlueprintMetadata(sCells), cells: sCells, updatedAt: 1,
+        });
+        const [sTool] = createBlueprintTools({ store: sStore });
+        const sObs = [
+          { x: 0, y: 80, z: 0, actual: "rubbish" },
+          { x: 1, y: 80, z: 0, actual: "stone" }, { x: -1, y: 80, z: 0, actual: "stone" },
+          { x: 0, y: 81, z: 0, actual: "stone" }, { x: 0, y: 79, z: 0, actual: "stone" },
+          { x: 0, y: 80, z: 1, actual: "stone" }, { x: 0, y: 80, z: -1, actual: "stone" },
+        ];
+        const sRes = parseBody<{ batchMode?: string; batch: unknown[]; needsVantageCount?: number }>(
+          await sTool!.handler({ operation: "next_batch", blueprintId: "sealed_clear_only", observed: sObs }, CTX)
+        );
+        assert.equal(sRes.batchMode, "clear");
+        assert.equal(sRes.batch.length, 0);
+        assert.equal(sRes.needsVantageCount, 1);
+      });
     });
   });
 });
