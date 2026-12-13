@@ -218,6 +218,13 @@ export interface MindRuntimeContextStateWorkspaceOptions {
   ) => Partial<
     import("@ludensagent/core/context-state/workspace-overview.ts").WorkspaceRuntimeFacts
   > | undefined;
+
+  /**
+   * Optional best-effort hook invoked when durable anchors or findings are
+   * promoted to a project workspace, allowing composition layers to archive
+   * them into searchable long-term memory.
+   */
+  onPromoteToParent?: import("@ludensagent/core/context-state/workspace-tools.ts").WorkspaceToolsOptions["onPromoteToParent"];
 }
 
 /**

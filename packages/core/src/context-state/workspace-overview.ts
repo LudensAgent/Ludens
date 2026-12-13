@@ -384,6 +384,8 @@ export interface WorkspaceRuntimeFacts {
   readonly durableDepletionFacts?: readonly WorkspaceDurableDepletionEntry[];
   /** True during a single-turn scheduled macro retrospective run. */
   readonly isMacroRetrospective?: boolean;
+  /** Active run reasoning mode ("fast" tactical vs "deliberate" strategic). */
+  readonly reasoningMode?: "fast" | "deliberate";
   /** Concise factual container distribution for strategic-boundary overviews. */
   readonly storageSummaryFact?: string;
   /** Online milliseconds since this visit to the workspace was first observed. */
@@ -550,8 +552,24 @@ function prepareProjectAnchorLine(
   const overhead = prefix.length + "; ".length * (count - 1) + overflow.length;
   const perAnchor = Math.floor((maxChars - overhead) / count);
   const currentSpace = normalizeSpace(facts?.currentSpace);
+  const explicitSpaceKeys = new Set(
+    anchors.flatMap(({ location, space }) => {
+      const resolved = normalizeSpace(
+        space?.trim() || parseAnchorSpace(location, facts?.knownSpaces)
+      );
+      return resolved === undefined ? [] : [resolved.id];
+    })
+  );
+  const multiSpacePool = explicitSpaceKeys.size >= 2;
   const candidates = anchors.map(({ id, label, location, space, note }) => {
-    const tag = formatAnchorLocationTag(location, facts?.currentPosition, currentSpace, facts?.knownSpaces, space);
+    const rawTag = formatAnchorLocationTag(location, facts?.currentPosition, currentSpace, facts?.knownSpaces, space);
+    const tag =
+      multiSpacePool &&
+      currentSpace !== undefined &&
+      rawTag.anchorSpace === undefined &&
+      rawTag.text.length > 0
+        ? { ...rawTag, text: "" }
+        : rawTag;
     const shortNote = note ? truncateOverviewText(note, 48) : "";
     const delimiters = " [] @ ".length + (shortNote ? " ()".length : 0);
     const available = perAnchor - id.length - delimiters - tag.budgetChars;
@@ -563,24 +581,35 @@ function prepareProjectAnchorLine(
   });
   const recent = selectSpatiallyDiverseAnchors(candidates, count, "static");
   // Prefer matching anchors when an omitted qualified anchor can displace a default one
-  // in the observer's current space. Static anchor descriptions stay in the cached body for
+  // in the observer's current space, or when a foreign-space anchor would crowd out
+  // same-space/unscoped anchors. Static anchor descriptions stay in the cached body for
   // the active space (rebuilding only on rare space changes) while live tags stay in focus.
-  const variesBySpace = candidates.some(candidate =>
-    !recent.includes(candidate) &&
-    candidate.tag.staticSpace !== undefined &&
-    recent.some(shown =>
-      shown.tag.staticSpace?.id !== candidate.tag.staticSpace?.id || (candidate.tag.explicit && !shown.tag.explicit)
-    )
-  );
+  const variesBySpace =
+    candidates.some(candidate =>
+      !recent.includes(candidate) &&
+      candidate.tag.staticSpace !== undefined &&
+      recent.some(shown =>
+        shown.tag.staticSpace?.id !== candidate.tag.staticSpace?.id || (candidate.tag.explicit && !shown.tag.explicit)
+      )
+    ) ||
+    (currentSpace !== undefined &&
+      recent.some(shown => shown.tag.anchorSpace !== undefined && !sameSpace(shown.tag.anchorSpace, currentSpace)) &&
+      candidates.some(candidate => !recent.includes(candidate) && (
+        candidate.tag.anchorSpace === undefined || sameSpace(candidate.tag.anchorSpace, currentSpace)
+      )));
   let visible = recent;
   if (variesBySpace && currentSpace !== undefined) {
     const matching = candidates.filter(({ tag }) => tag.anchorSpace !== undefined && sameSpace(tag.anchorSpace, currentSpace));
-    const others = candidates.filter(candidate => !matching.includes(candidate));
+    const unscoped = candidates.filter(({ tag }) => tag.anchorSpace === undefined);
+    const foreign = candidates.filter(candidate => !matching.includes(candidate) && !unscoped.includes(candidate));
     const recentMatches = selectSpatiallyDiverseAnchors(matching, count, "resolved");
-    const remaining = count - recentMatches.length;
+    const afterMatches = count - recentMatches.length;
+    const recentUnscoped = selectSpatiallyDiverseAnchors(unscoped, afterMatches, "resolved");
+    const afterUnscoped = afterMatches - recentUnscoped.length;
     const selected = new Set([
       ...recentMatches,
-      ...selectSpatiallyDiverseAnchors(others, remaining, "resolved"),
+      ...recentUnscoped,
+      ...selectSpatiallyDiverseAnchors(foreign, afterUnscoped, "resolved"),
     ]);
     visible = candidates.filter(candidate => selected.has(candidate));
   }
@@ -760,7 +789,7 @@ function renderProjectHeader(
     parts.push({ bodyText, text: `\n- ${line}`, budgetChars, liveFocus: basis && line });
     introBudget += budgetChars;
   }
-  if (project.anchors?.length) {
+  if (project.anchors?.length && strategicBoundary) {
     // Reserve the constraint line and allow for anchor separators and line breaks.
     const anchorBudget = expandedConstraints || project.anchors.length > MAX_PROJECT_HEADER_ANCHORS
       ? budget - introBudget - (constraintLine ? constraintLine.length + 1 : 0)
@@ -1597,6 +1626,19 @@ function workingContextLines(
   let currentMethodLine: (typeof lines)[number] | undefined;
   const body = (text: string) => lines.push({ text, section: "body" });
   const completed = (text: string) => lines.push({ text, section: "completed" });
+  const checklist = workspace.checklist ?? [];
+  const checklistComplete = workspace.lifecycle === "open" && workspace.horizon !== "project" &&
+    checklist.length > 0 && checklist.every((item) => item.status === "done" || item.status === "dropped");
+  const allBlocked = checklist.some(item => item.status === "blocked") &&
+    checklist.every(item => item.status === "blocked" || item.status === "done" || item.status === "dropped");
+  const isRetrospective = runtimeFacts?.isMacroRetrospective === true;
+  const isFastTacticalStage =
+    runtimeFacts?.reasoningMode === "fast" &&
+    workspace.horizon === "stage" &&
+    workspace.lifecycle === "open" &&
+    !checklistComplete &&
+    !allBlocked &&
+    !isRetrospective;
   if (
     runtimeFacts?.parentProject !== undefined &&
     runtimeFacts.parentProject.workspaceId !== workspace.workspaceId
@@ -1606,16 +1648,20 @@ function workingContextLines(
       (workspace.switchKind !== undefined ||
         workspace.resumeWorkspaceId !== undefined);
     // Reserve room for the stage and keep the outer truncation marker out of project tag slots.
-    const expandedLedger = runtimeFacts.isMacroRetrospective === true;
+    const expandedLedger = isRetrospective;
     const headerMax = expandedLedger ? MAX_STRATEGIC_PROJECT_HEADER_CHARS : MAX_PROJECT_HEADER_CHARS;
     const headerBudget = Math.min(headerMax, Math.floor(limits.maxOverviewChars * 2 / 3), truncatedBudget);
     if (headerBudget > 0) {
-      // Keep the live expenditure ledger outside the cached parent header's budget.
-      let headerFacts = runtimeFacts;
-      if (layout === "split" && runtimeFacts.approachLedgerFact) {
+      // Keep the live expenditure ledger outside the cached parent header's budget,
+      // and omit the cross-stage macro ledger during routine fast tactical turns so
+      // historical project totals do not bias short in-progress stages.
+      let headerFacts = isFastTacticalStage
+        ? { ...runtimeFacts, approachLedgerFact: undefined }
+        : runtimeFacts;
+      if (layout === "split" && !isFastTacticalStage && runtimeFacts.approachLedgerFact) {
         const ledger = projectApproachLedgerLine(runtimeFacts.parentProject.workspaceId, runtimeFacts.approachLedgerFact, expandedLedger);
         if (ledger) focus(ledger);
-        headerFacts = { ...runtimeFacts, approachLedgerFact: undefined };
+        headerFacts = { ...headerFacts, approachLedgerFact: undefined };
       }
       const header = renderProjectHeader(runtimeFacts.parentProject, headerFacts, isPreemptiveSideStage, headerBudget,
         expandedLedger);
@@ -1652,12 +1698,6 @@ function workingContextLines(
       : undefined;
   const effectiveGoalKind = resolveEffectiveGoalKind(workspace, stageFacts);
   const isResupplyStage = effectiveGoalKind === "gathering" || effectiveGoalKind === "production";
-  const checklist = workspace.checklist ?? [];
-  const checklistComplete = workspace.lifecycle === "open" && workspace.horizon !== "project" &&
-    checklist.length > 0 && checklist.every((item) => item.status === "done" || item.status === "dropped");
-  const allBlocked = checklist.some(item => item.status === "blocked") &&
-    checklist.every(item => item.status === "blocked" || item.status === "done" || item.status === "dropped");
-  const isRetrospective = runtimeFacts?.isMacroRetrospective === true;
   const hasMetricStockout = (runtimeFacts?.sessionBurnRates ?? []).some(
     (entry) => entry.kind === "metric" && entry.consumed > 0 && entry.remainingCarried === 0
   );
@@ -1716,7 +1756,7 @@ function workingContextLines(
     (checklistComplete || isResupplyStage || effectiveGoalKind === "exploration" || isRetrospective || hasLowDurabilityGear)
   ) {
     const rework = runtimeFacts?.projectReworkFact;
-    if (rework && (checklistComplete || isResupplyStage || effectiveGoalKind === "exploration" || isRetrospective)) {
+    if (rework && !isFastTacticalStage && (checklistComplete || isResupplyStage || effectiveGoalKind === "exploration" || isRetrospective)) {
       const scopeParentId = workspace.horizon === "project" ? workspace.workspaceId : workspace.parentWorkspaceId;
       const line = projectReworkLine(runtimeFacts, scopeParentId);
       const render = checklistComplete || isRetrospective || rework.resupplyStagesSinceParentMilestone >= 3 ? focus : orientation;
@@ -1765,9 +1805,12 @@ function workingContextLines(
   }
   const moveTrigger = moveMs >= 30_000 || execs >= 3;
   const gatheringCommute = effectiveGoalKind === "gathering" && execs >= 1 && moveMs >= 10_000;
+  const showStageDuration = isFastTacticalStage
+    ? (stageOnlineMs ?? 0) >= 10 * 60_000 || (stageFacts?.runsSinceLastProgress ?? 0) >= 12
+    : (stageRuns ?? 0) >= 2 || (stageOnlineMs ?? 0) >= 60_000 || moveTrigger;
   if (
     workspace.lifecycle === "open" &&
-    ((stageRuns ?? 0) >= 2 || (stageOnlineMs ?? 0) >= 60_000 || moveTrigger)
+    showStageDuration
   ) {
     const duration = stageOnlineMs !== undefined && stageOnlineMs >= 60_000
       ? `~${Math.round(stageOnlineMs / 60_000)}min online`

@@ -430,6 +430,7 @@ interface ResolvedWorkspaceState extends WorkspaceLimitsConfig {
   readRuntimeFacts?: (
     sessionId: SessionId
   ) => Partial<WorkspaceRuntimeFacts> | undefined;
+  onPromoteToParent?: WorkspaceToolsOptions["onPromoteToParent"];
 }
 
 interface ProjectionRuntimeConfig {
@@ -460,6 +461,7 @@ interface WorkspaceRuntimeConfig extends WorkspaceLimitsConfig {
   readRuntimeFacts?: (
     sessionId: SessionId
   ) => Partial<WorkspaceRuntimeFacts> | undefined;
+  onPromoteToParent?: WorkspaceToolsOptions["onPromoteToParent"];
 }
 
 interface CompositionContext {
@@ -1036,15 +1038,33 @@ function resolveContextState(
         "contextState.workspace.readRuntimeFacts must be a function"
       );
     }
-    const runtimeFactsProp =
-      readRuntimeFacts === undefined
+    const onPromoteToParent = value.workspace.onPromoteToParent;
+    if (
+      onPromoteToParent !== undefined &&
+      typeof onPromoteToParent !== "function"
+    ) {
+      throw invalidConfiguration(
+        "contextState.workspace.onPromoteToParent must be a function"
+      );
+    }
+    const runtimeFactsProp = {
+      ...(readRuntimeFacts === undefined
         ? {}
         : {
             readRuntimeFacts:
               readRuntimeFacts as NonNullable<
                 ResolvedWorkspaceState["readRuntimeFacts"]
               >,
-          };
+          }),
+      ...(onPromoteToParent === undefined
+        ? {}
+        : {
+            onPromoteToParent:
+              onPromoteToParent as NonNullable<
+                ResolvedWorkspaceState["onPromoteToParent"]
+              >,
+          }),
+    };
     if (value.workspace.store !== undefined) {
       assertMethods(value.workspace.store, "contextState.workspace.store", [
         "create",
@@ -2008,6 +2028,9 @@ async function createSessionComposition(
         store,
         limits: context.workspace.limits,
         currentFacts: (call) => workspace?.currentFacts?.(call),
+        ...(context.workspace.onPromoteToParent === undefined
+          ? {}
+          : { onPromoteToParent: context.workspace.onPromoteToParent }),
       })) {
         tools.register(tool);
       }
@@ -4219,6 +4242,12 @@ export function createMindRuntimeInst(
                 readRuntimeFacts:
                   resolvedContextState.workspace.readRuntimeFacts,
               }),
+          ...(resolvedContextState.workspace.onPromoteToParent === undefined
+            ? {}
+            : {
+                onPromoteToParent:
+                  resolvedContextState.workspace.onPromoteToParent,
+              }),
         };
 
   const compositionContext: CompositionContext = {
@@ -6224,8 +6253,9 @@ export function createMindRuntimeInst(
               parentProject === undefined &&
               suspendedStages.length === 0 &&
               extraFacts === undefined
-                ? undefined
+                ? { reasoningMode: mode }
                 : {
+                    reasoningMode: mode,
                     ...extraFacts,
                     ...latestWorkspaceRuntimeFacts,
                     ...(parentProject === undefined ? {} : { parentProject }),

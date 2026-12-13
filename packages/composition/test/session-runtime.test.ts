@@ -7137,4 +7137,107 @@ describe("createSessionRuntime", () => {
       );
     }
   });
+
+  it("suppresses dormant active blueprints from the volatile tail unless construction or stage references apply", async () => {
+    await withRuntime(async (input) => {
+      let now = 100_000;
+      const cells = [{ x: 1, y: 0, z: 1, expect: "panel" }];
+      const blueprints = createDirectorySpatialBlueprintStore(
+        join(input.stores.dataDir, "profiles", input.profileId, "cognitive", input.partition, "blueprints"),
+      );
+      await blueprints.save({
+        blueprintId: "old_farm",
+        title: "Old farm",
+        revision: 1,
+        status: "in_progress",
+        cells,
+        ...buildBlueprintMetadata(cells),
+        updatedAt: now,
+      });
+      const workspaceStore = createWorkingContextStore({
+        persistence: createInMemoryWorkingContextPersistence(),
+        clock: () => now,
+      });
+      let lastPrompt = "";
+      const handle = await createSessionRuntime({
+        ...input,
+        clock: () => now,
+        lease: { ttlMs: 10 * 3_600_000 },
+        contextState: { enabled: true, workspace: { store: workspaceStore } },
+        profiles: {
+          ...input.profiles,
+          fast: {
+            ...input.profiles.fast,
+            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 64_000, maxOutputTokens: 2_048 } },
+          },
+        },
+        model: {
+          id: "dormant-bp-model",
+          async generate(request) {
+            lastPrompt = request.messages.filter((m) => m.role === "user").map((m) => m.content ?? "").join("\n");
+            return { finishReason: "stop", content: "ok", metadata: { providerId: "fake", model: request.model } };
+          },
+        },
+      });
+      try {
+        const exploreStage = await workspaceStore.create({
+          sessionId: handle.sessionId,
+          horizon: "stage",
+          goalKind: "exploration",
+          summary: "Scout northern ridge",
+        });
+
+        const cases = [
+          {
+            label: "freshly updated blueprint stays visible on exploration stage",
+            advanceMs: 5 * 60_000,
+            updateStage: undefined,
+            expectVisible: true,
+          },
+          {
+            label: "dormant >30m blueprint is suppressed on unrelated exploration stage",
+            advanceMs: 31 * 60_000,
+            updateStage: undefined,
+            expectVisible: false,
+          },
+          {
+            label: "dormant blueprint reappears when active stage explicitly mentions its blueprintId",
+            advanceMs: 0,
+            updateStage: { summary: "Check old_farm layout before expanding" },
+            expectVisible: true,
+          },
+          {
+            label: "dormant blueprint reappears when active stage switches to construction goalKind",
+            advanceMs: 0,
+            updateStage: { summary: "Resume building", goalKind: "construction" as const },
+            expectVisible: true,
+          },
+        ] as const;
+
+        let stageRev = exploreStage.revision;
+        for (const row of cases) {
+          now += row.advanceMs;
+          if (row.updateStage !== undefined) {
+            const updated = await workspaceStore.update({
+              sessionId: handle.sessionId,
+              workspaceId: exploreStage.workspaceId,
+              expectedRevision: stageRev,
+              operationId: `upd-${stageRev}`,
+              ...row.updateStage,
+            });
+            stageRev = updated.revision;
+          }
+          const res = await handle.runtime.run({ trigger: { type: "user_input", content: row.label } });
+          assert.equal(res.status, "completed", `${row.label}: ${res.endReason}`);
+          assert.equal(
+            lastPrompt.includes("[signal:blueprint:active]") && lastPrompt.includes("old_farm"),
+            row.expectVisible,
+            row.label,
+          );
+        }
+      } finally {
+        await handle.close();
+      }
+    });
+  });
 });

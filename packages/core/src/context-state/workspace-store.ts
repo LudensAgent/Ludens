@@ -2725,7 +2725,10 @@ export function createWorkingContextStore(
     return mutateWorkspace(input, async (draft, now) => {
       const { workspace } = draft;
       if (workspace.horizon !== "project" && (input.setApproach !== undefined || input.reaffirmApproach !== undefined)) {
-        throw invalidRequest(PROJECT_APPROACH_ONLY);
+        const hint = workspace.parentWorkspaceId === undefined
+          ? ""
+          : ` (target parentWorkspaceId "${workspace.parentWorkspaceId}")`;
+        throw invalidRequest(`${PROJECT_APPROACH_ONLY}${hint}`);
       }
       if (input.reaffirmApproach !== undefined && typeof input.reaffirmApproach !== "boolean") {
         throw invalidRequest("reaffirmApproach must be a boolean");
@@ -3136,6 +3139,14 @@ export function createWorkingContextStore(
           delete workspace.detour.resumeAnchorId;
         }
       }
+      if (
+        workspace.horizon === "project" &&
+        input.addAnchors !== undefined &&
+        workspace.anchors !== undefined &&
+        workspace.anchors.length > MAX_ANCHORS
+      ) {
+        workspace.anchors = workspace.anchors.slice(-MAX_ANCHORS);
+      }
       if (input.clearDetour === true) {
         delete workspace.detour;
       }
@@ -3199,6 +3210,13 @@ export function createWorkingContextStore(
         }
         const removeSet = new Set(removeFindingIds);
         workspace.findings = workspace.findings.filter(({ id }) => !removeSet.has(id));
+      }
+      if (
+        workspace.horizon === "project" &&
+        input.addFindings !== undefined &&
+        workspace.findings.length > limits.maxFindings
+      ) {
+        workspace.findings = workspace.findings.slice(-limits.maxFindings);
       }
       if (input.addConstraints !== undefined) {
         if (!Array.isArray(input.addConstraints)) {

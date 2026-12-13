@@ -545,8 +545,8 @@ test("project headers prefer the four most recent anchors in the observed space 
   for (const [label, input, currentSpace, expected, overflow, knownSpaces] of [
     ["five matches", locations, "ns:alpha", ["a3", "a4", "a5", "a7"], " (+6 more)"],
     ["one conflicting namespace", locations, "survey:alpha", ["a1", "a4", "a5", "a7"], " (+6 more)"],
-    ["two matches interleaved with recent others", locations, "THE-BETA", ["a2", "a8", "a9", "a10"], " (+6 more)"],
-    ["no matches", locations, "delta", ["a7", "a8", "a9", "a10"], " (+6 more)"],
+    ["two matches interleaved with recent others", locations, "THE-BETA", ["a2", "a6", "a9", "a10"], " (+6 more)"],
+    ["no matches", locations, "delta", ["a6", "a8", "a9", "a10"], " (+6 more)"],
     ["no observed space", locations, undefined, ["a7", "a8", "a9", "a10"], " (+6 more)"],
     ["catalog excludes implicit spaces", locations, "alpha", ["a7", "a8", "a9", "a10"], " (+6 more)", []],
     ["explicit space outranks same-name landmarks", ["upper: 1,2,3", ...Array(4).fill("upper @ 1,2,3") as string[]],
@@ -557,9 +557,9 @@ test("project headers prefer the four most recent anchors in the observed space 
   ] as const) {
     const anchors = input.map((location, i) => ({ id: `a${i + 1}`, label: "Marker", location, createdAt: i }));
     const parentProject = workspaceOf({ workspaceId: "project", horizon: "project", anchors });
-    const facts = { parentProject, currentSpace, knownSpaces };
+    const facts = { parentProject, currentSpace, knownSpaces, isMacroRetrospective: true };
     const split = renderWorkingContextSplit(stage, undefined, facts);
-    const idle = mergeNoActiveWorkspaceFocus({}, undefined, facts);
+    const idle = mergeNoActiveWorkspaceFocus({}, undefined, { parentProject, currentSpace, knownSpaces });
     for (const view of [renderWorkingContextOverview(stage, undefined, facts),
       [split.body, split.activeFocus].join("\n"), [idle.stateBody, idle.stateSummary].join("\n")]) {
       const line = view.split("\n").find(row => row.includes("Project anchors:") && row.includes("[Marker]"));
@@ -653,9 +653,9 @@ test("project headers deduplicate spatially clustered same-space anchors while p
   ] as const) {
     const anchors = input.map((location, i) => ({ id: `a${i + 1}`, label: "Marker", location, createdAt: i }));
     const parentProject = workspaceOf({ workspaceId: "project", horizon: "project", anchors });
-    const facts = { parentProject, currentSpace };
+    const facts = { parentProject, currentSpace, isMacroRetrospective: true };
     const split = renderWorkingContextSplit(stage, undefined, facts);
-    const idle = mergeNoActiveWorkspaceFocus({}, undefined, facts);
+    const idle = mergeNoActiveWorkspaceFocus({}, undefined, { parentProject, currentSpace });
     for (const view of [
       renderWorkingContextOverview(stage, undefined, facts),
       [split.body, split.activeFocus].join("\n"),
@@ -747,14 +747,19 @@ test("keeps early operator constraints and recent hazards visible in a bounded p
       })),
       findings: [],
     });
-    const overview = renderWorkingContextOverview(stage, undefined, { parentProject });
+    const overview = renderWorkingContextOverview(stage, undefined, { parentProject, isMacroRetrospective: true });
     const headerLength = overview.indexOf("\nWorkspace ws_1 ");
-    assert.ok(headerLength > 0 && headerLength <= budget, `${label}: ${headerLength} characters`);
+    assert.ok(headerLength > 0 && headerLength <= Math.max(budget, 1_800), `${label}: ${headerLength} characters`);
     const headerLines = overview.slice(0, headerLength).split("\n");
     const anchorsIndex = headerLines.findIndex(line => line.startsWith("- Project anchors:"));
     assert.notEqual(anchorsIndex, -1, label);
     if (input.length > 3) assert.match(headerLines[anchorsIndex], / \(\+2 more\)$/, label);
     assert.equal(headerLines[anchorsIndex + 1], `- Project guardrails (editable): ${expected}`, label);
+    const activeOverview = renderWorkingContextOverview(stage, undefined, { parentProject });
+    const activeHeaderLength = activeOverview.indexOf("\nWorkspace ws_1 ");
+    assert.ok(activeHeaderLength > 0 && activeHeaderLength <= budget, `${label} active: ${activeHeaderLength} characters`);
+    assert.doesNotMatch(activeOverview.slice(0, activeHeaderLength), /- Project anchors:/, label);
+    assert.ok(activeOverview.slice(0, activeHeaderLength).includes(`- Project guardrails (editable): ${expected}`), label);
   }
 });
 
@@ -1301,12 +1306,12 @@ test("stage and project anchors show distances only within comparable spaces", (
     const anchor = { id: "a1", label: "gate", location, note: "survey", createdAt: 1 };
     const stage = workspaceOf({ horizon: "stage", anchors: [anchor] });
     const parentProject = workspaceOf({ workspaceId: "ws_project", horizon: "project", anchors: [anchor] });
-    const runtime = { parentProject, ...facts };
+    const runtime = { parentProject, isMacroRetrospective: true, ...facts };
     const lines = renderWorkingContextOverview(stage, undefined, runtime).split("\n");
     const projectLine = `- Project anchors: a1 [gate] @ ${location}${tag} (survey)`;
     assert.ok(lines.includes(projectLine), label);
     assert.ok(lines.includes(`- a1 [gate]: ${location}${tag} — survey`), label);
-    const merged = mergeNoActiveWorkspaceFocus({}, undefined, runtime);
+    const merged = mergeNoActiveWorkspaceFocus({}, undefined, { parentProject, ...facts });
     assert.ok(merged.stateBody?.split("\n").includes(`- Project anchors: a1 [gate] @ ${location} (survey)`), label);
     assert.equal(merged.stateSummary?.split("\n").find(line => line.startsWith("Project anchors:")),
       tag ? `Project anchors: a1${tag}` : undefined, label);
@@ -1395,7 +1400,7 @@ test("the four newest same-space project anchors stay in the cached body across 
   });
   const stage = workspaceOf({ horizon: "stage" });
   const expected = "- Project anchors: a3 [crossing] @ upper @ 3,0,0; a4 [ridge] @ upper @ 4,0,0; a5 [gateway] @ upper @ 5,0,0; a6 [trunk] @ upper @ 6,0,0 (+3 more)";
-  const reference = renderWorkingContextSplit(stage, undefined, { parentProject }).body;
+  const reference = renderWorkingContextSplit(stage, undefined, { parentProject, isMacroRetrospective: true }).body;
   for (const [label, observer, tag] of [
     ["unknown position", {}, undefined],
     ["nearby", { currentPosition: [0, 0, 0], currentSpace: "upper" }, "a6 [~6m, dx=+6, dy=0, dz=0]"],
@@ -1403,11 +1408,11 @@ test("the four newest same-space project anchors stay in the cached body across 
     ["different space", { currentSpace: "lower" }, "a6 [space: upper]"],
     ["catalog excludes upper", { currentSpace: "lower", currentPosition: [0, 0, 0], knownSpaces: [] }, "a6 [~6m, dx=+6, dy=0, dz=0]"],
   ] as const) {
-    const facts = { parentProject, ...observer };
+    const facts = { parentProject, isMacroRetrospective: true, ...observer };
     const split = renderWorkingContextSplit(stage, undefined, facts);
     assert.equal(split.body, reference, label);
     assert.equal(split.body?.split("\n").find(line => line.startsWith("- Project anchors:")), expected, label);
-    const gap = mergeNoActiveWorkspaceFocus({}, undefined, facts);
+    const gap = mergeNoActiveWorkspaceFocus({}, undefined, { parentProject, ...observer });
     assert.ok(gap.stateBody?.split("\n").includes(expected), label);
     for (const focus of [split.activeFocus, gap.stateSummary]) {
       const anchors = focus?.split("\n").find(line => line.startsWith("Project anchors:"));
@@ -1460,8 +1465,8 @@ test("project anchor fields and later workspace lines retain the same budget acr
   ] as const) {
     const parentProject = { ...project, constraints: constraintNames.map(text => ({ id: text, text, evidenceRefs: [] })) };
     const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars };
-    const reference = renderWorkingContextOverview(stage, limits, { parentProject }).split("\n");
-    const staticBody = renderWorkingContextSplit(stage, limits, { parentProject }).body;
+    const reference = renderWorkingContextOverview(stage, limits, { parentProject, isMacroRetrospective: true }).split("\n");
+    const staticBody = renderWorkingContextSplit(stage, limits, { parentProject, isMacroRetrospective: true }).body;
     const anchorLine = reference.find(line => line.startsWith("- Project anchors:"));
     assert.ok(anchorLine, String(maxOverviewChars));
     assert.equal(reference.includes("Summary: Retained summary"), summaryFits, String(maxOverviewChars));
@@ -1473,7 +1478,7 @@ test("project anchor fields and later workspace lines retain the same budget acr
       ["catalog excludes long label", { knownSpaces: [], currentSpace: "upper", currentPosition: [2, 0, 1] }],
       ["catalog includes long label", { knownSpaces: [space], currentSpace: "lower" }],
     ] as const) {
-      const runtime = { parentProject, ...observer };
+      const runtime = { parentProject, isMacroRetrospective: true, ...observer };
       const overview = renderWorkingContextOverview(stage, limits, runtime);
       const lines = overview.split("\n");
       const context = `${maxOverviewChars} chars, ${label}`;
@@ -1497,7 +1502,7 @@ test("a tight overview keeps the project anchor intact when its tag would overla
   const header = "Long-horizon project p (rev 1, open): Map\n- Project anchors: a1 [Gate] @ survey:orbital_north_observation_deck @ 1,2,3...";
   const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 278 };
   for (const currentSpace of [undefined, space, "lower"]) {
-    const split = renderWorkingContextSplit(stage, limits, { parentProject, currentPosition: [0, 0, 0], currentSpace });
+    const split = renderWorkingContextSplit(stage, limits, { parentProject, isMacroRetrospective: true, currentPosition: [0, 0, 0], currentSpace });
     assert.equal(split.body, header, currentSpace ?? "unknown space");
     assert.match(split.activeFocus, /workspace overview truncated/);
   }
@@ -1587,12 +1592,12 @@ test("project reserve and anchor updates preserve both cached bodies under a tig
     anchors: [{ id: "gate", label: "Gate", location: "upper @ 0,3,4", createdAt: 1 }],
   });
   const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 650 };
-  const body = renderWorkingContextSplit(stage, limits, { parentProject }).body;
+  const body = renderWorkingContextSplit(stage, limits, { parentProject, isMacroRetrospective: true }).body;
   const mergedBody = mergeNoActiveWorkspaceFocus({}, limits, { parentProject }).stateBody;
   for (const [count, position, distance] of [[9, [0, 0, 0], "~5m, dx=0, dy=+3, dz=+4"], [10, [0, 3, 4], "~0m, dx=0, dy=0, dz=0"]] as const) {
-    const runtime = { parentProject, assetCounts: new Map([["part", count]]), currentSpace: "upper", currentPosition: position };
+    const runtime = { parentProject, isMacroRetrospective: true, assetCounts: new Map([["part", count]]), currentSpace: "upper", currentPosition: position };
     const split = renderWorkingContextSplit(stage, limits, runtime);
-    const merged = mergeNoActiveWorkspaceFocus({}, limits, runtime);
+    const merged = mergeNoActiveWorkspaceFocus({}, limits, { parentProject, assetCounts: new Map([["part", count]]), currentSpace: "upper", currentPosition: position });
     assert.equal(split.body, body, String(count));
     assert.equal(merged.stateBody, mergedBody, String(count));
     const reserve = `Project reserves (observed vs budget): parts ${count} carried / 5 [met] (reserve)`;
@@ -2884,7 +2889,7 @@ test("the cached workspace body and current method survive changing live facts a
     ["partial inventory in another space", { ...liveObservations, assetCounts: undefined,
       partialAssetCounts: new Map([["probe", 3]]), verifiedStorageAssetCounts: new Map([["probe", 1]]),
       carriedDurability: undefined, partialCarriedDurability: observations.carriedDurability, currentSpace: "lower",
-    }, "a1 [space: upper]", true],
+    }, "probe >=3 carried (partial) + 1 stored", true],
   ] as const) {
     const runtime = { ...continuity, ...facts };
     const { body, activeFocus } = renderWorkingContextSplit(stage, undefined, runtime);
@@ -3015,17 +3020,17 @@ test("changing live distance preserves the workspace body across moves while goa
     workspaceId: "ws_proj", horizon: "project",
     anchors: [{ id: "anc_1", label: "gate", location: "(4, 0, 0)", note: "route entry", createdAt: 1 }],
   });
-  const first = mergeWorkingContextFocus({}, ws, undefined, { parentProject, currentPosition: [1, 0, 0] });
-  const next = mergeWorkingContextFocus({}, ws, undefined, { parentProject, currentPosition: [12, 0, 0] });
+  const first = mergeWorkingContextFocus({}, ws, undefined, { parentProject, isMacroRetrospective: true, currentPosition: [1, 0, 0] });
+  const next = mergeWorkingContextFocus({}, ws, undefined, { parentProject, isMacroRetrospective: true, currentPosition: [12, 0, 0] });
   assert.equal(next.stateBody, first.stateBody);
   assert.match(next.stateBody!, /- Project anchors: anc_1 \[gate\] @ \(4, 0, 0\) \(route entry\)/);
   assert.match(next.stateBody!, /- Project findings \(editable\): wf_1 \(extracted\) The area is flat/);
   assert.match(next.stateBody!, /- Project guardrails \(editable\): Stay within 10 blocks/);
   for (const maxOverviewChars of [700, 800, 900]) {
     const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars };
-    const body = renderWorkingContextSplit(ws, limits, { parentProject }).body;
+    const body = renderWorkingContextSplit(ws, limits, { parentProject, isMacroRetrospective: true }).body;
     for (const currentSpace of [undefined, "atlas:upper", "lower"]) {
-      const moved = renderWorkingContextSplit(ws, limits, { parentProject, currentSpace, currentPosition: [123456, 1, 1] });
+      const moved = renderWorkingContextSplit(ws, limits, { parentProject, isMacroRetrospective: true, currentSpace, currentPosition: [123456, 1, 1] });
       assert.equal(moved.body, body, `moving near the ${maxOverviewChars}-character limit in ${currentSpace}`);
     }
   }
@@ -3816,4 +3821,168 @@ test("metric stockout and macro retrospectives surface consumption rate, recurri
       assert.match(activeFocus, row.expectRecentPattern, row.label);
     }
   }
+});
+
+test("fast tactical turns decouple cross-stage approach ledger, rework, and early duration pressure", () => {
+  const parentProject = workspaceOf({
+    workspaceId: "ws_proj",
+    horizon: "project",
+    goal: "Complete long-horizon mission",
+    approach: { id: "app_1", summary: "Build sustainable reserves first", declaredAt: 1 },
+  });
+  const baseStage = workspaceOf({
+    workspaceId: "ws_stage",
+    horizon: "stage",
+    goalKind: "construction",
+    parentWorkspaceId: "ws_proj",
+    goal: "Build 9x9 irrigated plot",
+    checklist: [{ id: "chk_1", text: "Level and edge site", status: "active", updatedAt: 1 }],
+  });
+  const ledgerFact = {
+    projectWorkspaceId: "ws_proj",
+    approachId: "app_1",
+    closedStagesWithoutMilestone: 33,
+    stagesSinceLastRetrospective: 8,
+    totalOnlineMs: 860 * 60_000,
+    reworkAndUpkeepOnlineMs: 471 * 60_000,
+    totalMovementOnlineMs: 120 * 60_000,
+    totalKnownCommuteM: 38_470,
+    detourCount: 2,
+    setbackCount: 43,
+    byGoalKind: {},
+    topLosses: [],
+  };
+  const reworkFact = {
+    resupplyStagesSinceParentMilestone: 4,
+    resupplyOnlineMs: 360_000,
+  };
+  const cases = [
+    {
+      label: "fast active construction stage (<10m, <12 stalled runs) suppresses macro ledger, rework, and duration",
+      workspace: baseStage,
+      facts: {
+        parentProject,
+        reasoningMode: "fast" as const,
+        approachLedgerFact: ledgerFact,
+        projectReworkFact: reworkFact,
+        stageWorkspaceId: "ws_stage",
+        stageOnlineMs: 8 * 60_000,
+        stageRuns: 16,
+        runsSinceLastProgress: 4,
+      },
+      expectLedger: false,
+      expectRework: false,
+      expectDuration: false,
+    },
+    {
+      label: "fast active stage >=10min surfaces stage duration but still suppresses cross-stage approach ledger",
+      workspace: baseStage,
+      facts: {
+        parentProject,
+        reasoningMode: "fast" as const,
+        approachLedgerFact: ledgerFact,
+        projectReworkFact: reworkFact,
+        stageWorkspaceId: "ws_stage",
+        stageOnlineMs: 12 * 60_000,
+        stageRuns: 20,
+        runsSinceLastProgress: 4,
+      },
+      expectLedger: false,
+      expectRework: false,
+      expectDuration: true,
+    },
+    {
+      label: "deliberate turn on active stage restores approach ledger and stage duration",
+      workspace: { ...baseStage, goalKind: "gathering" as const },
+      facts: {
+        parentProject,
+        reasoningMode: "deliberate" as const,
+        approachLedgerFact: ledgerFact,
+        projectReworkFact: reworkFact,
+        stageWorkspaceId: "ws_stage",
+        stageOnlineMs: 8 * 60_000,
+        stageRuns: 16,
+        runsSinceLastProgress: 4,
+      },
+      expectLedger: true,
+      expectRework: true,
+      expectDuration: true,
+    },
+    {
+      label: "fast turn with all checklist items completed restores macro ledger at stage boundary",
+      workspace: {
+        ...baseStage,
+        checklist: [{ id: "chk_1", text: "Level and edge site", status: "done" as const, updatedAt: 2 }],
+      } as WorkingContext,
+      facts: {
+        parentProject,
+        reasoningMode: "fast" as const,
+        approachLedgerFact: ledgerFact,
+        projectReworkFact: reworkFact,
+        stageWorkspaceId: "ws_stage",
+        stageOnlineMs: 8 * 60_000,
+        stageRuns: 16,
+      },
+      expectLedger: true,
+      expectRework: true,
+      expectDuration: true,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    const split = renderWorkingContextSplit(row.workspace, undefined, row.facts);
+    const combined = [split.body ?? "", split.activeFocus].join("\n");
+    assert.equal(combined.includes("Approach ledger"), row.expectLedger, `${row.label}: ledger`);
+    assert.equal(combined.includes("Project rework fact:"), row.expectRework, `${row.label}: rework`);
+    assert.equal(combined.includes("Stage duration fact:"), row.expectDuration, `${row.label}: duration`);
+  }
+});
+
+test("project anchors stay out of active stages, deprioritize foreign spaces, and omit bogus cross-space distances", () => {
+  const parentProject = workspaceOf({
+    workspaceId: "ws_proj",
+    horizon: "project",
+    goal: "Multi-realm mission",
+    anchors: [
+      { id: "anc_1", label: "Base bench", location: "(91,81,45)", createdAt: 1 },
+      { id: "anc_5", label: "Swamp water", location: "(45,62,-1)", createdAt: 2 },
+      { id: "anc_12", label: "Deep stair", location: "(142,16,88)", createdAt: 3 },
+      { id: "anc_13", label: "North exit", location: "91,75,52", space: "overworld", createdAt: 4 },
+      { id: "anc_14", label: "Nether gatehouse", location: "(10,78,-12)", space: "the_nether", createdAt: 5 },
+      { id: "anc_15", label: "Old north frontier", location: "(10,82,-207)", space: "the_nether", createdAt: 6 },
+      { id: "anc_17", label: "Base torches", location: "(95,80,46)", createdAt: 7 },
+    ],
+  });
+  const stage = workspaceOf({ horizon: "stage", parentWorkspaceId: "ws_proj", goal: "Build farm" });
+
+  const activeSplit = renderWorkingContextSplit(stage, undefined, {
+    parentProject,
+    currentSpace: "overworld",
+    currentPosition: [91, 81, 45],
+  });
+  assert.doesNotMatch(activeSplit.body ?? "", /Project anchors:/);
+  assert.doesNotMatch(activeSplit.activeFocus, /Project anchors:/);
+
+  const overworldIdle = mergeNoActiveWorkspaceFocus({}, undefined, {
+    parentProject,
+    currentSpace: "overworld",
+    currentPosition: [91, 81, 45],
+  });
+  const owAnchorLine = overworldIdle.stateBody?.split("\n").find((l) => l.startsWith("- Project anchors:"));
+  assert.ok(owAnchorLine, overworldIdle.stateBody);
+  assert.ok(owAnchorLine.includes("anc_13"), "overworld anchor selected first");
+  assert.ok(!owAnchorLine.includes("anc_14") && !owAnchorLine.includes("anc_15"),
+    `foreign the_nether anchors must not displace unscoped overworld anchors: ${owAnchorLine}`);
+
+  const netherRetro = renderWorkingContextSplit(stage, undefined, {
+    parentProject,
+    isMacroRetrospective: true,
+    currentSpace: "the_nether",
+    currentPosition: [11, 78, -10],
+  });
+  const netherAnchorFocus = netherRetro.activeFocus.split("\n").find((l) => l.startsWith("Project anchors:"));
+  assert.ok(netherAnchorFocus, netherRetro.activeFocus);
+  assert.match(netherAnchorFocus, /anc_14 \[~2m/);
+  assert.doesNotMatch(netherAnchorFocus, /anc_17 \[~\d+m/,
+    `unscoped anchor must not fabricate a nether distance in a multi-space pool: ${netherAnchorFocus}`);
 });

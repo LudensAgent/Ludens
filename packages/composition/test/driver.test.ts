@@ -1022,12 +1022,22 @@ describe("Session Driver", () => {
       assert.match(tail, /<runtime_context>/);
       const summary = tail.match(/from macro_retrospective \(event[^\n]*\n([^\n]+)/)?.[1];
       assert.ok(summary);
-      const parsedSummary = JSON.parse(summary) as { readonly note?: string };
+      const parsedSummary = JSON.parse(summary) as {
+        readonly note?: string;
+        readonly parentProject?: { readonly workspaceId: string; readonly revision: number; readonly approachId?: string };
+      };
       assert.partialDeepStrictEqual(parsedSummary, {
         fact: "macro_retrospective", actionDispatchPausedForThisTurn: true, triggerReasons: ["expected_stages_exceeded"],
+        parentProject: { workspaceId: parent.workspaceId, revision: parent.revision, approachId: "app_1" },
         approachLedger: { projectWorkspaceId: parent.workspaceId, approachId: "app_1", targetMilestoneId: "ms_1",
           closedStagesWithoutMilestone: 3, totalOnlineMinutes: 0, reworkAndUpkeepMinutes: 0, knownCommuteMeters: 0, topLosses: [] },
       });
+      const lastReviewUserMsg = review.messages.filter((m) => m.role === "user").at(-1)?.content ?? "";
+      assert.match(
+        lastReviewUserMsg,
+        new RegExp(`\\[signal:session\\.macro-retrospective-gate\\][\\s\\S]*workspaceId=${parent.workspaceId}[\\s\\S]*revision=${parent.revision}`),
+        "volatile tail carries per-step macro retrospective gate with parent project target",
+      );
       assert.match(
         parsedSummary.note ?? "",
         /Explicitly audit persisted state:.*removeConstraintIds.*removeAnchorIds.*removeFindingIds.*context__agenda drop\/done.*memory__retire.*promoteToParent:true/,
@@ -1056,6 +1066,16 @@ describe("Session Driver", () => {
       fx.now.value += 3_000;
       await fx.driver.tick(key);
       assert.equal(fx.skillCalls.count, 1, "dispatch is available on the first follow-up");
+      const followupUserText = fx.requests
+        .at(-1)!
+        .messages.filter((m) => m.role === "user")
+        .map((m) => m.content ?? "")
+        .join("\n");
+      assert.doesNotMatch(
+        followupUserText,
+        /session\.macro-retrospective-gate/,
+        "macro retrospective volatile gate disappears on normal follow-up turn",
+      );
       for (const sinceReview of [1, 2]) {
         await finishStage(sinceReview === 1 ? active : await openStage());
         assert.equal(fx.service.peekMacroRetrospective?.(key), undefined, `cooldown after ${sinceReview} stages`);

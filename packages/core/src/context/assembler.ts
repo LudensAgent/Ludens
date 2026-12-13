@@ -362,6 +362,7 @@ function isVolatileAnchorExcluded({ id, origin, source, content }: ContextEntry)
     id === "signal:session.state-snapshot" ||
     id === "signal:session.last-run-handoff" ||
     id === "signal:session.in-flight-execution" ||
+    id === "signal:session.macro-retrospective-gate" ||
     id === "signal:session.repetition-facts" ||
     id === "signal:session.focus-alignment-facts" ||
     id === "signal:session:spatial-dwell" ||

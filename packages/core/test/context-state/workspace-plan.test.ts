@@ -738,9 +738,9 @@ test("stage switching enforces commitment gate, 3-suspended-stage cap, atomic pr
     switchWindowRuns: 20,
   };
   const overview = renderWorkingContextOverview(farmActive, undefined, facts);
-  const [projectLine, milestonesLine, anchorsLine, constraintsLine, findingsLine, stageLine] = overview.split("\n");
+  const [projectLine, milestonesLine, constraintsLine, findingsLine, stageLine] = overview.split("\n");
   assert.ok(projectLine?.startsWith(`Long-horizon project (background) ${project.workspaceId} `));
-  assert.equal(anchorsLine, "- Project anchors: anc_2 [B] @ (1, 2, 3); anc_3 [C] @ (1, 2, 3); anc_4 [D] @ (1, 2, 3); anc_5 [E] @ (1, 2, 3) (+1 more)");
+  assert.doesNotMatch(overview, /- Project anchors:/);
   assert.equal(constraintsLine, "- Project guardrails (editable): North [when: Surveying border; revisit: Map changes]; South [when: Surveying border; revisit: Map changes]; East [when: Surveying border; revisit: Map changes]; West [when: Surveying border; revisit: Map changes]");
   assert.match(findingsLine, /^- Project findings \(editable\): wf_[^ ]+ \(extracted\) Second; wf_[^ ]+ \(extracted\) Third$/);
   const before = renderWorkingContextSplit(farmActive, undefined, { ...facts, currentPosition: [1, 2, 3] });

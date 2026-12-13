@@ -1,3 +1,4 @@
+import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 import type { RegisteredTool, ToolCallContext } from "@ludensagent/core/tools/types.ts";
 import { workspaceCarriedNeeds, type WorkspaceRuntimeFacts } from "@ludensagent/core/context-state/workspace-overview.ts";
 import {
@@ -29,11 +30,21 @@ import { WorkingContextError } from "@ludensagent/core/context-state/workspace-e
 import { CONTEXT_STATE_TOOL_NAMES } from "@ludensagent/core/context-state/types.ts";
 import type { ToolPackageInput } from "@ludensagent/core/tool-packages/types.ts";
 
+export interface WorkspacePromoteArchiveEvent {
+  readonly sessionId: SessionId;
+  readonly stageWorkspaceId: string;
+  readonly parentWorkspaceId: string;
+  readonly anchors: readonly WorkingContextAnchorInput[];
+  readonly findings: readonly WorkingContextFindingInput[];
+}
+
 export interface WorkspaceToolsOptions {
   readonly store: WorkingContextStore;
   readonly limits: WorkingContextLimits;
   /** The same model call's resolved inventory, when available. */
   readonly currentFacts?: (context: ToolCallContext) => WorkspaceRuntimeFacts | undefined;
+  /** Best-effort archive hook when durable anchors or findings are promoted to a project workspace. */
+  readonly onPromoteToParent?: (event: WorkspacePromoteArchiveEvent) => Promise<void> | void;
 }
 
 function invalid(
@@ -47,9 +58,9 @@ function invalid(
   );
 }
 
-async function requireExpectedRevision(
+async function resolveExpectedRevision(
   store: WorkingContextStore,
-  sessionId: string,
+  sessionId: SessionId,
   workspaceId: string,
   args: Record<string, unknown>
 ): Promise<number> {
@@ -59,12 +70,9 @@ async function requireExpectedRevision(
   }
   const existing = await store.get(sessionId, workspaceId);
   if (existing !== null) {
-    throw invalid(
-      `expectedRevision is required (current revision for ${workspaceId} is ${existing.revision})`,
-      { workspaceId, currentRevision: existing.revision }
-    );
+    return existing.revision;
   }
-  throw invalid("expectedRevision is required");
+  throw new WorkingContextError("workspace_not_found", `workspace "${workspaceId}" not found`);
 }
 
 function requiredString(
@@ -410,7 +418,7 @@ function optionalNeeds(
  * If the closing write fails, the same call ID replays the parent update before retrying the stage.
  */
 async function reconcileCloseParent(
-  { store, limits }: WorkspaceToolsOptions,
+  { store, limits, onPromoteToParent }: WorkspaceToolsOptions,
   close: UpdateWorkingContextInput,
   args: Record<string, unknown>
 ): Promise<WorkingContext | undefined> {
@@ -476,7 +484,7 @@ async function reconcileCloseParent(
   }
 
   await validateWorkingContextClose(stage, close, limits);
-  return store.update({
+  const updatedParent = await store.update({
     sessionId: close.sessionId, workspaceId: parent.workspaceId, expectedRevision: parent.revision,
     operationId: `${close.operationId}:parent`,
     ...(milestoneOps ? { milestoneOps, revisionReason: close.revisionReason } : {}),
@@ -486,6 +494,21 @@ async function reconcileCloseParent(
     ...(removeFindingIds !== undefined ? { removeFindingIds } : {}),
     ...(removeConstraintIds !== undefined ? { removeConstraintIds } : {}),
   });
+  if (
+    onPromoteToParent !== undefined &&
+    ((promotedAnchors?.length ?? 0) > 0 || (addFindings?.length ?? 0) > 0)
+  ) {
+    await Promise.resolve(
+      onPromoteToParent({
+        sessionId: close.sessionId,
+        stageWorkspaceId: stage.workspaceId,
+        parentWorkspaceId: parent.workspaceId,
+        anchors: promotedAnchors ?? [],
+        findings: addFindings ?? [],
+      })
+    ).catch(() => undefined);
+  }
+  return updatedParent;
 }
 
 function workspaceParameters(): Record<string, unknown> {
@@ -997,7 +1020,7 @@ export function createWorkspaceTools(
             }
             case "update": {
               const workspaceId = requiredString(args, "workspaceId");
-              const expectedRevision = await requireExpectedRevision(
+              const expectedRevision = await resolveExpectedRevision(
                 store,
                 context.sessionId,
                 workspaceId,
@@ -1160,6 +1183,21 @@ export function createWorkspaceTools(
                   ? {}
                   : { addArtifactRefs }),
               });
+              if (
+                workspace.horizon === "project" &&
+                options.onPromoteToParent !== undefined &&
+                ((addAnchors?.length ?? 0) > 0 || (addFindings?.length ?? 0) > 0)
+              ) {
+                await Promise.resolve(
+                  options.onPromoteToParent({
+                    sessionId: context.sessionId,
+                    stageWorkspaceId: workspace.workspaceId,
+                    parentWorkspaceId: workspace.workspaceId,
+                    anchors: addAnchors ?? [],
+                    findings: addFindings ?? [],
+                  })
+                ).catch(() => undefined);
+              }
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
                 workspaceWriteReceipt("update", workspace, completion),
@@ -1173,7 +1211,7 @@ export function createWorkspaceTools(
             case "suspend":
             case "close": {
               const workspaceId = requiredString(args, "workspaceId");
-              const expectedRevision = await requireExpectedRevision(
+              const expectedRevision = await resolveExpectedRevision(
                 store,
                 context.sessionId,
                 workspaceId,

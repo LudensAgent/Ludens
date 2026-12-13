@@ -492,6 +492,11 @@ export interface SessionService {
       readonly workspaceId: string;
       readonly findings: readonly FindingAuditItem[];
     };
+    readonly parentProject?: {
+      readonly workspaceId: string;
+      readonly revision: number;
+      readonly approachId?: string;
+    };
     readonly openAgendaItems?: ReadonlyArray<{
       readonly id: string;
       readonly kind: string;
@@ -652,7 +657,7 @@ function emitLearningWakeups(
  */
 export const DEFAULT_SESSION_FAILURE_ESCALATION_THRESHOLD = 6;
 /** Default upper bound on model calls inside one action-paused `macro_retrospective` turn. */
-export const DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS = 4;
+export const DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS = 8;
 /** Acute hazard quiet window before an action-paused retrospective or severe learning wakeup fires. */
 export const RETROSPECTIVE_HAZARD_QUIET_MS = 20_000;
 /** Brief settle window after a recovery/respawn signal before allowing action-paused review. */
@@ -732,6 +737,12 @@ export interface LearningAwareModePolicyOptions extends DefaultModePolicyOptions
    */
   readonly consumeEscalation?: () => boolean;
   /**
+   * Consumes a pending strategic-boundary escalation (closed stage awaiting
+   * next-stage planning or pending `stage_review`) on non-emergency planning
+   * triggers when the base policy would otherwise select `fast` mode.
+   */
+  readonly consumeStrategicBoundaryEscalation?: () => string | undefined;
+  /**
    * Returns true while the session is in an acute hazard or unresolved
    * severe-setback window. Real-time `game_event` triggers stay in `fast` mode
    * rather than auto-escalating to slower `deliberate` reasoning.
@@ -756,6 +767,29 @@ function isNonUrgentCompletionTrigger(
     case "scheduled":
       return (
         trigger.reason === "continuation_result" && trigger.mode === undefined
+      );
+    default:
+      return false;
+  }
+}
+
+/**
+ * Non-emergency triggers where a pending strategic boundary (stage closed or
+ * pending stage_review) should escalate from `fast` to `deliberate`.
+ */
+function isStrategicPlanningTrigger(trigger: MindTrigger | undefined): boolean {
+  if (trigger === undefined) return false;
+  switch (trigger.type) {
+    case "execution_completed":
+    case "execution_failed":
+      return true;
+    case "game_event":
+      return trigger.event === "execution_completed";
+    case "scheduled":
+      return (
+        (trigger.reason === "idle_heartbeat" ||
+          trigger.reason === "continuation_result") &&
+        trigger.mode === undefined
       );
     default:
       return false;
@@ -804,6 +838,25 @@ export function createLearningAwareModePolicy(
           reason: "runtime escalation: progress or stagnation review",
           source: "runtime",
         };
+      }
+      if (
+        decision.mode === "fast" &&
+        input.suggestedMode !== undefined &&
+        input.budgetPressure !== true &&
+        policyOptions?.isEmergencyActive?.() !== true &&
+        policyOptions?.consumeStrategicBoundaryEscalation !== undefined &&
+        isStrategicPlanningTrigger(input.trigger)
+      ) {
+        const boundaryReason = policyOptions.consumeStrategicBoundaryEscalation();
+        if (boundaryReason !== undefined) {
+          return {
+            mode: "deliberate",
+            previousMode: input.currentMode,
+            changed: input.currentMode !== "deliberate",
+            reason: boundaryReason,
+            source: "runtime",
+          };
+        }
       }
       if (
         input.suggestedMode !== "deliberate" ||
@@ -914,6 +967,8 @@ interface LiveSession {
   };
   readonly baselineBoundary: number;
   readonly toolActivity: { seenInRun: boolean };
+  readonly stageReviewEscalation: { pending: boolean };
+  readonly consumeRunBlueprintProgress: (workspaceId: string | undefined) => boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -2863,6 +2918,53 @@ export function createSessionService(
       let lastExecFrontier:
         | { readonly workspaceId: string; readonly unvisitedHorizontalSectors: number }
         | undefined;
+      type BlueprintProgressCheckpoint = {
+        readonly workspaceId: string;
+        readonly matchedById: Readonly<Record<string, number>>;
+        readonly lastCompletedAt: number;
+      };
+      let lastExecBlueprintProgress: BlueprintProgressCheckpoint | undefined;
+      let lastRunBlueprintProgress: BlueprintProgressCheckpoint | undefined;
+      let blueprintProgressedSinceRunWorkspaceId: string | undefined;
+      const advanceBlueprintProgress = (
+        previous: BlueprintProgressCheckpoint | undefined,
+        workspaceId: string | undefined,
+      ): { readonly progressed: boolean; readonly next: BlueprintProgressCheckpoint | undefined } => {
+        if (workspaceId === undefined) {
+          return { progressed: false, next: undefined };
+        }
+        const snap = handle?.readBlueprintProgressState?.();
+        if (snap === undefined) {
+          return {
+            progressed: false,
+            next: previous?.workspaceId === workspaceId ? previous : undefined,
+          };
+        }
+        const progressed =
+          previous !== undefined &&
+          previous.workspaceId === workspaceId &&
+          (snap.lastCompletedAt > previous.lastCompletedAt ||
+            Object.entries(snap.matchedById).some(
+              ([id, matched]) => id in previous.matchedById && matched > (previous.matchedById[id] ?? 0),
+            ));
+        return {
+          progressed,
+          next: {
+            workspaceId,
+            matchedById: snap.matchedById,
+            lastCompletedAt: snap.lastCompletedAt,
+          },
+        };
+      };
+      const consumeRunBlueprintProgress = (workspaceId: string | undefined): boolean => {
+        const result = advanceBlueprintProgress(lastRunBlueprintProgress, workspaceId);
+        lastRunBlueprintProgress = result.next;
+        const flagged =
+          workspaceId !== undefined && blueprintProgressedSinceRunWorkspaceId === workspaceId;
+        blueprintProgressedSinceRunWorkspaceId = undefined;
+        return result.progressed || flagged;
+      };
+      const stageReviewEscalation = { pending: false };
       const visitedWriteQueue = createSerialQueue();
       const flushVisitedSectors = (flushOpts?: { readonly force?: boolean }): Promise<void> =>
         visitedWriteQueue.serialize(async () => {
@@ -3114,9 +3216,16 @@ export function createSessionService(
           lastExecFrontier = progressSnap
             ? { workspaceId: progressSnap.workspaceId, unvisitedHorizontalSectors: currentUnvisited }
             : undefined;
+          const bpWorkspaceId = progressSnap?.workspaceId;
+          const bpExec = advanceBlueprintProgress(lastExecBlueprintProgress, bpWorkspaceId);
+          lastExecBlueprintProgress = bpExec.next;
+          if (bpExec.progressed && bpWorkspaceId !== undefined) {
+            blueprintProgressedSinceRunWorkspaceId = bpWorkspaceId;
+          }
           affectController?.recordExecution({
             ...outcome,
             ...(frontierExpanded ? { frontierExpanded: true } : {}),
+            ...(bpExec.progressed ? { externalStageProgress: true } : {}),
             offlineIntervals: offlineIntervalsRef.current,
             pausedIntervals: pausedIntervalsRef.current,
           });
@@ -3263,7 +3372,21 @@ export function createSessionService(
               consumeEscalation: () => {
                 const affectEscalation =
                   affectController?.consumeEscalation() ?? false;
+                if (affectEscalation) {
+                  stageReviewEscalation.pending = false;
+                }
                 return goalProgress.consumeEscalation() || affectEscalation;
+              },
+              consumeStrategicBoundaryEscalation: () => {
+                if (stageReviewEscalation.pending) {
+                  stageReviewEscalation.pending = false;
+                  affectController?.consumeEscalation();
+                  return "runtime escalation: pending stage review";
+                }
+                if (handle?.consumeClosedStageBoundary?.() !== undefined) {
+                  return "runtime escalation: stage boundary planning";
+                }
+                return undefined;
               },
               isEmergencyActive: () => !hazardTracker.isSafeForReview(clock()),
             }
@@ -3313,6 +3436,7 @@ export function createSessionService(
               readReflexDesignJobs: (sessionId) =>
                 reflexDesignSubagent?.readJobs(sessionId) ?? [],
             }),
+        isMacroRetrospectiveActive: () => macroRetrospectiveSessions.has(record.sessionKey),
         prompts: createCompositionPrompts(
           profile.persona,
           { ...(spec.actionThought && { actionThought: spec.actionThought }), ...(affectEnabled && { affect: spec.affect }) }
@@ -4008,6 +4132,8 @@ export function createSessionService(
         offlineIntervals: offlineIntervalsRef,
         baselineBoundary,
         toolActivity,
+        stageReviewEscalation,
+        consumeRunBlueprintProgress,
         ...(reflexStore === undefined ? {} : { reflexStore }),
         ...(reflexEngine === undefined ? {} : { reflexEngine }),
         ...(reflexDesignSubagent === undefined ? {} : { reflexDesignSubagent }),
@@ -5174,11 +5300,22 @@ export function createSessionService(
         session.offlineIntervals.current,
         session.pausedIntervals.current,
       )?.spaceFrontierEnvelope;
+      const parentProjectSummary =
+        parentProject && parentProject.lifecycle === "open"
+          ? {
+              workspaceId: parentProject.workspaceId,
+              revision: parentProject.revision,
+              ...(parentProject.approach?.id !== undefined && {
+                approachId: parentProject.approach.id,
+              }),
+            }
+          : undefined;
       return {
         ...(droppedAgendaAlternatives.length > 0 && { droppedAgendaAlternatives }),
         ...(openLearningOpportunities.length > 0 && { openLearningOpportunities }),
         ...(activeReflexCount !== undefined && { activeReflexCount }),
         ...(exploredEnvelope !== undefined && { exploredEnvelope }),
+        ...(parentProjectSummary !== undefined && { parentProject: parentProjectSummary }),
         ...(stageCurrentMethod !== undefined && { stageCurrentMethod }),
         ...(stageConstraints !== undefined && { stageConstraints }),
         ...(projectConstraints !== undefined && { projectConstraints }),
@@ -5572,6 +5709,7 @@ export function createSessionService(
             }).catch(() => undefined);
           }
           if (session.affectController) {
+            session.stageReviewEscalation.pending = false;
             const [openAgendas, suspendedStages, wakeup] = await Promise.all([
               session.agendaStore.listOpen(6),
               resolveSuspendedStages(session.workspaceStore, sid),
@@ -5582,6 +5720,9 @@ export function createSessionService(
             const hasActiveExecution = (runtimeStatus?.runningExecutionIds?.length ?? 0) > 0 ||
               (runtimeStatus?.openExecutionIds?.length ?? 0) > 0 || session.continuation.inFlight !== null;
             const progressSnap = session.goalProgress.snapshot(now, unobservedIntervals);
+            const activeStageId =
+              activeWorkspace?.lifecycle === "open" ? activeWorkspace.workspaceId : undefined;
+            const externalStageProgress = session.consumeRunBlueprintProgress(activeStageId);
             const review = await session.affectController.recordRun({
               ...run,
               parentProject: activeWorkspace?.horizon === "project" || (activeWorkspace ?? previousWorkspace)?.parentWorkspaceId
@@ -5590,6 +5731,7 @@ export function createSessionService(
               ...(progressSnap?.activelyExpandingFrontier !== undefined && {
                 activelyExpandingFrontier: progressSnap.activelyExpandingFrontier,
               }),
+              ...(externalStageProgress ? { externalStageProgress: true } : {}),
               ...(progressSnap?.unvisitedHorizontalSectors !== undefined && {
                 unvisitedHorizontalSectors: progressSnap.unvisitedHorizontalSectors,
               }),
@@ -5604,6 +5746,7 @@ export function createSessionService(
                 await session.flushVisitedSectors({ force: true });
               } else {
                 session.signals.push(review);
+                session.stageReviewEscalation.pending = true;
               }
             }
           }
