@@ -373,21 +373,35 @@ test("bounded wait returns the accepted snapshot on deadline, abort, or read fai
   }
 });
 
-test("long-running handler bounds the reported summary", async () => {
-  const { runtime } = fakeRuntime(async () =>
-    acceptedResult(snapshot("running", { summary: "x".repeat(600) }))
-  );
-  const handler = createLongRunningToolHandler({
-    runtime,
-    toolName: "test__long",
-  });
-  const result = await handler({}, handlerContext());
+test("long-running handler bounds the reported summary at 2000 chars while preserving multi-line reports", async () => {
+  const cases = [
+    {
+      label: "multi-line report under 2000 chars passes through intact",
+      status: "completed" as const,
+      summary: `coverage header\n${Array.from({ length: 60 }, () => "Z=0: ..o##..").join("\n")}`,
+      expectedContent: `Execution exec_1 completed. coverage header\n${Array.from({ length: 60 }, () => "Z=0: ..o##..").join("\n")}`,
+    },
+    {
+      label: "oversized summary truncates cleanly at 2000 chars",
+      status: "running" as const,
+      summary: "x".repeat(2_100),
+      expectedContent: `Execution exec_1 is running. ${"x".repeat(2_000)}...`,
+    },
+  ] as const;
 
-  assert.equal(result.status, "running");
-  assert.equal(
-    result.content,
-    `Execution exec_1 is running. ${"x".repeat(500)}...`
-  );
+  for (const tc of cases) {
+    const { runtime } = fakeRuntime(async () =>
+      acceptedResult(snapshot(tc.status, { summary: tc.summary }))
+    );
+    const handler = createLongRunningToolHandler({
+      runtime,
+      toolName: "test__long",
+    });
+    const result = await handler({}, handlerContext());
+
+    assert.equal(result.status, tc.status, tc.label);
+    assert.equal(result.content, tc.expectedContent, tc.label);
+  }
 });
 
 test("long-running handler never hides an unconfirmed start", async () => {
