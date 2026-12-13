@@ -1395,7 +1395,12 @@ export async function createCognitionLayer(
         ...options.blueprintDesigner,
         store: blueprintStore,
         jobStore: designJobStore,
-        readObservedRegion,
+        readObservedRegion: readObservedRegion === undefined
+          ? undefined
+          : (bounds, signal) => readObservedRegion(
+              { min: { ...bounds.min, y: bounds.min.y - 1 }, max: bounds.max },
+              signal
+            ),
         ...(resolveSpaceId === undefined ? {} : { resolveSpaceId }),
         clock,
         onChanged: onBlueprintChanged,

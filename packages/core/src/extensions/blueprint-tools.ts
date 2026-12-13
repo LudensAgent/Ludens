@@ -559,6 +559,25 @@ function matchesSolidBlueprintCell(
     (role === "subgrade" && subgradeMaterials?.has(actual) === true);
 }
 
+function isNonSourceObservedFluid(
+  target: SpatialBlueprintCell,
+  obs: SpatialBlueprintObservedCell,
+  fluidLabels?: ReadonlySet<string>,
+): boolean {
+  if (
+    fluidLabels === undefined ||
+    !fluidLabels.has(target.expect) ||
+    obs.empty ||
+    obs.actual !== target.expect
+  ) {
+    return false;
+  }
+  const rawLevel = obs.properties?.level;
+  if (rawLevel === undefined) return false;
+  const numericLevel = typeof rawLevel === "number" ? rawLevel : Number(rawLevel);
+  return Number.isFinite(numericLevel) && numericLevel !== 0;
+}
+
 function cellKey(x: number, y: number, z: number): string {
   return `${x},${y},${z}`;
 }
@@ -2167,10 +2186,11 @@ export function reconcileBlueprintData(
   equivalentMaterials?: ReadonlyMap<string, ReadonlySet<string>>,
   subgradeMaterials?: ReadonlySet<string>,
   equivalentPlaceWithByTarget?: ReadonlyMap<string, string>,
+  fluidLabels?: ReadonlySet<string>,
 ) {
   return reconcileBlueprint(record, args, readBlueprintObservations(args, autoObserved), record, {
     nonSupportingLabels, inPlaceTransformations, toleratedEmptyLabels,
-    equivalentMaterials, subgradeMaterials, equivalentPlaceWithByTarget,
+    equivalentMaterials, subgradeMaterials, equivalentPlaceWithByTarget, fluidLabels,
   }).data;
 }
 
@@ -2181,6 +2201,7 @@ interface BlueprintObservationRules {
   readonly equivalentMaterials?: ReadonlyMap<string, ReadonlySet<string>>;
   readonly subgradeMaterials?: ReadonlySet<string>;
   readonly equivalentPlaceWithByTarget?: ReadonlyMap<string, string>;
+  readonly fluidLabels?: ReadonlySet<string>;
 }
 
 /** Captures the initial observation ledger and completion evidence for a new revision. */
@@ -2256,7 +2277,7 @@ function reconcileBlueprint(
   observedSolidKeys = indexObservedSolids(observedMap, rules.nonSupportingLabels),
 ) {
   const { nonSupportingLabels, inPlaceTransformations, toleratedEmptyLabels,
-    equivalentMaterials, subgradeMaterials, equivalentPlaceWithByTarget } = rules;
+    equivalentMaterials, subgradeMaterials, equivalentPlaceWithByTarget, fluidLabels } = rules;
   const actorPosition =
     args.actorPosition === undefined
       ? undefined
@@ -2377,14 +2398,15 @@ function reconcileBlueprint(
     if (preserveStatus) {
       status = wholeBlueprint.progress?.observedCellStatuses?.[key] ?? "unobserved";
     } else if (observed) {
+      const nonSourceFluid = isNonSourceObservedFluid(target, obs, fluidLabels);
       const matches = target.expect === "empty"
         ? obs.empty || (obs.actual !== null && toleratedEmptyLabels?.has(obs.actual) === true)
-        : !obs.empty && obs.actual !== null &&
+        : !obs.empty && obs.actual !== null && !nonSourceFluid &&
           matchesSolidBlueprintCell(target, obs.actual, equivalentMaterials, subgradeMaterials);
       // Grading an occupied, passable cell needs a placement support just like filling an empty cell.
       const passableFill = args.operation === "apron_batch" && target.role === "subgrade" &&
         obs.actual !== null && nonSupportingLabels?.has(obs.actual);
-      status = matches ? "matched" : obs.empty || passableFill ? "missing" : "misplaced";
+      status = matches ? "matched" : obs.empty || passableFill || nonSourceFluid ? "missing" : "misplaced";
     }
     const inPlaceTransform = status === "misplaced" && (preserveStatus
       ? wholeBlueprint.progress?.observedInPlaceTransforms?.[key] === true
@@ -3187,7 +3209,7 @@ export function auditBlueprintIntegrity(
   const breachedCells = baseline.filter((target) => {
     const obs = observed.get(cellKey(target.x, target.y, target.z));
     if (obs === undefined) return false;
-    return obs.empty || (obs.actual !== null &&
+    return obs.empty || isNonSourceObservedFluid(target, obs, options.fluidLabels) || (obs.actual !== null &&
       !matchesSolidBlueprintCell(target, obs.actual, options.equivalentMaterials, options.subgradeMaterials) &&
       canTransformInPlace(options.inPlaceTransformations, obs.actual, target.expect));
   });
@@ -3778,7 +3800,7 @@ export function createBlueprintTools(
   const apronOptions = { apronWidth: GRADING_APRON_WIDTH, nonSupportingLabels, fluidLabels };
   const observationRules = {
     nonSupportingLabels, inPlaceTransformations, toleratedEmptyLabels,
-    equivalentMaterials, subgradeMaterials, equivalentPlaceWithByTarget,
+    equivalentMaterials, subgradeMaterials, equivalentPlaceWithByTarget, fluidLabels,
   };
   const actorHorizontalRadius = options.actorHorizontalRadius ?? 0.3;
   if (!Number.isFinite(actorHorizontalRadius) || actorHorizontalRadius < 0 || actorHorizontalRadius > 2) {
