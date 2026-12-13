@@ -32,12 +32,16 @@ import {
 } from "@ludensagent/cognitive-resources/contracts";
 import {
   deriveSpatialReadLimits,
+  SPATIAL_FACTS_LIMITS,
   type SpatialAnchorSearchResult,
   type SpatialBounds3,
   type SpatialCognitionProvider,
   type SpatialElementFact,
   type SpatialFactsPort,
   type SpatialReadTarget,
+  type SpatialRecallConcept,
+  type SpatialRecalledRegion,
+  type SpatialRecallPredicate,
   type SpatialResult,
   type SpatialScope,
   type SpatialWorkLimits,
@@ -48,9 +52,11 @@ export interface ResolvedSpatialResourceContext {
   readonly scope: SpatialScope;
   readonly target?: SpatialReadTarget;
   /** Read-only facts for bounded observed material, coordinate and anchor lookup. */
-  readonly facts?: Pick<SpatialFactsPort, "readWindow" | "searchAnchors">;
+  readonly facts?: Pick<SpatialFactsPort, "readWindow" | "searchAnchors" | "readPartitionSummaries">;
   /** Previously visited grounded [x, y, z] positions in this scope's space. */
   readonly visitedCells?: ReadonlyArray<readonly number[]>;
+  /** Optional declarative domain concepts translating query terms into recall predicates. */
+  readonly recallVocabulary?: readonly SpatialRecallConcept[];
 }
 
 export interface SpatialResourceProviderOptions extends ResolvedSpatialResourceContext {
@@ -1557,6 +1563,324 @@ function summarizeSpatialAnchors(
   return lines.join("\n");
 }
 
+const RECALL_STOP_WORDS = new Set([
+  "all", "and", "any", "area", "areas", "around", "elevation", "find", "for",
+  "from", "here", "list", "local", "look", "map", "memory", "near", "nearby",
+  "place", "places", "query", "recall", "region", "regions", "search", "show",
+  "slice", "space", "spatial", "that", "the", "there", "this", "where", "what",
+  "with", "zone", "zones",
+]);
+
+const UNIVERSAL_RECALL_CONCEPTS: readonly SpatialRecallConcept[] = Object.freeze([
+  Object.freeze({
+    concept: "unexplored_frontier",
+    aliases: Object.freeze(["unexplored", "frontier", "uncharted", "未探索", "边界"]),
+    predicate: Object.freeze({ activity: "frontier" as const }),
+  }),
+  Object.freeze({
+    concept: "modified_area",
+    aliases: Object.freeze(["modified", "built", "constructed", "人工", "建造", "改造"]),
+    predicate: Object.freeze({ activity: "modified" as const }),
+  }),
+  Object.freeze({
+    concept: "enclosed_space",
+    aliases: Object.freeze(["enclosed", "interior", "cavity", "cavities", "chamber", "封闭", "室内", "空腔"]),
+    predicate: Object.freeze({ enclosure: "enclosed" as const, minOpenCount: 16 }),
+  }),
+  Object.freeze({
+    concept: "open_flat_area",
+    aliases: Object.freeze(["open area", "flat", "clearing", "level ground", "开阔", "平地", "空地"]),
+    predicate: Object.freeze({ enclosure: "open" as const, maxTerrainRelief: 2, minWalkableCount: 12 }),
+  }),
+]);
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function findRecallAliasSpan(
+  normalizedQuery: string,
+  alias: string,
+): readonly [number, number] | null {
+  const needle = alias.trim().toLowerCase();
+  if (needle.length === 0) return null;
+  if (/^[a-z0-9_ -]+$/.test(needle)) {
+    const match = new RegExp(`(?<![a-z0-9_])${escapeRegExp(needle)}(?![a-z0-9_])`, "i").exec(
+      normalizedQuery,
+    );
+    return match === null ? null : [match.index, match.index + match[0].length];
+  }
+  const index = normalizedQuery.indexOf(needle);
+  return index < 0 ? null : [index, index + needle.length];
+}
+
+function mergeRecallPredicates(
+  predicates: readonly SpatialRecallPredicate[],
+  reference: readonly number[] | undefined,
+): SpatialRecallPredicate {
+  let enclosure: SpatialRecallPredicate["enclosure"];
+  let minOpenCount: number | undefined;
+  let minWalkableCount: number | undefined;
+  let minHorizontalSpan: number | undefined;
+  let minVerticalClearance: number | undefined;
+  let maxTerrainRelief: number | undefined;
+  let elevationMin: number | undefined;
+  let elevationMax: number | undefined;
+  let minTagCount: number | undefined;
+  let tagMatch: SpatialRecallPredicate["tagMatch"];
+  let activity: SpatialRecallPredicate["activity"];
+  let minDistance: number | undefined;
+  let maxDistance: number | undefined;
+  let limit: number | undefined;
+  const includeTags: string[] = [];
+  const excludeTags: string[] = [];
+  const hazardTags: string[] = [];
+
+  for (const pred of predicates) {
+    if (pred.enclosure !== undefined && pred.enclosure !== "any") {
+      enclosure ??= pred.enclosure;
+    } else if (pred.enclosure === "any" && enclosure === undefined) {
+      enclosure = "any";
+    }
+    if (pred.minOpenCount !== undefined) {
+      minOpenCount = minOpenCount === undefined ? pred.minOpenCount : Math.max(minOpenCount, pred.minOpenCount);
+    }
+    if (pred.minWalkableCount !== undefined) {
+      minWalkableCount =
+        minWalkableCount === undefined ? pred.minWalkableCount : Math.max(minWalkableCount, pred.minWalkableCount);
+    }
+    if (pred.minHorizontalSpan !== undefined) {
+      minHorizontalSpan =
+        minHorizontalSpan === undefined ? pred.minHorizontalSpan : Math.max(minHorizontalSpan, pred.minHorizontalSpan);
+    }
+    if (pred.minVerticalClearance !== undefined) {
+      minVerticalClearance =
+        minVerticalClearance === undefined
+          ? pred.minVerticalClearance
+          : Math.max(minVerticalClearance, pred.minVerticalClearance);
+    }
+    if (pred.maxTerrainRelief !== undefined) {
+      maxTerrainRelief =
+        maxTerrainRelief === undefined ? pred.maxTerrainRelief : Math.min(maxTerrainRelief, pred.maxTerrainRelief);
+    }
+    if (pred.elevationRange !== undefined) {
+      const nextMin = elevationMin === undefined ? pred.elevationRange[0] : Math.max(elevationMin, pred.elevationRange[0]);
+      const nextMax = elevationMax === undefined ? pred.elevationRange[1] : Math.min(elevationMax, pred.elevationRange[1]);
+      if (nextMin <= nextMax) {
+        elevationMin = nextMin;
+        elevationMax = nextMax;
+      }
+    }
+    if (pred.includeTags !== undefined) {
+      for (const tag of pred.includeTags) {
+        if (!includeTags.includes(tag) && includeTags.length < SPATIAL_FACTS_LIMITS.maxRecallTags) {
+          includeTags.push(tag);
+        }
+      }
+    }
+    if (pred.tagMatch === "all") tagMatch = "all";
+    else if (pred.tagMatch !== undefined && tagMatch === undefined) tagMatch = pred.tagMatch;
+    if (pred.minTagCount !== undefined) {
+      minTagCount = minTagCount === undefined ? pred.minTagCount : Math.max(minTagCount, pred.minTagCount);
+    }
+    if (pred.excludeTags !== undefined) {
+      for (const tag of pred.excludeTags) {
+        if (!excludeTags.includes(tag) && excludeTags.length < SPATIAL_FACTS_LIMITS.maxRecallTags) {
+          excludeTags.push(tag);
+        }
+      }
+    }
+    if (pred.hazardTags !== undefined) {
+      for (const tag of pred.hazardTags) {
+        if (!hazardTags.includes(tag) && hazardTags.length < SPATIAL_FACTS_LIMITS.maxRecallTags) {
+          hazardTags.push(tag);
+        }
+      }
+    }
+    if (pred.activity !== undefined) {
+      if (activity === undefined || (activity === "natural" && pred.activity !== "natural")) {
+        activity = pred.activity;
+      }
+    }
+    if (pred.minDistance !== undefined) {
+      minDistance = minDistance === undefined ? pred.minDistance : Math.max(minDistance, pred.minDistance);
+    }
+    if (pred.maxDistance !== undefined) {
+      maxDistance = maxDistance === undefined ? pred.maxDistance : Math.min(maxDistance, pred.maxDistance);
+    }
+    if (pred.limit !== undefined) {
+      limit = limit === undefined ? pred.limit : Math.min(limit, pred.limit);
+    }
+  }
+
+  return {
+    ...(enclosure === undefined ? {} : { enclosure }),
+    ...(minOpenCount === undefined ? {} : { minOpenCount }),
+    ...(minWalkableCount === undefined ? {} : { minWalkableCount }),
+    ...(minHorizontalSpan === undefined ? {} : { minHorizontalSpan }),
+    ...(minVerticalClearance === undefined ? {} : { minVerticalClearance }),
+    ...(maxTerrainRelief === undefined ? {} : { maxTerrainRelief }),
+    ...(elevationMin !== undefined && elevationMax !== undefined
+      ? { elevationRange: [elevationMin, elevationMax] as const }
+      : {}),
+    ...(includeTags.length === 0 ? {} : { includeTags }),
+    ...(tagMatch === undefined ? {} : { tagMatch }),
+    ...(minTagCount === undefined ? {} : { minTagCount }),
+    ...(excludeTags.length === 0 ? {} : { excludeTags }),
+    ...(hazardTags.length === 0 ? {} : { hazardTags }),
+    ...(activity === undefined ? {} : { activity }),
+    ...(reference === undefined ? {} : { reference }),
+    ...(minDistance === undefined ? {} : { minDistance }),
+    ...(maxDistance === undefined || (minDistance !== undefined && maxDistance < minDistance)
+      ? {}
+      : { maxDistance }),
+    limit: limit ?? 6,
+  };
+}
+
+function resolveConceptRecall(
+  query: string,
+  spaceId: string,
+  vocabulary: readonly SpatialRecallConcept[] | undefined,
+  reference: readonly number[] | undefined,
+): { readonly label: string; readonly predicate: SpatialRecallPredicate } | null {
+  const normalized = query.trim().toLowerCase();
+  if (normalized.length === 0) return null;
+  interface MatchedConceptCandidate {
+    readonly entry: SpatialRecallConcept;
+    readonly start: number;
+    readonly end: number;
+    readonly priority: number;
+    readonly order: number;
+  }
+  const candidates: MatchedConceptCandidate[] = [];
+  const collect = (concepts: readonly SpatialRecallConcept[], priority: number) => {
+    for (let index = 0; index < concepts.length; index += 1) {
+      const entry = concepts[index]!;
+      if (entry.spaceIds !== undefined && !entry.spaceIds.includes(spaceId)) continue;
+      let bestSpan: readonly [number, number] | null = null;
+      for (const alias of entry.aliases) {
+        const span = findRecallAliasSpan(normalized, alias);
+        if (span === null) continue;
+        if (bestSpan === null || span[1] - span[0] > bestSpan[1] - bestSpan[0]) {
+          bestSpan = span;
+        }
+      }
+      if (bestSpan !== null) {
+        candidates.push({
+          entry,
+          start: bestSpan[0],
+          end: bestSpan[1],
+          priority,
+          order: index,
+        });
+      }
+    }
+  };
+  if (vocabulary !== undefined) collect(vocabulary, 0);
+  collect(UNIVERSAL_RECALL_CONCEPTS, 1);
+  if (candidates.length === 0) return null;
+  // Prefer longer, more specific alias spans; adapter vocabulary overrides universal concepts on ties.
+  candidates.sort(
+    (a, b) =>
+      b.end - b.start - (a.end - a.start) ||
+      a.priority - b.priority ||
+      a.order - b.order,
+  );
+  const accepted: MatchedConceptCandidate[] = [];
+  const acceptedConcepts = new Set<string>();
+  for (const candidate of candidates) {
+    if (acceptedConcepts.has(candidate.entry.concept)) continue;
+    const subsumed = accepted.some(
+      (existing) => existing.start <= candidate.start && candidate.end <= existing.end,
+    );
+    if (subsumed) continue;
+    accepted.push(candidate);
+    acceptedConcepts.add(candidate.entry.concept);
+  }
+  return {
+    label: query.trim(),
+    predicate: mergeRecallPredicates(
+      accepted.map(({ entry }) => entry.predicate),
+      reference,
+    ),
+  };
+}
+
+function resolveTagFallbackRecall(
+  query: string,
+  reference: readonly number[] | undefined,
+): { readonly label: string; readonly predicate: SpatialRecallPredicate } | null {
+  const tokens = (query.toLowerCase().match(/[a-z][a-z0-9_:-]{2,}/g) ?? [])
+    .filter((token) => !RECALL_STOP_WORDS.has(token) && !/^y\d+$/.test(token))
+    .slice(0, SPATIAL_FACTS_LIMITS.maxRecallTags);
+  if (tokens.length === 0) return null;
+  return {
+    label: query.trim(),
+    predicate: {
+      includeTags: [...new Set(tokens)],
+      ...(reference === undefined ? {} : { reference }),
+      limit: 6,
+    },
+  };
+}
+
+function summarizeRecalledRegions(
+  regions: readonly SpatialRecalledRegion[],
+  label: string,
+  reference: readonly number[] | undefined,
+): string | undefined {
+  if (regions.length === 0) return undefined;
+  const lines = [
+    `Recalled spatial regions for "${label}" (memory only, not live; verify on arrival):`,
+  ];
+  for (const region of regions) {
+    const coords = region.approximateCenter.join(",");
+    let distTag = region.distance === undefined ? "" : ` ${Math.round(region.distance)}m`;
+    if (reference?.length === 3 && region.approximateCenter.length === 3) {
+      const dx = region.approximateCenter[0]! - reference[0]!;
+      const dy = Math.round(region.approximateCenter[1]! - reference[1]!);
+      const dz = region.approximateCenter[2]! - reference[2]!;
+      if (Math.hypot(dx, dz) >= 0.5) distTag += ` ${compassBearing(dx, dz)}`;
+      if (dy !== 0) distTag += ` ${dy > 0 ? "+" : ""}${dy}y`;
+    } else if (reference?.length === 2 && region.approximateCenter.length === 2) {
+      const dx = region.approximateCenter[0]! - reference[0]!;
+      const dz = region.approximateCenter[1]! - reference[1]!;
+      if (Math.hypot(dx, dz) >= 0.5) distTag += ` ${compassBearing(dx, dz)}`;
+    }
+    const boundsTag =
+      region.bounds?.kind === "bounds-3d"
+        ? `, x=${region.bounds.min[0]}..${region.bounds.max[0]} y=${region.bounds.min[1]}..${region.bounds.max[1]} z=${region.bounds.min[2]}..${region.bounds.max[2]}`
+        : region.bounds?.kind === "bounds-2d"
+          ? `, x=${region.bounds.min[0]}..${region.bounds.max[0]} y=${region.bounds.min[1]}..${region.bounds.max[1]}`
+          : "";
+    const traits: string[] = [];
+    if (region.enclosedRatio !== undefined) traits.push(`enclosed ${Math.round(region.enclosedRatio * 100)}%`);
+    if (region.maxHorizontalSpan !== undefined) traits.push(`span ~${region.maxHorizontalSpan}`);
+    if (region.maxVerticalClearance !== undefined) traits.push(`clearance <=${region.maxVerticalClearance}`);
+    if (region.walkableCount !== undefined) traits.push(`walkable ~${region.walkableCount}`);
+    else if (region.openCount !== undefined) traits.push(`open ~${region.openCount}`);
+    if (region.terrainRelief !== undefined) traits.push(`relief ${region.terrainRelief}`);
+    if (region.frontierRatio !== undefined && region.frontierRatio >= 0.1) {
+      traits.push(`frontier ${Math.round(region.frontierRatio * 100)}%`);
+    }
+    const tagsTag =
+      region.dominantTags.length === 0
+        ? ""
+        : `; tags: ${region.dominantTags.slice(0, 4).map(({ tag, count }) => `${tag}(${count})`).join(", ")}`;
+    const hazardTag =
+      region.hazardTags === undefined || region.hazardTags.length === 0
+        ? ""
+        : `; hazards: ${region.hazardTags.join(", ")}`;
+    const staleTag = region.stale ? " [stale]" : "";
+    const detail = traits.length > 0 ? `: ${traits.join(", ")}` : "";
+    lines.push(
+      `- ~near(${coords})${distTag} [${region.partitionCount}p${boundsTag}]${detail}${tagsTag}${hazardTag}${staleTag}`,
+    );
+  }
+  return lines.join("\n");
+}
+
 function targetCenterOf(target: SpatialReadTarget): readonly number[] | undefined {
   if (target.kind !== "metric-window") return undefined;
   if (target.bounds.kind !== "bounds-3d" && target.bounds.kind !== "bounds-2d") {
@@ -1627,6 +1951,7 @@ export function createSpatialResourceProvider(
       target: live?.target,
       facts: live?.facts ?? options.facts,
       visitedCells: (live ?? options).visitedCells,
+      recallVocabulary: live?.recallVocabulary ?? options.recallVocabulary,
       callContext: {
         scope: options.resourceScope,
         spatialScope: scope,
@@ -1656,7 +1981,7 @@ export function createSpatialResourceProvider(
       request: ResourceSearchRequest,
       call: ResourceCallContext,
     ): Promise<ResourceQueryResult> {
-      const { provider, target: liveTarget, facts, visitedCells, callContext } =
+      const { provider, target: liveTarget, facts, visitedCells, recallVocabulary, callContext } =
         resolveLiveCall ? await resolveLiveCall(call) : bindCall(call);
       const scope = callContext.spatialScope;
       const providerId = provider.identity.providerId;
@@ -1697,6 +2022,78 @@ export function createSpatialResourceProvider(
         readonly retryable: boolean;
         readonly message: string;
       }[] = [];
+      const windowCenter = targetCenterOf(target);
+      const trimmedRequestQuery =
+        request.query !== undefined && request.query.trim().length > 0
+          ? request.query.trim()
+          : undefined;
+      const coordinateQuery =
+        scope.representation === "voxel-3d" && trimmedRequestQuery !== undefined
+          ? parseSpatialAnchorQuery(trimmedRequestQuery)
+          : undefined;
+      const queryReference = coordinateQuery?.center ?? windowCenter;
+      const effectiveQueryText =
+        coordinateQuery === undefined ? trimmedRequestQuery : coordinateQuery.query;
+      let recallSummary: string | undefined;
+      const runBroadRecall = async (
+        resolved: { readonly label: string; readonly predicate: SpatialRecallPredicate } | null,
+      ): Promise<void> => {
+        if (resolved === null) return;
+        checkCancellation(call);
+        try {
+          const recallResult = await provider.query(
+            {
+              operation: "recall",
+              scope,
+              predicate: resolved.predicate,
+              evidenceUse: "last-known",
+              detail: "summary",
+              // Partition summaries are lightweight per-partition digests; do not cap
+              // broad recall to the dense voxel-window partition budget (default 256).
+              limits: {
+                ...options.limits,
+                maxPartitions: SPATIAL_FACTS_LIMITS.maxPartitionsPerRead,
+              },
+            },
+            callContext,
+          );
+          if (recallResult.completion === "unsupported") return;
+          if (recallResult.diagnostics.truncated) factsTruncated = true;
+          if (recallResult.recalledRegions !== undefined && recallResult.recalledRegions.length > 0) {
+            recallSummary = summarizeRecalledRegions(
+              recallResult.recalledRegions,
+              resolved.label,
+              queryReference,
+            );
+          }
+        } catch (error) {
+          checkCancellation(call);
+          if (
+            isDomainProviderError(error) &&
+            (error.code === "permission_denied" || error.code === "cancelled")
+          ) {
+            throw mapDomainProviderError(error, providerId);
+          }
+          completeness = "partial";
+          extraIssues.push({
+            providerId,
+            code: isDomainProviderError(error)
+              ? error.code
+              : "spatial.recall_failed",
+            retryable: isDomainProviderError(error) ? error.retryable : true,
+            message: errorMessage(error),
+          });
+        }
+      };
+
+      const conceptRecall =
+        entry !== undefined && effectiveQueryText !== undefined
+          ? resolveConceptRecall(effectiveQueryText, scope.spaceId, recallVocabulary, queryReference)
+          : null;
+      if (conceptRecall !== null) {
+        await runBroadRecall(conceptRecall);
+      }
+
       if (
         entry !== undefined &&
         facts !== undefined &&
@@ -1948,10 +2345,16 @@ export function createSpatialResourceProvider(
           }
         }
 
+        if (recallSummary === undefined && conceptRecall === null && !matchedQueryAnchors && effectiveQueryText !== undefined) {
+          await runBroadRecall(resolveTagFallbackRecall(effectiveQueryText, queryReference));
+        }
+
         const entryContent = entry.content;
-        const anchorPrefixLength = () => [entryContent, ...beforeAnchors, anchorSummary]
+        const prioritizedRecall = recallSummary !== undefined;
+        const prioritizeLeads = prioritizedRecall || matchedQueryAnchors;
+        const anchorPrefixLength = () => [entryContent, recallSummary, ...beforeAnchors, anchorSummary]
           .filter(section => section !== undefined).join("\n").length;
-        if (anchorSummary !== undefined && anchorPrefixLength() > factsMaxChars) {
+        if ((recallSummary !== undefined || anchorSummary !== undefined) && anchorPrefixLength() > factsMaxChars) {
           for (const [index, minimumLines] of [[1, 2], [2, 2], [3, 3]] as const) {
             const lines = beforeAnchors[index]?.split("\n");
             if (lines === undefined) continue;
@@ -1960,13 +2363,13 @@ export function createSpatialResourceProvider(
               beforeAnchors[index] = lines.join("\n");
               factsTruncated = true;
             }
-            if (matchedQueryAnchors && anchorPrefixLength() > factsMaxChars) {
+            if (prioritizeLeads && anchorPrefixLength() > factsMaxChars) {
               beforeAnchors[index] = undefined;
               factsTruncated = true;
             }
             if (anchorPrefixLength() <= factsMaxChars) break;
           }
-          if (matchedQueryAnchors && anchorPrefixLength() > factsMaxChars && openSpaceSummary !== undefined) {
+          if (prioritizeLeads && anchorPrefixLength() > factsMaxChars && openSpaceSummary !== undefined) {
             const [firstLine, ...details] = openSpaceSummary.split("\n");
             const frontiers = details.filter(line =>
               line.startsWith("open frontiers ") || line.startsWith("walkable frontiers "));
@@ -1982,12 +2385,17 @@ export function createSpatialResourceProvider(
             }
           }
         }
-        if (matchedQueryAnchors && anchorPrefixLength() === factsMaxChars && afterAnchors.some(section => section !== undefined)) {
+        if (prioritizeLeads && anchorPrefixLength() === factsMaxChars && afterAnchors.some(section => section !== undefined)) {
           afterAnchors.fill(undefined);
           factsTruncated = true;
         }
 
-        const extraSections = [...beforeAnchors, anchorSummary, ...afterAnchors].filter(section => section !== undefined);
+        const extraSections = [
+          recallSummary,
+          ...beforeAnchors,
+          anchorSummary,
+          ...afterAnchors,
+        ].filter(section => section !== undefined);
         if (extraSections.length > 0) {
           const combined = `${entry.content}\n${extraSections.join("\n")}`;
           const bounded = boundedDetail(
@@ -1997,6 +2405,16 @@ export function createSpatialResourceProvider(
           if (bounded.truncated) {
             factsTruncated = true;
           }
+          entry = { ...entry, content: bounded.content };
+        }
+      } else if (entry !== undefined) {
+        if (recallSummary === undefined && conceptRecall === null && effectiveQueryText !== undefined) {
+          await runBroadRecall(resolveTagFallbackRecall(effectiveQueryText, queryReference));
+        }
+        if (recallSummary !== undefined) {
+          const combined = `${entry.content}\n${recallSummary}`;
+          const bounded = boundedDetail(combined, options.maxContentChars ?? factsMaxChars);
+          if (bounded.truncated) factsTruncated = true;
           entry = { ...entry, content: bounded.content };
         }
       }

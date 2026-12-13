@@ -26,8 +26,11 @@ export {
   parseSpatialProjectionRef,
   parseSpatialQuery,
   parseSpatialReadLimits,
+  parseSpatialReadPartitionSummariesQuery,
   parseSpatialReadTarget,
   parseSpatialReadWindowQuery,
+  parseSpatialRecallConcept,
+  parseSpatialRecallPredicate,
   parseSpatialScope,
   parseSpatialValidateRefsQuery,
   parseSpatialWorkLimits,
@@ -96,6 +99,11 @@ export {
   type SpatialVisualEvidenceRequest,
   type SpatialVisualEvidenceResult,
 } from "@ludensagent/cognitive-resources/spatial/interpretation/types";
+
+export {
+  evaluateSpatialRecall,
+  type EvaluateSpatialRecallResult,
+} from "@ludensagent/cognitive-resources/spatial/recall/evaluate";
 
 export {
   createSpatialInvalidationTracker,

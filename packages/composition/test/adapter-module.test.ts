@@ -1054,4 +1054,70 @@ describe("resolveAdapterSpatialOptions", () => {
     );
     assert.equal(called, false);
   });
+
+  it("validates and freezes optional recallVocabulary concepts", () => {
+    const recallVocabulary = [
+      {
+        concept: "dark_cavern",
+        aliases: ["cave", "cavern"],
+        predicate: {
+          enclosure: "enclosed",
+          minHorizontalSpan: 3,
+          includeTags: ["stone"],
+          excludeTags: ["light:artificial"],
+        },
+        spaceIds: ["overworld"],
+      },
+    ];
+    const accepted = resolveAdapterSpatialOptions({
+      module: {
+        spatialFor: () => ({ ...OPTIONS, recallVocabulary }) as never,
+      },
+      host: HOST,
+      environment: ENVIRONMENT,
+      world: WORLD,
+    });
+    assert.ok(accepted?.recallVocabulary);
+    assert.equal(Object.isFrozen(accepted.recallVocabulary), true);
+    assert.deepEqual(accepted.recallVocabulary, recallVocabulary);
+
+    const invalidCases: Array<[string, unknown, RegExp]> = [
+      ["non-array", "cave", /recallVocabulary must be an array/],
+      [
+        "more than 64 concepts",
+        Array.from({ length: 65 }, (_, index) => ({
+          concept: `concept_${index}`,
+          aliases: [`term_${index}`],
+          predicate: { includeTags: ["tag:a"] },
+        })),
+        /at most 64 concepts/,
+      ],
+      [
+        "empty aliases",
+        [{ concept: "empty_aliases", aliases: [], predicate: { includeTags: ["tag:a"] } }],
+        /aliases/,
+      ],
+      [
+        "unknown predicate field",
+        [{ concept: "bad_pred", aliases: ["cave"], predicate: { unknownKey: 1 } }],
+        /unknown|unsupported|predicate/i,
+      ],
+    ];
+    for (const [label, badVocabulary, pattern] of invalidCases) {
+      assert.throws(
+        () =>
+          resolveAdapterSpatialOptions({
+            module: {
+              spatialFor: () =>
+                ({ ...OPTIONS, recallVocabulary: badVocabulary }) as never,
+            },
+            host: HOST,
+            environment: ENVIRONMENT,
+            world: WORLD,
+          }),
+        pattern,
+        label
+      );
+    }
+  });
 });

@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   SPATIAL_DEFAULT_LIMITS, createSpatialCognitionProvider, createSpatialFactsBridge,
   type SpatialAnchorFact, type SpatialAnchorSearchQuery, type SpatialBounds3, type SpatialElementFact,
+  type SpatialPartitionSummary, type SpatialRecallConcept,
 } from "@ludensagent/cognitive-resources/spatial";
 import { createResourceService } from "@ludensagent/core/extensions/resources.ts";
 import { createSectionedVoxelSpatialFactsPort } from "@ludensagent/core/extensions/spatial-facts-bridge.ts";
@@ -759,4 +760,147 @@ test("unmatched query fallback prioritizes semantic places and containers ahead 
   assert.match(content, /supply_chest/);
   assert.ok(content.indexOf("mine_shaft") < content.indexOf("base_camp"));
   assert.ok(content.indexOf("base_camp") < content.indexOf("timber_patch_0"));
+});
+
+test("broad spatial recall surfaces coarse remembered regions ahead of local slices using adapter vocabulary, core concepts, and tag fallback", async (t) => {
+  const providerId = "spatial:broad-recall";
+  const frameRef = resourceRef(providerId, "spatial-frame", "frame-1", "f1");
+  const voxel = createFakeVoxelProvider({ providerId, frameRef });
+  const scope = makeScope({ providerId, spaceId: voxel.spaceId, representation: "voxel-3d", frameRef });
+  const summaries: readonly SpatialPartitionSummary[] = [
+    {
+      partitionId: "sec:9,5,1",
+      bounds: { kind: "bounds-3d", frameRef, min: [144, 16, 80], max: [159, 31, 95] },
+      center: [152, 22, 88],
+      observedAt: 1_000,
+      stale: false,
+      openCount: 380,
+      enclosedRatio: 0.91,
+      maxHorizontalSpan: 6,
+      verticalClearanceRange: [2, 10],
+      walkableCount: 84,
+      elevationRange: [16, 30],
+      terrainRelief: 4,
+      tags: { rock: 300, crystal_vein: 42 },
+      modifiedRatio: 0,
+      frontierRatio: 0.35,
+    },
+    {
+      partitionId: "sec:10,5,1",
+      bounds: { kind: "bounds-3d", frameRef, min: [160, 16, 80], max: [175, 31, 95] },
+      center: [168, 22, 88],
+      observedAt: 1_100,
+      stale: false,
+      openCount: 240,
+      enclosedRatio: 0.85,
+      maxHorizontalSpan: 5,
+      verticalClearanceRange: [2, 8],
+      walkableCount: 60,
+      elevationRange: [16, 28],
+      terrainRelief: 3,
+      tags: { rock: 200, "light:artificial": 2 },
+      modifiedRatio: 0,
+      frontierRatio: 0.1,
+    },
+    {
+      partitionId: "sec:2,1,4",
+      bounds: { kind: "bounds-3d", frameRef, min: [32, 64, 16], max: [47, 79, 31] },
+      center: [40, 70, 24],
+      observedAt: 1_200,
+      stale: false,
+      openCount: 850,
+      enclosedRatio: 0.04,
+      maxHorizontalSpan: 12,
+      verticalClearanceRange: [12, 16],
+      walkableCount: 160,
+      elevationRange: [68, 79],
+      terrainRelief: 1,
+      tags: { turf: 160, fluid_basin: 55 },
+      modifiedRatio: 0,
+      frontierRatio: 0.02,
+    },
+  ];
+  const vocabulary: readonly SpatialRecallConcept[] = [
+    {
+      concept: "cavern",
+      aliases: ["cavern", "洞穴"],
+      predicate: { enclosure: "enclosed", minHorizontalSpan: 4, minVerticalClearance: 2, activity: "natural" },
+    },
+    {
+      concept: "unlit",
+      aliases: ["dark", "unlit", "暗"],
+      predicate: { excludeTags: ["light:*"] },
+    },
+    {
+      concept: "fluid",
+      aliases: ["water", "水"],
+      predicate: { includeTags: ["fluid_basin"], minTagCount: 10 },
+    },
+    {
+      concept: "crystal_formation",
+      aliases: ["crystal", "水晶岩"],
+      predicate: { includeTags: ["crystal_vein"], minTagCount: 4 },
+    },
+  ];
+  let observedMaxPartitions: number | undefined;
+  const facts = createSpatialFactsBridge({
+    binding: makeBinding({ providerId }),
+    port: {
+      ...voxel,
+      async searchAnchors() {
+        return { anchors: [], totalMatched: 0, truncated: false, diagnostics: emptyDiagnostics() };
+      },
+      async readPartitionSummaries(query) {
+        observedMaxPartitions = query.maxPartitions;
+        return { summaries, truncated: false, totalPartitions: summaries.length, diagnostics: emptyDiagnostics() };
+      },
+    },
+  });
+  const spatial = createSpatialResourceProvider({
+    provider: createSpatialCognitionProvider({ facts }),
+    facts,
+    scope,
+    resourceScope: { type: "world", worldId: scope.worldId },
+    target: { kind: "metric-window", bounds: { kind: "bounds-3d", frameRef, min: [70, 64, 50], max: [100, 80, 80] } },
+    limits: SPATIAL_DEFAULT_LIMITS,
+    recallVocabulary: vocabulary,
+    maxContentChars: 900,
+  });
+  const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([spatial]) });
+
+  for (const row of [
+    {
+      label: "composed adapter concepts (dark + cavern) exclude lit section and lead output",
+      query: "暗洞穴",
+      expectCenter: "~near(152,22,88)",
+      rejectSubstring: "light:artificial",
+    },
+    {
+      label: "longer alias suppresses contained shorter alias (水晶岩 does not merge 水)",
+      query: "水晶岩",
+      expectCenter: "~near(152,22,88)",
+      rejectSubstring: "fluid_basin",
+    },
+    {
+      label: "universal core concept (flat) recalls open flat terrain without adapter entry",
+      query: "flat",
+      expectCenter: "~near(40,70,24)",
+      rejectSubstring: "crystal_vein",
+    },
+    {
+      label: "unmatched query falls back to direct tag recall",
+      query: "fluid_basin",
+      expectCenter: "~near(40,70,24)",
+      rejectSubstring: "crystal_vein",
+    },
+  ] as const) {
+    await t.test(row.label, async () => {
+      const res = await spatial.query({ query: row.query }, service.createCallContext());
+      const content = res.entries[0]?.content ?? "";
+      assert.match(content, /Recalled spatial regions for .*\(memory only, not live; verify on arrival\):/, row.label);
+      assert.ok(content.includes(row.expectCenter), `${row.label}: expected ${row.expectCenter} in:\n${content}`);
+      assert.ok(!content.includes(row.rejectSubstring), `${row.label}: unexpected ${row.rejectSubstring}`);
+      assert.equal(observedMaxPartitions, 4096, `${row.label}: broad recall should use summary partition cap`);
+    });
+  }
 });

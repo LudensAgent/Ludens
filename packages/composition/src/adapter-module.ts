@@ -29,9 +29,11 @@ import type { WorldObservationBatch } from "@ludensagent/cognitive-resources/wor
 import {
   SPATIAL_REPRESENTATIONS,
   parseSpatialReadTarget,
+  parseSpatialRecallConcept,
   parseSpatialWorkLimits,
   type SpatialFactsPort,
   type SpatialReadTarget,
+  type SpatialRecallConcept,
   type SpatialScope,
   type SpatialWorkLimits,
   type SpatialWorldBinding,
@@ -283,6 +285,8 @@ export interface AdapterSpatialOptions {
   readonly target: SpatialReadTarget;
   readonly limits?: SpatialWorkLimits;
   readonly sourceProviderId: string;
+  /** Optional declarative domain concepts mapping query terms to generic recall predicates. */
+  readonly recallVocabulary?: readonly SpatialRecallConcept[];
 }
 
 /** Authoritative event payload schema exported by an adapter for Reflex IR design. */
@@ -400,11 +404,23 @@ export function resolveAdapterSpatialOptions(input: {
     value.limits === undefined
       ? undefined
       : parseSpatialWorkLimits(value.limits, "spatialFor.limits");
+  let recallVocabulary: readonly SpatialRecallConcept[] | undefined;
+  if (value.recallVocabulary !== undefined) {
+    if (!Array.isArray(value.recallVocabulary) || value.recallVocabulary.length > 64) {
+      throw new TypeError("adapter spatialFor.recallVocabulary must be an array of at most 64 concepts");
+    }
+    recallVocabulary = Object.freeze(
+      value.recallVocabulary.map((entry, index) =>
+        parseSpatialRecallConcept(entry, `spatialFor.recallVocabulary[${index}]`)
+      )
+    );
+  }
   return {
     ...value,
     space: { ...space, frameRef },
     target,
     ...(limits === undefined ? {} : { limits }),
+    ...(recallVocabulary === undefined ? {} : { recallVocabulary }),
   };
 }
 

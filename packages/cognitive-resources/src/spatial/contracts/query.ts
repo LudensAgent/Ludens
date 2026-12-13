@@ -16,6 +16,7 @@ import type {
 } from "@ludensagent/cognitive-resources/contracts";
 import type { SpatialCallContext } from "@ludensagent/cognitive-resources/spatial/contracts/facts";
 import type {
+  SpatialBounds,
   SpatialReadTarget,
   SpatialScope,
   SpatialWorkLimits,
@@ -47,6 +48,7 @@ export const SPATIAL_OPERATIONS = [
   "relate",
   "compare",
   "interpret",
+  "recall",
 ] as const;
 
 export type SpatialOperation = (typeof SPATIAL_OPERATIONS)[number];
@@ -159,12 +161,172 @@ export const SPATIAL_INTERPRET_QUERY_KEYS = [
   "maxModelCalls",
 ] as const;
 
+export const SPATIAL_RECALL_ENCLOSURES = ["open", "enclosed", "any"] as const;
+
+export type SpatialRecallEnclosure = (typeof SPATIAL_RECALL_ENCLOSURES)[number];
+
+export const SPATIAL_RECALL_ACTIVITIES = [
+  "natural",
+  "modified",
+  "traversed",
+  "untraversed",
+  "frontier",
+] as const;
+
+export type SpatialRecallActivity = (typeof SPATIAL_RECALL_ACTIVITIES)[number];
+
+export const SPATIAL_RECALL_TAG_MATCHES = ["any", "all"] as const;
+
+export type SpatialRecallTagMatch = (typeof SPATIAL_RECALL_TAG_MATCHES)[number];
+
+/**
+ * Game-agnostic structural predicate for recalling coarse regions from
+ * remembered partition summaries. Free text never enters this contract;
+ * adapters may translate domain terms into predicates via `SpatialRecallConcept`.
+ */
+export interface SpatialRecallPredicate {
+  readonly enclosure?: SpatialRecallEnclosure;
+  readonly minOpenCount?: number;
+  readonly minWalkableCount?: number;
+  readonly minHorizontalSpan?: number;
+  readonly minVerticalClearance?: number;
+  readonly maxTerrainRelief?: number;
+  readonly elevationRange?: readonly [number, number];
+  /** Opaque tags that must match (`any` by default, or `all`). Supports leading or trailing `*` wildcard matching. */
+  readonly includeTags?: readonly string[];
+  readonly tagMatch?: SpatialRecallTagMatch;
+  /** Minimum summed count across matched `includeTags` per partition (default 1). */
+  readonly minTagCount?: number;
+  /** Partitions containing any matching tag are excluded. Supports leading or trailing `*` wildcard matching. */
+  readonly excludeTags?: readonly string[];
+  /** Require at least one matching hazard tag. */
+  readonly hazardTags?: readonly string[];
+  readonly activity?: SpatialRecallActivity;
+  /** Optional reference position for distance scoring and range filtering. */
+  readonly reference?: readonly number[];
+  readonly minDistance?: number;
+  readonly maxDistance?: number;
+  /** Maximum recalled regions to return (clamped to 1..16, default 6). */
+  readonly limit?: number;
+}
+
+export const SPATIAL_RECALL_PREDICATE_KEYS = [
+  "enclosure",
+  "minOpenCount",
+  "minWalkableCount",
+  "minHorizontalSpan",
+  "minVerticalClearance",
+  "maxTerrainRelief",
+  "elevationRange",
+  "includeTags",
+  "tagMatch",
+  "minTagCount",
+  "excludeTags",
+  "hazardTags",
+  "activity",
+  "reference",
+  "minDistance",
+  "maxDistance",
+  "limit",
+] as const;
+
+/**
+ * Declarative mapping from domain vocabulary aliases to a generic recall
+ * predicate. Supplied optionally by an adapter so Core stays game-agnostic.
+ */
+export interface SpatialRecallConcept {
+  readonly concept: string;
+  readonly aliases: readonly string[];
+  readonly predicate: SpatialRecallPredicate;
+  /** Optional space ID filter (e.g., restrict to one dimension/map layer). */
+  readonly spaceIds?: readonly string[];
+}
+
+export const SPATIAL_RECALL_CONCEPT_KEYS = [
+  "concept",
+  "aliases",
+  "predicate",
+  "spaceIds",
+] as const;
+
+export interface SpatialRecallQuery extends SpatialQueryBase {
+  readonly operation: "recall";
+  readonly predicate: SpatialRecallPredicate;
+}
+
+export const SPATIAL_RECALL_QUERY_KEYS = [
+  "operation",
+  "scope",
+  "limits",
+  "evidenceUse",
+  "detail",
+  "predicate",
+] as const;
+
+export interface SpatialRecalledRegionTag {
+  readonly tag: string;
+  readonly count: number;
+}
+
+/**
+ * One clustered coarse region recalled from remembered spatial partitions.
+ * Always represents historical spatial memory rather than live observation.
+ */
+export interface SpatialRecalledRegion {
+  readonly regionId: string;
+  readonly partitionCount: number;
+  readonly bounds?: SpatialBounds;
+  readonly approximateCenter: readonly number[];
+  readonly distance?: number;
+  readonly score: number;
+  readonly observedAt: number;
+  readonly stale: boolean;
+  readonly openCount?: number;
+  readonly walkableCount?: number;
+  readonly enclosedRatio?: number;
+  readonly maxHorizontalSpan?: number;
+  readonly maxVerticalClearance?: number;
+  readonly elevationRange?: readonly [number, number];
+  readonly terrainRelief?: number;
+  readonly frontierRatio?: number;
+  readonly traversedRatio?: number;
+  readonly modifiedRatio?: number;
+  readonly dominantTags: readonly SpatialRecalledRegionTag[];
+  readonly hazardTags?: readonly string[];
+  readonly provenance: "spatial_memory_recall";
+}
+
+export const SPATIAL_RECALLED_REGION_KEYS = [
+  "regionId",
+  "partitionCount",
+  "bounds",
+  "approximateCenter",
+  "distance",
+  "score",
+  "observedAt",
+  "stale",
+  "openCount",
+  "walkableCount",
+  "enclosedRatio",
+  "maxHorizontalSpan",
+  "maxVerticalClearance",
+  "elevationRange",
+  "terrainRelief",
+  "frontierRatio",
+  "traversedRatio",
+  "modifiedRatio",
+  "dominantTags",
+  "hazardTags",
+  "provenance",
+] as const;
+
 export type SpatialQuery =
   | SpatialOverviewQuery
   | SpatialInspectQuery
   | SpatialRelateQuery
   | SpatialCompareQuery
-  | SpatialInterpretQuery;
+  | SpatialInterpretQuery
+  | SpatialRecallQuery;
 
 /** Work actually performed, charged even when the query is partial. */
 export interface SpatialWorkStats {
@@ -201,6 +363,7 @@ export interface SpatialResult {
   readonly relations?: readonly SpatialRelationRecord[];
   readonly comparison?: SpatialComparison;
   readonly assessments?: readonly SpatialAssessment[];
+  readonly recalledRegions?: readonly SpatialRecalledRegion[];
   readonly completion: SpatialCompletionStatus;
   readonly partialReasons?: readonly SpatialPartialReason[];
   readonly assessment: SpatialAssessmentStatus;
@@ -221,6 +384,7 @@ export const SPATIAL_RESULT_KEYS = [
   "relations",
   "comparison",
   "assessments",
+  "recalledRegions",
   "completion",
   "partialReasons",
   "assessment",
