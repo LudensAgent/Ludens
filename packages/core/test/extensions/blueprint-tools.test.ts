@@ -5451,5 +5451,82 @@ describe("blueprint__plan", () => {
       }, CTX));
       assert.equal(blocked.batch.some((c) => c.x === 1 && c.y === 71 && c.z === 1), false);
     });
+
+    await t.test("reconciles flowing non-source fluid targets as missing rather than matched", async () => {
+      const cases = [
+        {
+          label: "fluid source level=0 matches",
+          expect: "water",
+          actual: "water",
+          properties: { level: 0 } as Record<string, string | number | boolean> | undefined,
+          expectedCounts: { matched: 1, missing: 0, misplaced: 0 },
+        },
+        {
+          label: "falling fluid level=8 is missing (not matched or misplaced)",
+          expect: "water",
+          actual: "water",
+          properties: { level: 8 },
+          expectedCounts: { matched: 0, missing: 1, misplaced: 0 },
+        },
+        {
+          label: "flowing fluid string level='3' is missing",
+          expect: "water",
+          actual: "water",
+          properties: { level: "3" },
+          expectedCounts: { matched: 0, missing: 1, misplaced: 0 },
+        },
+        {
+          label: "fluid without level property still matches for legacy observations",
+          expect: "water",
+          actual: "water",
+          properties: undefined,
+          expectedCounts: { matched: 1, missing: 0, misplaced: 0 },
+        },
+        {
+          label: "non-fluid target ignores level property",
+          expect: "stone",
+          actual: "stone",
+          properties: { level: 8 },
+          expectedCounts: { matched: 1, missing: 0, misplaced: 0 },
+        },
+      ] as const;
+
+      for (const row of cases) {
+        const store = createInMemorySpatialBlueprintStore();
+        const cells = [{ x: 1, y: 70, z: 1, expect: row.expect }];
+        await store.save({
+          blueprintId: "fluid_check", revision: 1, status: "in_progress", title: "Fluid check",
+          ...buildBlueprintMetadata(cells), cells, updatedAt: 1,
+        });
+        const [tool] = createBlueprintTools({ store, fluidLabels: ["water", "lava"] });
+        const obs = {
+          x: 1, y: 70, z: 1, actual: row.actual,
+          ...(row.properties === undefined ? {} : { properties: row.properties }),
+        };
+        const res = parseBody<{ counts: { matched: number; missing: number; misplaced: number } }>(
+          await tool!.handler({ operation: "reconcile", blueprintId: "fluid_check", observed: [obs] }, CTX)
+        );
+        assert.partialDeepStrictEqual(res.counts, row.expectedCounts, row.label);
+      }
+
+      // Integrity audit also flags a fluid source degraded to flowing water (level=8).
+      const waterCells = [{ x: 1, y: 70, z: 1, expect: "water" }];
+      const completedRecord = {
+        blueprintId: "farm_water", revision: 1, status: "completed" as const, title: "Farm water",
+        ...buildBlueprintMetadata(waterCells), cells: waterCells, updatedAt: 1,
+        progress: {
+          blueprintId: "farm_water", revision: 1, status: "completed" as const, updatedAt: 1,
+          totalCells: 1, matchedCells: 1, missingCells: 0, misplacedCells: 0, unobservedCells: 0,
+          observedCellStatuses: { "1,70,1": "matched" as const },
+        },
+      };
+      const audit = auditBlueprintIntegrity(
+        completedRecord,
+        [{ x: 1, y: 70, z: 1, status: "observed", actual: "water", empty: false, properties: { level: 8 } }],
+        { fluidLabels: new Set(["water"]) },
+      );
+      assert.equal(audit.degraded, true);
+      assert.equal(audit.breachedSolidCount, 1);
+    });
   });
 });

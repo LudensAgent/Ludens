@@ -1933,35 +1933,75 @@ export function createBlueprintDesignSubagent(
       let footingY = min.y;
       const openBelow1 = new Set<string>();
       const openBelow2 = new Set<string>();
+      const solidBelowFloor = new Set<string>();
+      const solidAtOrBelow1 = new Set<string>();
       for (const { x, y, z, status, empty, actual } of observedCells) {
         if (
           status !== "observed" ||
           x < min.x || x > max.x ||
           z < min.z || z > max.z ||
-          y >= min.y || y < min.y - 4
+          y > min.y || y < min.y - 4
         ) {
           continue;
         }
         const isOpen =
           empty || actual === null || actual === "empty" || nonSupportingLabels.has(actual);
+        const colKey = `${x},${z}`;
+        if (y === min.y) {
+          if (!isOpen) solidAtOrBelow1.add(colKey);
+          continue;
+        }
         if (!isOpen) {
           if (y < footingY) footingY = y;
+          if (y === min.y - 1) {
+            solidAtOrBelow1.add(colKey);
+          } else if (y <= min.y - 3) {
+            solidBelowFloor.add(colKey);
+          }
         } else if (y === min.y - 1) {
-          openBelow1.add(`${x},${z}`);
+          openBelow1.add(colKey);
         } else if (y === min.y - 2) {
-          openBelow2.add(`${x},${z}`);
+          openBelow2.add(colKey);
         }
       }
-      let hollowBelowColumns = 0;
+      const hollowBelowCols: string[] = [];
       for (const col of openBelow1) {
-        if (openBelow2.has(col)) hollowBelowColumns += 1;
+        if (openBelow2.has(col)) hollowBelowCols.push(col);
       }
-      const hasHollowSpanBelow = hollowBelowColumns >= HOLLOW_SPAN_BELOW_COLUMN_THRESHOLD;
+      const hollowBelowColumns = hollowBelowCols.length;
+      const solidGroundCols = new Set<string>();
+      for (const col of solidAtOrBelow1) {
+        if (!openBelow1.has(col)) solidGroundCols.add(col);
+      }
+      let hasSolidGroundQuad = false;
+      for (const col of solidGroundCols) {
+        const sep = col.indexOf(",");
+        const cx = Number(col.slice(0, sep));
+        const cz = Number(col.slice(sep + 1));
+        if (
+          solidGroundCols.has(`${cx + 1},${cz}`) &&
+          solidGroundCols.has(`${cx},${cz + 1}`) &&
+          solidGroundCols.has(`${cx + 1},${cz + 1}`)
+        ) {
+          hasSolidGroundQuad = true;
+          break;
+        }
+      }
+      const allHollowColsHaveObservedFloor =
+        hollowBelowColumns > 0 && hollowBelowCols.every((col) => solidBelowFloor.has(col));
+      const isGroundSiteWithObservedPits =
+        hasSolidGroundQuad &&
+        solidGroundCols.size >= hollowBelowColumns &&
+        allHollowColsHaveObservedFloor;
+      const hasHollowSpanBelow =
+        hollowBelowColumns >= HOLLOW_SPAN_BELOW_COLUMN_THRESHOLD && !isGroundSiteWithObservedPits;
       const expandedVolume = (max.x - min.x + 1) * (max.y - footingY + 1) * (max.z - min.z + 1);
       const effectiveSiteBounds =
         !hasHollowSpanBelow && footingY < min.y && expandedVolume <= MAX_DESIGN_SITE_VOLUME
           ? { min: { ...min, y: footingY }, max }
           : siteBounds;
+      const expandedForObservedPit =
+        isGroundSiteWithObservedPits && effectiveSiteBounds.min.y < min.y;
       const siteSummary = summarizeObservedSiteForDesign(
         siteBounds,
         observedCells,
@@ -1975,6 +2015,11 @@ export function createBlueprintDesignSubagent(
         ...(hasHollowSpanBelow
           ? [
               `Observed open space (${hollowBelowColumns} columns >= 2 cells deep) exists directly below siteBounds.min.y (${min.y}); keep all planned cells at y >= ${min.y} and do not backfill the open space below.`,
+            ]
+          : []),
+        ...(expandedForObservedPit
+          ? [
+              `Observed ground pit (${hollowBelowColumns} columns >= 2 cells deep) with solid floor down to y=${effectiveSiteBounds.min.y}; siteBounds.min.y expanded from ${min.y} to ${effectiveSiteBounds.min.y} so observed pit cells can be backfilled from the floor up.`,
             ]
           : []),
         ...(actorPosition === undefined
@@ -2280,6 +2325,7 @@ export function createBlueprintDesignSubagent(
               {
                 nonSupportingLabels, inPlaceTransformations, equivalentMaterials, subgradeMaterials,
                 equivalentPlaceWithByTarget, toleratedEmptyLabels: new Set(options.domainSpec?.toleratedEmptyLabels),
+                fluidLabels: new Set(options.domainSpec?.fluidLabels),
               },
             )
           : {
