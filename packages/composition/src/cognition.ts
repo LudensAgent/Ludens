@@ -351,6 +351,10 @@ export interface CognitionLayer {
       readonly spaceId?: string;
     }[];
   }) => Promise<readonly BlueprintIntegrityAlert[]>;
+  /** Mark cached completed-blueprint patrol reports stale so the next patrol/run refreshes immediately. */
+  readonly invalidateBlueprintPatrol: () => void;
+  /** True when a prior world-mutating action invalidated cached patrol reports and no newer patrol has completed. */
+  readonly needsBlueprintPatrolRefresh: () => boolean;
   /** Synchronous snapshot of tracked blueprint-design subagent jobs for ephemeral tail projection. */
   readonly readBlueprintDesignJobs: () => readonly BlueprintDesignJobRecord[];
   disposeBlueprintDesigner(): Promise<void>;
@@ -1411,16 +1415,39 @@ export async function createCognitionLayer(
         onJobChanged: onDesignJobChanged,
       });
   const maxPatrolRegionCells = 24_000;
-  let patrolInFlight = false;
+  let patrolInFlightPromise: Promise<readonly BlueprintIntegrityAlert[]> | undefined;
+  let inFlightPatrolGeneration = -1;
   let lastPatrolAt = -Infinity;
+  let patrolGeneration = 0;
+  let completedPatrolGeneration = 0;
+  const invalidateBlueprintPatrol: CognitionLayer["invalidateBlueprintPatrol"] = () => {
+    patrolGeneration += 1;
+    lastPatrolAt = -Infinity;
+  };
+  const needsBlueprintPatrolRefresh: CognitionLayer["needsBlueprintPatrolRefresh"] = () =>
+    readObservedRegion !== undefined && completedPatrolGeneration < patrolGeneration;
   const patrolCompletedBlueprints: CognitionLayer["patrolCompletedBlueprints"] = async (patrolOptions) => {
     const signal = patrolOptions?.signal;
+    if (readObservedRegion === undefined || signal?.aborted) return readBlueprintIntegrityAlerts();
+    if (patrolInFlightPromise !== undefined) {
+      if (patrolOptions?.force !== true || patrolGeneration <= inFlightPatrolGeneration) {
+        return readBlueprintIntegrityAlerts();
+      }
+      while (patrolInFlightPromise !== undefined) {
+        const targetGeneration = patrolGeneration;
+        await patrolInFlightPromise.catch(() => undefined);
+        if (signal?.aborted) return readBlueprintIntegrityAlerts();
+        if (completedPatrolGeneration >= targetGeneration) {
+          return readBlueprintIntegrityAlerts();
+        }
+      }
+    }
     const now = clock();
-    if (readObservedRegion === undefined || patrolInFlight || signal?.aborted ||
-      (patrolOptions?.force !== true && now - lastPatrolAt < 15_000)) return readBlueprintIntegrityAlerts();
-    patrolInFlight = true;
+    if (patrolOptions?.force !== true && now - lastPatrolAt < 15_000) return readBlueprintIntegrityAlerts();
+    const runGeneration = patrolGeneration;
+    inFlightPatrolGeneration = runGeneration;
     lastPatrolAt = now;
-    try {
+    const run = (async (): Promise<readonly BlueprintIntegrityAlert[]> => {
       await initialBlueprints.catch(() => undefined);
       const liveSpaceId = normalizeBlueprintSpaceId(await resolveSpaceId?.());
       if (liveSpaceId !== undefined) {
@@ -1586,9 +1613,19 @@ export async function createCognitionLayer(
           }, summary);
         }
       }
+      if (!signal?.aborted) {
+        completedPatrolGeneration = Math.max(completedPatrolGeneration, runGeneration);
+      }
       return readBlueprintIntegrityAlerts();
+    })();
+    patrolInFlightPromise = run;
+    try {
+      return await run;
     } finally {
-      patrolInFlight = false;
+      if (patrolInFlightPromise === run) {
+        patrolInFlightPromise = undefined;
+        inFlightPatrolGeneration = -1;
+      }
     }
   };
   const blueprintTools = [
@@ -1633,6 +1670,8 @@ export async function createCognitionLayer(
     readFacilityApronReports,
     readBlueprintCultivationReports,
     patrolCompletedBlueprints,
+    invalidateBlueprintPatrol,
+    needsBlueprintPatrolRefresh,
     readBlueprintDesignJobs: () => activeDesignJobs,
     disposeBlueprintDesigner: () => designSubagent?.dispose() ?? Promise.resolve(),
   };

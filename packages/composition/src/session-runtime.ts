@@ -2690,10 +2690,28 @@ export async function createSessionRuntime(
         ...(space === undefined ? {} : { spaceId: space }),
       }));
   };
+  const refreshInvalidatedBlueprintPatrol = async (
+    sid: SessionId,
+    signal?: AbortSignal
+  ) => {
+    if (
+      input.host.readHealth().state !== "ready" ||
+      !cognition.needsBlueprintPatrolRefresh()
+    ) {
+      return;
+    }
+    await cognition.patrolCompletedBlueprints({
+      force: true,
+      anchors: readNearbyPatrolAnchors(sid),
+      ...(signal === undefined ? {} : { signal }),
+    }).catch(() => undefined);
+  };
   const refreshObservationsBeforeRun = async (sid: SessionId) => {
     await verifyCarriedInventory();
-    if (workspaceStore === undefined) return;
-    await observeOpenWorkspaces(workspaceStore, sid).catch(() => undefined);
+    if (workspaceStore !== undefined) {
+      await observeOpenWorkspaces(workspaceStore, sid).catch(() => undefined);
+    }
+    await refreshInvalidatedBlueprintPatrol(sid);
   };
   async function syncWorkspaceAgenda(updated: WorkingContext, previous: WorkingContext | null = null) {
     if (!agenda || updated.horizon === "project") return;
@@ -3153,6 +3171,13 @@ export async function createSessionRuntime(
         readOnly: isReadOnlyProbeSkillId(meta.skillId),
       });
     }
+    if (
+      (status === "completed" || status === "unknown") &&
+      meta.readOnlyOnly !== true &&
+      !isReadOnlyProbeSkillId(meta.skillId)
+    ) {
+      cognition.invalidateBlueprintPatrol();
+    }
     if (standingOrder) return;
     if (
       status === "completed" &&
@@ -3348,6 +3373,7 @@ export async function createSessionRuntime(
         reply.snapshot.status === "unknown"
       ) {
         recordTerminalExecution(request.executionId);
+        await refreshInvalidatedBlueprintPatrol(request.sessionId, signal);
         if (reply.snapshot.status !== "unknown") {
           reply = { ...reply, snapshot: await withTerminalFacts(reply.snapshot, reply.snapshot.status === "completed" ? derivedRoot : undefined) };
         }
@@ -3365,6 +3391,7 @@ export async function createSessionRuntime(
       if (reply.kind === "known") {
         consumeTerminalExecMeta(executionId, reply.snapshot.status, reply.snapshot.summary, clock());
         recordTerminalExecution(executionId);
+        await refreshInvalidatedBlueprintPatrol(sessionId, signal);
         if (reply.snapshot.status === "completed" || reply.snapshot.status === "failed" || reply.snapshot.status === "cancelled") {
           reply = { ...reply, snapshot: await withTerminalFacts(reply.snapshot, reply.snapshot.status === "completed" ? root : undefined) };
         }
@@ -3988,6 +4015,7 @@ export async function createSessionRuntime(
           !isReadOnlyProbeSkillId(material.report.root.skillId);
         if (completedMutatingSkill) {
           resetIdleWaitStreak();
+          cognition.invalidateBlueprintPatrol();
         }
         const { status } = material.report;
         if (
@@ -4533,17 +4561,22 @@ export async function createSessionRuntime(
           }
         }
         const force = trigger.type === "game_event" && isExplosionEventName(trigger.event);
-        if (force) lastExplosionAt = clock();
-        const patrol = cognition.patrolCompletedBlueprints({
-          force, anchors: readNearbyPatrolAnchors(observation.sessionId),
-        }).catch(() => undefined);
+        if (force) {
+          lastExplosionAt = clock();
+          cognition.invalidateBlueprintPatrol();
+        }
+        const patrol = !cognition.needsBlueprintPatrolRefresh()
+          ? cognition.patrolCompletedBlueprints({
+              force: false, anchors: readNearbyPatrolAnchors(observation.sessionId),
+            }).catch(() => undefined)
+          : undefined;
         beginRunHandoffTrace(observation.runId, observation.trigger);
         observer.push({
           kind: "wakeup_run_accepted",
           at: clock(),
           payload: observation,
         });
-        if (force && input.host.readHealth().state === "ready") await patrol;
+        if (patrol !== undefined) void patrol;
         await refreshObservationsBeforeRun(observation.sessionId);
       },
       onWakeupRunFinished: async (observation) => {
@@ -5474,11 +5507,7 @@ export async function createSessionRuntime(
               beginRunHandoffTrace(accepted.runId, runInput.trigger);
               if (runInput.trigger.type === "game_event" && isExplosionEventName(runInput.trigger.event)) {
                 lastExplosionAt = clock();
-                if (input.host.readHealth().state === "ready") {
-                  await cognition.patrolCompletedBlueprints({
-                    force: true, anchors: readNearbyPatrolAnchors(sessionId),
-                  }).catch(() => undefined);
-                }
+                cognition.invalidateBlueprintPatrol();
               }
               await callerOnAccepted?.(accepted);
               await refreshObservationsBeforeRun(sessionId);

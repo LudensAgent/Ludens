@@ -499,6 +499,22 @@ export interface BlueprintDesignDomainSpec {
    */
   readonly placementGeometryFailureReasons?: readonly string[];
   /**
+   * Optional deterministic pre-validation normalizer (for example, backfilling
+   * observed footing cavities inside `siteBounds` with domain subgrade before
+   * static validation). Must not silently rewrite explicit architectural cells
+   * or fabricate cells outside `siteBounds`.
+   */
+  readonly normalizeDesign?: (input: {
+    readonly title: string;
+    readonly cells: readonly SpatialBlueprintCell[];
+    readonly route: SpatialConstructionRoute;
+    readonly observedCells?: readonly SpatialBlueprintObservedCell[];
+    readonly siteBounds?: SpatialBlueprintBounds;
+  }) => {
+    readonly cells: readonly SpatialBlueprintCell[];
+    readonly route: SpatialConstructionRoute;
+  };
+  /**
    * Optional domain-specific static feasibility validator executed on every
    * Subagent design before persistence. Errors trigger bounded repair passes
    * and block invalid persistence; warnings are surfaced honestly to the Mind.
@@ -2314,6 +2330,22 @@ export function createBlueprintDesignSubagent(
             pruned.prunedCount === 0
               ? parsedCandidate
               : { ...parsedCandidate, cells: pruned.cells, route: pruned.route };
+          if (options.domainSpec?.normalizeDesign !== undefined) {
+            const normalized = options.domainSpec.normalizeDesign({
+              title: candidate.title,
+              cells: candidate.cells,
+              route: candidate.route,
+              observedCells,
+              siteBounds: effectiveSiteBounds,
+            });
+            if (normalized.cells !== candidate.cells || normalized.route !== candidate.route) {
+              candidate = {
+                ...candidate,
+                cells: normalized.cells,
+                route: normalized.route,
+              };
+            }
+          }
         } catch (parseError) {
           const msg = errorMessage(parseError);
           lastErrors = [`schema_error: ${msg}`];

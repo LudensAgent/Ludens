@@ -2882,6 +2882,95 @@ describe("createCognitionLayer", () => {
     });
   });
 
+  it("invalidates cached blueprint patrol reports immediately and waits through stale in-flight patrols", async () => {
+    const cells = [
+      { x: 0, y: 0, z: 0, expect: "bed" },
+      { x: 1, y: 0, z: 0, expect: "bed" },
+      { x: 2, y: 0, z: 0, expect: "bed" },
+      { x: 3, y: 0, z: 0, expect: "bed" },
+    ];
+    const blueprint = {
+      blueprintId: "farm_invalidation", title: "Farm", status: "completed", revision: 1,
+      updatedAt: 1, spaceId: "space-a", cells, ...buildBlueprintMetadata(cells),
+    } as const;
+    let planted = false;
+    let reads = 0;
+    let holdFirstRead: (() => void) | undefined;
+    let holdReadPromise: Promise<void> | undefined;
+    let firstReadStarted: (() => void) | undefined;
+    await withCognition(async (layer) => {
+      assert.equal(layer.needsBlueprintPatrolRefresh(), false);
+      await layer.patrolCompletedBlueprints();
+      assert.equal(reads, 1);
+      assert.equal(layer.readBlueprintCultivationReports()[0]?.bareCount, 4);
+
+      // Without invalidation, the 15s throttle retains cached reports.
+      planted = true;
+      await layer.patrolCompletedBlueprints();
+      assert.equal(reads, 1);
+      assert.equal(layer.readBlueprintCultivationReports()[0]?.bareCount, 4);
+
+      // Invalidating clears the 15s throttle immediately and marks refresh pending.
+      layer.invalidateBlueprintPatrol();
+      assert.equal(layer.needsBlueprintPatrolRefresh(), true);
+      await layer.patrolCompletedBlueprints();
+      assert.equal(reads, 2);
+      assert.equal(layer.needsBlueprintPatrolRefresh(), false);
+      assert.deepEqual(layer.readBlueprintCultivationReports(), []);
+
+      // Mid-flight invalidation forces a second fresh pass after the stale patrol finishes.
+      planted = false;
+      layer.invalidateBlueprintPatrol();
+      const firstStarted = new Promise<void>((resolve) => { firstReadStarted = resolve; });
+      holdReadPromise = new Promise<void>((resolve) => { holdFirstRead = resolve; });
+      const stalePatrol = layer.patrolCompletedBlueprints({ force: true });
+      await firstStarted;
+      planted = true;
+      layer.invalidateBlueprintPatrol();
+      assert.equal(layer.needsBlueprintPatrolRefresh(), true);
+      const freshPatrol = layer.patrolCompletedBlueprints({ force: true });
+      holdFirstRead?.();
+      await Promise.all([stalePatrol, freshPatrol]);
+      assert.equal(reads, 4);
+      assert.equal(layer.needsBlueprintPatrolRefresh(), false);
+      assert.deepEqual(layer.readBlueprintCultivationReports(), []);
+    }, {
+      initialBlueprints: [blueprint],
+      useSpatialMemory: false,
+      bootSpaceId: "space-a",
+      resolveSpaceId: () => "space-a",
+      blueprintDesigner: {
+        modelName: "architect",
+        model: { id: "unused-architect", async generate() { throw new Error("Unexpected design request"); } },
+        domainSpec: {
+          domainId: "test.geometry", representation: "voxel-3d", designPrompt: "Beds support crops.",
+          cultivationRules: { substrateLabels: ["bed"], crops: [{ crop: "grain", property: "stage", matureValue: 3, plantWith: "kernel" }] },
+        },
+      },
+      async observeSpatialRegion() {
+        reads += 1;
+        const snapshotPlanted = planted;
+        if (firstReadStarted !== undefined) {
+          const notify = firstReadStarted;
+          const gate = holdReadPromise;
+          firstReadStarted = undefined;
+          holdReadPromise = undefined;
+          notify();
+          await gate;
+        }
+        return cells.flatMap(({ x, y, z, expect }) => [
+          { x, y, z, status: "observed", actual: expect, empty: false },
+          {
+            x, y: y + 1, z, status: "observed",
+            actual: snapshotPlanted ? "grain" : "empty",
+            empty: !snapshotPlanted,
+            ...(snapshotPlanted ? { properties: { stage: 1 } } : {}),
+          },
+        ]);
+      },
+    });
+  });
+
   it("retains established in-progress cultivation until observations or blueprint status change", async (t) => {
     for (const [label, total, established, operation] of [
       ["four of eight, then paused", 8, 4, "pause"],

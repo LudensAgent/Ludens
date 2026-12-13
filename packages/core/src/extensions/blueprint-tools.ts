@@ -4380,6 +4380,7 @@ export function createBlueprintTools(
                 return {
                   batch, batchMode: "clear" as const, candidateVantages: [], stepReachableVantage: undefined, nextVantages,
                   needsSupportCount, actorOverlapSkipped: deferredOverlap.length, reachableNowCount,
+                  outOfReachCount: deferredOutOfReach.length,
                   needsVantageItems: deferredCleanup,
                   sealedClearCount, sealedMissingCount: missing.filter((item) => item.sealed).length,
                   occludedClearCount: deferredCleanup.length - sealedClearCount,
@@ -4387,8 +4388,9 @@ export function createBlueprintTools(
               }
 
               // Stage 1B: no clear steps reachable from current pose, but non-sealed removals remain.
-              // Stay in Stage 1 if a vantage exists or removals are out-of-reach/overlapping;
-              // fall through to Stage 2 only when all remaining removals are sealed or un-clearable.
+              // Keep executable `batch` empty so callers never receive out-of-reach or actor-overlapping
+              // steps as executable work; surface them via `needsVantageItems` and `candidateVantages`.
+              // Fall through to Stage 2 only when all remaining removals are sealed or un-clearable.
               if (remainingActionableClearCount > 0) {
                 const removalVantages = findCandidateVantages(geometry, cellByKey, nonRemovalExcludeKeys);
                 if (
@@ -4396,8 +4398,6 @@ export function createBlueprintTools(
                   deferredOutOfReach.length > 0 ||
                   deferredOverlap.length > 0
                 ) {
-                  const deferred = deferredOutOfReach.length ? deferredOutOfReach : deferredOverlap;
-                  if (deferred.length > 0) batch.push(...deferred.slice(0, maxCells));
                   const needsSupportCount =
                     reconciled.constructionAnalysis.counts.waitingOnBlueprint +
                     reconciled.constructionAnalysis.counts.needsTemporarySupport;
@@ -4407,7 +4407,12 @@ export function createBlueprintTools(
                     stepReachableVantage: removalVantages.stepReachableVantage,
                     nextVantages: [],
                     needsSupportCount, actorOverlapSkipped: deferredOverlap.length, reachableNowCount: 0,
-                    needsVantageItems: deferredCleanup,
+                    outOfReachCount: deferredOutOfReach.length,
+                    needsVantageItems: [
+                      ...deferredCleanup,
+                      ...deferredOutOfReach.map((item) => ({ ...item, reason: "out_of_reach" })),
+                      ...deferredOverlap.map((item) => ({ ...item, reason: "actor_overlap" })),
+                    ],
                     sealedClearCount, sealedMissingCount: missing.filter((item) => item.sealed).length,
                     occludedClearCount: deferredCleanup.length - sealedClearCount,
                   };
@@ -4733,11 +4738,12 @@ export function createBlueprintTools(
                 ? findCandidateVantages(geometry, cellByKey, scheduledKeys).candidateVantages.slice(0, 2)
                 : [];
             const actorOverlapSkipped = deferredOverlap.length;
-            if (operation === "next_batch" && batch.length === 0) {
-              // Construction batches also report blocked targets when there are no reachable steps.
-              const deferred = deferredOutOfReach.length ? deferredOutOfReach : deferredOverlap;
-              batch.push(...deferred.slice(0, maxCells));
-            }
+            const outOfReachCount =
+              deferredOutOfReach.length +
+              geometry.needsVantage.filter((item) =>
+                !plannedPlacementKeys.has(cellKey(item.x, item.y, item.z)) &&
+                item.outOfReach === true
+              ).length;
             if (batch.length === 0) {
               needsVantageItems.push(...sealedMissing.map(({ x, y, z, expect, actual }) => ({
                 x, y, z, expect, actual, action: "place_or_set", reason: "sealed",
@@ -4750,9 +4756,10 @@ export function createBlueprintTools(
               operation === "next_batch" && batch.length === 0 && !hasStage2Targets && deferredCleanup.length > 0
                 ? ("clear" as const)
                 : ("place" as const);
+            const includeDeferredInNeedsVantage = operation === "apron_batch" || batch.length === 0;
             return {
-              batch, batchMode: finalBatchMode, candidateVantages, stepReachableVantage, nextVantages, needsSupportCount, actorOverlapSkipped, reachableNowCount,
-              needsVantageItems: operation === "apron_batch" ? [
+              batch, batchMode: finalBatchMode, candidateVantages, stepReachableVantage, nextVantages, needsSupportCount, actorOverlapSkipped, reachableNowCount, outOfReachCount,
+              needsVantageItems: includeDeferredInNeedsVantage ? [
                 ...needsVantageItems,
                 ...deferredOutOfReach.map((item) => ({ ...item, reason: "out_of_reach" })),
                 ...deferredOverlap.map((item) => ({ ...item, reason: "actor_overlap" })),
@@ -5018,7 +5025,7 @@ export function createBlueprintTools(
 
           const {
             reconciliation: { data: reconciled, geometry }, batch, batchMode, candidateVantages, stepReachableVantage, nextVantages,
-            needsVantageItems, needsSupportCount, actorOverlapSkipped, reachableNowCount, sealedClearCount, sealedMissingCount, occludedClearCount,
+            needsVantageItems, needsSupportCount, actorOverlapSkipped, reachableNowCount, outOfReachCount, sealedClearCount, sealedMissingCount, occludedClearCount,
             repairScope, observedBreachCount,
           } = served;
           const phaseProgress = reconciled.phaseProgress?.find((phase) => phase.phaseId === activePhase?.phaseId);
@@ -5087,17 +5094,13 @@ export function createBlueprintTools(
                 canComplete && reachableNowCount === 0
                   ? `${completionHint}${cleanupHint.length > 0 ? ` ${cleanupHint}` : ""} Any remaining minor work is optional.`
                   : batch.length > 0
-                    ? batch.every((b) => b.overlapsActor === true)
-                      ? "Remaining ready cells overlap your current standing position — step aside first before placing/editing them."
-                      : reachableNowCount === 0
-                        ? `All listed cells are outside the ${geometry.reachLimit} block reach limit.`
-                        : batchMode === "clear"
-                          ? 'If you need a batch-editing skill, look it up with capability__list({ query: "batch" }). Clear stage: submit all listed clear/mine steps in order (top-down, near-to-far) in one batch call. Placements begin automatically once clearing finishes.' +
-                            (nextVantages.length > 0 ? " After this batch, nextVantages[0] reaches additional remaining cells in this phase." : "") +
-                            (canComplete ? ` ${completionHint}` : "")
-                          : 'If you need a batch-editing skill, look it up with capability__list({ query: "batch" }). Place stage: submit the listed steps in order in one batch call (bottom-up, far-to-near; convert transform_in_place cells directly without clearing them to empty first). Orientation-independent placements may omit support and face hints if the skill resolves visible adjacent supports.' +
-                            (nextVantages.length > 0 ? " After this batch, nextVantages[0] reaches additional remaining cells in this phase." : "") +
-                            (canComplete ? ` ${completionHint}` : "")
+                    ? batchMode === "clear"
+                      ? 'If you need a batch-editing skill, look it up with capability__list({ query: "batch" }). Clear stage: submit all listed clear/mine steps in order (top-down, near-to-far) in one batch call. Placements begin automatically once clearing finishes.' +
+                        (nextVantages.length > 0 ? " After this batch, nextVantages[0] reaches additional remaining cells in this phase." : "") +
+                        (canComplete ? ` ${completionHint}` : "")
+                      : 'If you need a batch-editing skill, look it up with capability__list({ query: "batch" }). Place stage: submit the listed steps in order in one batch call (bottom-up, far-to-near; convert transform_in_place cells directly without clearing them to empty first). Orientation-independent placements may omit support and face hints if the skill resolves visible adjacent supports.' +
+                        (nextVantages.length > 0 ? " After this batch, nextVantages[0] reaches additional remaining cells in this phase." : "") +
+                        (canComplete ? ` ${completionHint}` : "")
                     : phaseComplete
                       ? 'This phase is complete! Call operation:"next_batch" (without phaseId) to advance to the next incomplete phase.'
                       : reconciled.complete
@@ -5106,12 +5109,18 @@ export function createBlueprintTools(
                           ? "Re-observe the known breaches before planning placements."
                           : cleanupHint.length > 0
                             ? `${cleanupHint}${stepReachableVantage === undefined ? "" : " Use stepReachableVantage for a same-level move without climbing/dropping."}`
-                            : needsVantageCount > 0
-                              ? `${needsVantageCount} missing cell(s) have solid supports that are out of reach or not visible from your current eye position (see needsVantageSample); reposition before placing.` +
+                            : actorOverlapSkipped > 0 && needsVantageItems.length > 0 && needsVantageItems.every((item) => "reason" in item && item.reason === "actor_overlap")
+                              ? "Remaining ready cells overlap your current standing position (see needsVantageSample) — step aside first before placing/editing them." +
                                 (stepReachableVantage === undefined ? "" : " Use stepReachableVantage for a same-level move without climbing/dropping.")
-                              : needsSupportCount > 0
-                                ? `${needsSupportCount} missing cell(s) currently have no observed solid adjacent support; build lower/adjacent supports first or inspect surrounding ground.`
-                                : "Remaining cells in this phase are unobserved; move closer or look at them first.",
+                              : outOfReachCount > 0 && outOfReachCount === needsVantageCount
+                                ? `All ${outOfReachCount} remaining ready cell(s) are outside the ${geometry.reachLimit} block reach limit (see needsVantageSample); reposition before editing.` +
+                                  (stepReachableVantage === undefined ? "" : " Use stepReachableVantage for a same-level move without climbing/dropping.")
+                                : needsVantageCount > 0
+                                  ? `${needsVantageCount} missing cell(s) have solid supports that are out of reach or not visible from your current eye position (see needsVantageSample); reposition before placing.` +
+                                    (stepReachableVantage === undefined ? "" : " Use stepReachableVantage for a same-level move without climbing/dropping.")
+                                  : needsSupportCount > 0
+                                    ? `${needsSupportCount} missing cell(s) currently have no observed solid adjacent support; build lower/adjacent supports first or inspect surrounding ground.`
+                                    : "Remaining cells in this phase are unobserved; move closer or look at them first.",
             },
             maxResponseBytes,
             {

@@ -2343,7 +2343,9 @@ describe("blueprint__plan", () => {
       observed: [...damaged, ...[-1, 0, 1].map((y) => ({ x: 22, y, z: 0, actual: y === -1 ? "panel" : "empty" }))],
     }));
     assert.partialDeepStrictEqual(distant, {
-      batch: [{ ...regressed, action: "transform_in_place", withinReach: false }],
+      batch: [],
+      needsVantageCount: 1,
+      needsVantageSample: [{ ...regressed, action: "transform_in_place", withinReach: false, reason: "out_of_reach" }],
       candidateVantages: [{ x: 22, y: 0, z: 0, reachableTargets: 1 }],
     });
     const sealed = [
@@ -2916,13 +2918,16 @@ describe("blueprint__plan", () => {
       parseBody(await tool!.handler({
         operation: "define", blueprintId, title: "Covered surface", cells: [overhead, surface],
       }, CTX));
-      for (const [label, actorEyePosition, reachLimit, actual, expected] of [
-        ["both reachable", above, 4.2, "cover", [[71, "clear", true]]],
-        ["only surface reachable", beside, 2.1, "cover", [[71, "clear", false]]],
-        ["both out of reach", beside, 1, "cover", [[71, "clear", false]]],
-        ["overhead already empty", above, 4.2, "empty", [[70, "transform_in_place", true]]],
+      for (const [label, actorEyePosition, reachLimit, actual, expectedBatch, expectedDeferred] of [
+        ["both reachable", above, 4.2, "cover", [[71, "clear", true]], []],
+        ["only surface reachable", beside, 2.1, "cover", [], [[71, "clear", false, "out_of_reach"]]],
+        ["both out of reach", beside, 1, "cover", [], [[71, "clear", false, "out_of_reach"]]],
+        ["overhead already empty", above, 4.2, "empty", [[70, "transform_in_place", true]], []],
       ] as const) {
-        const { batch } = parseBody<{ batch: Array<{ y: number; action: string; withinReach?: boolean }> }>(
+        const { batch, needsVantageSample = [] } = parseBody<{
+          batch: Array<{ y: number; action: string; withinReach?: boolean }>;
+          needsVantageSample?: Array<{ y: number; action: string; withinReach?: boolean; reason?: string }>;
+        }>(
           await tool!.handler({
             operation: "next_batch", blueprintId, actorEyePosition, reachLimit,
             observed: [{ ...overhead, actual }, { ...surface, actual: "turf" }],
@@ -2930,8 +2935,13 @@ describe("blueprint__plan", () => {
         );
         assert.deepEqual(
           batch.map(({ y, action, withinReach }) => [y, action, withinReach]),
-          expected,
+          expectedBatch,
           `${nonSupportingLabels.length === 0 ? "solid" : "non-supporting"} cover, ${label}`
+        );
+        assert.deepEqual(
+          needsVantageSample.map(({ y, action, withinReach, reason }) => [y, action, withinReach, reason]),
+          expectedDeferred,
+          `${nonSupportingLabels.length === 0 ? "solid" : "non-supporting"} cover deferred, ${label}`
         );
       }
     }
@@ -2955,7 +2965,7 @@ describe("blueprint__plan", () => {
         ],
       }, CTX));
       const args = {
-        blueprintId, actorEyePosition: { x: 4.5, y: 3.5, z: 0.5 }, reachLimit: 5,
+        blueprintId, actorEyePosition: { x: 4.5, y: 3.5, z: 0.5 }, reachLimit: 6,
         observed: [
           { x: 0, y: 0, z: 3, actual: "cover" },
           { x: 1, y: 1, z: 0, actual: "empty" },
@@ -3002,21 +3012,32 @@ describe("blueprint__plan", () => {
     assert.deepEqual(reconciled.misplaced.map(({ x, y }) => [x, y]), [
       [72, 66], [74, 66], [74, 67], [74, 68], [74, 69], [74, 70], [74, 71],
     ]);
-    for (const [label, snapshot, reachLimit, expected] of [
-      ["pillar stands", observed, 8, [[74, 71], [74, 70], [74, 69], [74, 68], [74, 67], [74, 66]]],
-      ["top outside reach", observed.slice(1), 4, [[74, 71], [74, 70]]],
-      ["footing only", [{ ...footing, actual: "temporary" }], 8, [[72, 66]]],
+    for (const [label, snapshot, reachLimit, expectedBatch, expectedDeferred] of [
+      ["pillar stands", observed, 8, [[74, 71], [74, 70], [74, 69], [74, 68], [74, 67], [74, 66]], []],
+      ["top outside reach", observed.slice(1), 4, [], [[74, 71], [74, 70]]],
+      ["footing only", [{ ...footing, actual: "temporary" }], 8, [[72, 66]], []],
     ] as const) {
-      const result = parseBody<{ batch: Array<{ x: number; y: number; action: string; withinReach?: boolean }> }>(
+      const result = parseBody<{
+        batch: Array<{ x: number; y: number; action: string; withinReach?: boolean }>;
+        needsVantageSample?: Array<{ x: number; y: number; action: string; withinReach?: boolean; reason?: string }>;
+      }>(
         await tool.handler({
           operation: "next_batch", blueprintId, observed: snapshot,
           actorPosition: { x: 71.84, y: 67, z: 0.5 }, reachLimit,
         }, CTX)
       );
-      assert.deepEqual(result.batch.map(({ x, y }) => [x, y]), expected, label);
+      assert.deepEqual(result.batch.map(({ x, y }) => [x, y]), expectedBatch, label);
       assert.ok(result.batch.every(({ action }) => action === "clear"), label);
       if (label === "top outside reach") {
-        assert.ok(result.batch.every((cell) => cell.withinReach === false), label);
+        assert.deepEqual(
+          (result.needsVantageSample ?? []).map(({ x, y }) => [x, y]),
+          expectedDeferred,
+          label
+        );
+        assert.ok(
+          (result.needsVantageSample ?? []).every((cell) => cell.action === "clear" && cell.withinReach === false && cell.reason === "out_of_reach"),
+          label
+        );
       }
     }
   });
@@ -6067,5 +6088,79 @@ describe("blueprint__plan", () => {
         assert.equal(sRes.needsVantageCount, 1);
       });
     });
+  });
+
+  it("never places out-of-reach or actor-overlapping cells into executable next_batch", async () => {
+    const cases = [
+      {
+        label: "Stage 1 clear out-of-reach",
+        cells: [{ x: 10, y: 70, z: 0, expect: "panel" }],
+        observed: [
+          { x: 10, y: 70, z: 0, actual: "rubbish" },
+          { x: 10, y: 69, z: 0, actual: "stone" },
+          { x: 8, y: 69, z: 0, actual: "stone" },
+          { x: 8, y: 70, z: 0, actual: "empty" },
+          { x: 8, y: 71, z: 0, actual: "empty" },
+        ],
+        actorPosition: { x: 0.5, y: 70, z: 0.5 },
+        expectedBatchMode: "clear",
+        expectedReason: "out_of_reach",
+        expectedHint: /outside the 4\.2 block reach limit/,
+      },
+      {
+        label: "Stage 1 clear actor-overlap",
+        cells: [{ x: 0, y: 70, z: 0, expect: "panel" }],
+        observed: [
+          { x: 0, y: 70, z: 0, actual: "rubbish" },
+          { x: 0, y: 69, z: 0, actual: "stone" },
+          { x: 2, y: 69, z: 0, actual: "stone" },
+          { x: 2, y: 70, z: 0, actual: "empty" },
+          { x: 2, y: 71, z: 0, actual: "empty" },
+        ],
+        actorPosition: { x: 0.5, y: 70, z: 0.5 },
+        expectedBatchMode: "clear",
+        expectedReason: "actor_overlap",
+        expectedHint: /overlap your current standing position/,
+      },
+      {
+        label: "Stage 2 placement actor-overlap",
+        cells: [{ x: 0, y: 70, z: 0, expect: "panel" }],
+        observed: [
+          { x: 0, y: 70, z: 0, actual: "empty" },
+          { x: 0, y: 69, z: 0, actual: "stone" },
+          { x: 2, y: 69, z: 0, actual: "stone" },
+          { x: 2, y: 70, z: 0, actual: "empty" },
+          { x: 2, y: 71, z: 0, actual: "empty" },
+        ],
+        actorPosition: { x: 0.5, y: 70, z: 0.5 },
+        expectedBatchMode: "place",
+        expectedReason: "actor_overlap",
+        expectedHint: /overlap your current standing position/,
+      },
+    ] as const;
+    for (const c of cases) {
+      const store = createInMemorySpatialBlueprintStore();
+      const [tool] = createBlueprintTools({ store });
+      parseBody(await tool!.handler({ operation: "define", blueprintId: "strict_batch", title: c.label, cells: c.cells }, CTX));
+      const res = parseBody<{
+        batchMode?: string;
+        batch: unknown[];
+        needsVantageCount?: number;
+        needsVantageSample?: Array<{ reason?: string; withinReach?: boolean; overlapsActor?: boolean }>;
+        candidateVantages?: unknown[];
+        hint: string;
+      }>(await tool!.handler({
+        operation: "next_batch",
+        blueprintId: "strict_batch",
+        observed: c.observed,
+        actorPosition: c.actorPosition,
+      }, CTX));
+      assert.equal(res.batchMode, c.expectedBatchMode, c.label);
+      assert.deepEqual(res.batch, [], `${c.label}: executable batch must remain empty`);
+      assert.equal(res.needsVantageCount, 1, c.label);
+      assert.equal(res.needsVantageSample?.[0]?.reason, c.expectedReason, c.label);
+      assert.ok((res.candidateVantages?.length ?? 0) >= 1, c.label);
+      assert.match(res.hint, c.expectedHint, c.label);
+    }
   });
 });
