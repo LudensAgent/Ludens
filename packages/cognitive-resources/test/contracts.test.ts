@@ -5,6 +5,7 @@ import {
   CONTRACT_VERSION,
   DomainProviderError,
   isDomainProviderError,
+  normalizeDomainProviderError,
   parseConfidence,
   parseDomainOperationDeclaration,
   parseEvidenceRef,
@@ -620,5 +621,134 @@ test("invalid shared contract values fail with field paths", () => {
 
   for (const entry of cases) {
     expectInvalid(entry.run, entry.path, entry.id);
+  }
+});
+
+test("isDomainProviderError and normalizeDomainProviderError recognize local and cross-bundle errors", () => {
+  class CrossRealmDomainProviderError extends Error {
+    readonly code: string;
+    readonly retryable: boolean;
+    readonly details?: unknown;
+    constructor(
+      code: string,
+      message: string,
+      retryable: boolean,
+      details?: unknown,
+    ) {
+      super(message);
+      this.name = "DomainProviderError";
+      this.code = code;
+      this.retryable = retryable;
+      if (details !== undefined) {
+        this.details = details;
+      }
+    }
+  }
+
+  const brand = Symbol.for("ludens.cognitive-resources.DomainProviderError");
+  const localError = new DomainProviderError(
+    "provider_unavailable",
+    "local failure",
+    { retryable: true, details: { reason: "closed" } },
+  );
+  const crossRealmError = new CrossRealmDomainProviderError(
+    "provider_unavailable",
+    "spatial memory is not initialized",
+    false,
+    { phase: "closed" },
+  );
+  const brandedObject = {
+    [brand]: true,
+    code: "permission_denied",
+    retryable: false,
+    message: "scope mismatch",
+  };
+
+  const cases: readonly {
+    readonly id: string;
+    readonly input: unknown;
+    readonly expectedMatch: boolean;
+    readonly expectedCode?: string;
+    readonly expectedMessage?: string;
+    readonly expectedRetryable?: boolean;
+    readonly expectSameRef?: boolean;
+  }[] = [
+    {
+      id: "same-realm DomainProviderError",
+      input: localError,
+      expectedMatch: true,
+      expectedCode: "provider_unavailable",
+      expectedMessage: "local failure",
+      expectedRetryable: true,
+      expectSameRef: true,
+    },
+    {
+      id: "cross-bundle Error subclass",
+      input: crossRealmError,
+      expectedMatch: true,
+      expectedCode: "provider_unavailable",
+      expectedMessage: "spatial memory is not initialized",
+      expectedRetryable: false,
+    },
+    {
+      id: "branded cross-realm error object",
+      input: brandedObject,
+      expectedMatch: true,
+      expectedCode: "permission_denied",
+      expectedMessage: "scope mismatch",
+      expectedRetryable: false,
+    },
+    {
+      id: "unknown error code rejected",
+      input: new CrossRealmDomainProviderError("bogus_code", "bad", false),
+      expectedMatch: false,
+    },
+    {
+      id: "array details rejected",
+      input: new CrossRealmDomainProviderError(
+        "invalid_input",
+        "bad",
+        false,
+        ["not", "record"],
+      ),
+      expectedMatch: false,
+    },
+    {
+      id: "non-boolean retryable rejected",
+      input: Object.assign(new Error("bad"), {
+        name: "DomainProviderError",
+        code: "invalid_input",
+        retryable: "yes",
+      }),
+      expectedMatch: false,
+    },
+    {
+      id: "plain Error rejected",
+      input: new Error("plain"),
+      expectedMatch: false,
+    },
+    {
+      id: "null rejected",
+      input: null,
+      expectedMatch: false,
+    },
+  ];
+
+  for (const entry of cases) {
+    assert.equal(isDomainProviderError(entry.input), entry.expectedMatch, entry.id);
+    const normalized = normalizeDomainProviderError(entry.input);
+    if (!entry.expectedMatch) {
+      assert.equal(normalized, null, `${entry.id}: normalized`);
+      continue;
+    }
+    assert.ok(normalized instanceof DomainProviderError, `${entry.id}: instanceof`);
+    assert.equal(normalized.code, entry.expectedCode, `${entry.id}: code`);
+    assert.equal(normalized.message, entry.expectedMessage, `${entry.id}: message`);
+    assert.equal(normalized.retryable, entry.expectedRetryable, `${entry.id}: retryable`);
+    if (entry.expectSameRef) {
+      assert.equal(normalized, entry.input, `${entry.id}: same ref`);
+    } else {
+      assert.equal(normalized.cause, entry.input, `${entry.id}: preserves cause`);
+    }
   }
 });

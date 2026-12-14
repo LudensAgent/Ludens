@@ -13,6 +13,8 @@ import { performance } from "node:perf_hooks";
 import {
   DomainProviderError,
   CONTRACT_VERSION,
+  isDomainProviderError,
+  normalizeDomainProviderError,
   type ResourceDiagnostics,
   type ResourceIssue,
 } from "@ludensagent/cognitive-resources/contracts";
@@ -363,13 +365,12 @@ function withTimeout<T>(
       (value) => finish(undefined, value),
       (error: unknown) =>
         finish(
-          error instanceof DomainProviderError
-            ? error
-            : new DomainProviderError(
-                "provider_unavailable",
-                "spatial knowledge lookup failed",
-                { retryable: true, cause: error },
-              ),
+          normalizeDomainProviderError(error) ??
+            new DomainProviderError(
+              "provider_unavailable",
+              "spatial knowledge lookup failed",
+              { retryable: true, cause: error },
+            ),
         ),
     );
     if (signal?.aborted === true) {
@@ -1716,7 +1717,7 @@ export function createSpatialCognitionProvider(
       );
     } catch (error) {
       if (
-        error instanceof DomainProviderError &&
+        isDomainProviderError(error) &&
         error.code === "unsupported_operation"
       ) {
         return unsupportedResult(

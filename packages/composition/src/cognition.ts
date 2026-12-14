@@ -13,12 +13,13 @@ import { createAffectCognitionModule, type AffectCognitionState } from "@ludensa
 import { join } from "node:path";
 import { scheduler } from "node:timers/promises";
 
-import type {
-  EvidenceRef,
-  Freshness,
-  ResourceDiagnostics,
-  ResourceRef,
-  ResourceScope,
+import {
+  DomainProviderError,
+  type EvidenceRef,
+  type Freshness,
+  type ResourceDiagnostics,
+  type ResourceRef,
+  type ResourceScope,
 } from "@ludensagent/cognitive-resources/contracts";
 import type {
   KnowledgeProvider,
@@ -63,6 +64,7 @@ import {
   createSpatialFactsBridge,
   deriveSpatialReadLimits,
   SPATIAL_DEFAULT_LIMITS,
+  type SpatialFactsPort,
   type SpatialReadTarget,
   type SpatialRecallConcept,
   type SpatialScope,
@@ -565,20 +567,35 @@ export async function createCognitionLayer(
     | undefined;
   if (options.spatial !== undefined && options.host.spatialFacts !== undefined) {
     const spatial = options.spatial;
-    const spatialPort = options.host.spatialFacts;
     const initialBinding =
       spatial.binding ??
       mapL3SpatialWorldBinding(options.environment, {
         sourceProviderId: spatial.sourceProviderId,
         allowDefaultGeneration: true,
       });
-    const bind = (scope: SpatialScope, binding: SpatialWorldBinding) => {
-      const bridge = createSpatialFactsBridge({ port: spatialPort, binding, clock });
+    const bind = (
+      port: SpatialFactsPort,
+      scope: SpatialScope,
+      binding: SpatialWorldBinding,
+    ) => {
+      const bridge = createSpatialFactsBridge({ port, binding, clock });
       const provider = createSpatialCognitionProvider({ facts: bridge, clock });
-      return { scope, bridge, provider };
+      return { port, scope, bridge, provider };
     };
-    let cached = bind(spatialTargetScope(options.environment, spatial), initialBinding);
+    let cached = bind(
+      options.host.spatialFacts,
+      spatialTargetScope(options.environment, spatial),
+      initialBinding,
+    );
     const resolveContext = (liveSpaceId?: string) => {
+      const livePort = options.host.spatialFacts;
+      if (livePort === undefined) {
+        throw new DomainProviderError(
+          "provider_unavailable",
+          "spatial facts port is unavailable",
+          { retryable: true },
+        );
+      }
       const observed = liveSpaceId?.trim();
       const spaceId = observed && observed !== "unknown" ? observed : cached.scope.spaceId;
       const live = options.host.readSpatialIdentity?.(spaceId);
@@ -588,10 +605,13 @@ export async function createCognitionLayer(
       };
       const scope = live?.scope ?? { ...cached.scope, spaceId, sourceEpoch: binding.sourceEpoch };
       if (
+        livePort !== cached.port ||
         binding.sourceEpoch !== cached.bridge.binding.sourceEpoch ||
+        binding.environmentBindingId !== cached.bridge.binding.environmentBindingId ||
+        binding.environmentRevision !== cached.bridge.binding.environmentRevision ||
         scope.spaceId !== cached.scope.spaceId
       ) {
-        cached = bind(scope, binding);
+        cached = bind(livePort, scope, binding);
       } else {
         cached.scope = scope;
       }
