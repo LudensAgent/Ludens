@@ -2893,23 +2893,77 @@ describe("batch B ledger denoising and strategic facts", () => {
     assert.equal(Math.round(entry?.knownCommuteM ?? 0), 17);
   });
 
-  it("accumulates interchangeable metric needs under one recurrence key", () => {
+  it("accumulates interchangeable metric needs (key, unit aliases, contributors) under one recurrence key and prioritizes metric burn/storage", () => {
     const resourceMetrics = { energy: {
-      unit: "MJ", perUnit: { ration_a: 4, ration_b: 4 }, excludedItems: ["stale_ration"],
+      unit: "energyPts", perUnit: { ration_a: 4, ration_b: 4 }, excludedItems: ["stale_ration"],
     } } as const;
     const tracker = createGoalProgressTracker({ sessionKey: "recurring-metric", resourceMetrics });
     const declare = (workspaceId: string, resource: string, quantity: number, at: number) =>
       tracker.recordRun({ workspace: workspace({ workspaceId, needs: [{ resource, quantity }] }), at, hasToolCalls: false });
     declare("a", "ration_a", 6, 1_000);
-    declare("b", "ration_b", 4, 2_000);
-    declare("c", "energy", 8, 3_000);
-    declare("d", "stale_ration", 2, 4_000);
-    declare("e", "stale_ration", 3, 5_000);
-    declare("f", "stale_ration", 5, 6_000);
-    assert.deepEqual(tracker.runtimeFacts(6_000)?.recurringResupplyFacts, [
+    declare("b", "energyPts", 12, 2_000);
+    declare("c", "energy_pts", 18, 3_000);
+    declare("d", "energy", 8, 4_000);
+    declare("e", "stale_ration", 2, 5_000);
+    declare("f", "stale_ration", 3, 6_000);
+    declare("g", "stale_ration", 5, 7_000);
+    assert.deepEqual(tracker.runtimeFacts(7_000)?.recurringResupplyFacts, [
       { resource: "stale_ration", stageCount: 3, quantities: [5, 3, 2] },
-      { resource: "energy", stageCount: 3, quantities: [8, 4, 6] },
+      { resource: "energy", stageCount: 4, quantities: [8, 18, 12, 6] },
     ]);
+
+    // Declaring a unit alias ("energypts") in active needs must prioritize the
+    // canonical metric entry in sessionBurnRates and count verified storage stock.
+    const unitNeedProject = workspace({
+      workspaceId: "proj-unit",
+      horizon: "project",
+      needs: [{ resource: "energypts", quantity: 12 }],
+      milestones: [{ id: "m", status: "active", title: "Target", updatedAt: 0 }],
+    });
+    const unitNeedStage = workspace({
+      workspaceId: "stg-unit",
+      horizon: "stage",
+      goalKind: "gathering",
+      needs: [{ resource: "energypts", quantity: 12 }],
+    });
+    tracker.observeWorld({
+      workspace: unitNeedStage,
+      at: 10_000,
+      worldLedger: {
+        carriedCounts: new Map([["ration_a", 2], ["bulk_rock", 200], ["torch", 100], ["plank", 100], ["arrow", 100]]),
+      },
+    });
+    tracker.observeWorld({
+      workspace: unitNeedStage,
+      at: 610_000,
+      worldLedger: {
+        carriedCounts: new Map([["ration_a", 1], ["bulk_rock", 100], ["torch", 50], ["plank", 50], ["arrow", 50]]),
+        verifiedContainers: new Map([["chest_1", { counts: new Map([["ration_b", 3]]) }]]),
+        verifiedStorageCounts: new Map([["ration_b", 3]]),
+        storageComplete: true,
+      },
+    });
+    const burnRates = tracker.runtimeFacts(610_000)?.sessionBurnRates ?? [];
+    assert.equal(burnRates[0]?.resource, "energy", "unit-alias need must prioritize canonical metric in sessionBurnRates");
+    assert.equal(burnRates[0]?.kind, "metric");
+    assert.equal(burnRates[0]?.consumed, 4);
+
+    const storageTracker = createGoalProgressTracker({ sessionKey: "storage-unit-alias", resourceMetrics });
+    storageTracker.observeWorld({
+      workspace: unitNeedProject,
+      parentProject: unitNeedProject,
+      at: 0,
+      worldLedger: {
+        carriedCounts: new Map([["ration_a", 0]]),
+        verifiedContainers: new Map([["c1", { counts: new Map([["ration_b", 3]]) }]]),
+        verifiedStorageCounts: new Map([["ration_b", 3]]),
+        storageComplete: true,
+      },
+    });
+    assert.equal(
+      storageTracker.runtimeFacts(0)?.storageSummaryFact,
+      "Storage distribution fact: 1 verified container(s), 0 unverified remembered container(s); all 1 declared/tracked resources have verified stored stock"
+    );
   });
 
   it("summarizes verified and remembered container distribution only at strategic boundaries", () => {

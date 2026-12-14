@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   extractWorkspaceAnchorLocations, parseAssetDurability, resolveEffectiveGoalKind,
+  resolveResourceMetric,
   type ApproachExpenditureLedgerFact, type WorkingContextApproach,
 } from "@ludensagent/core/context-state";
 import {
@@ -3294,6 +3295,25 @@ test("ResourceMetricCatalog aggregates interchangeable supplies in Declared need
       ],
       forbidden: [/MJ|bonus/],
     },
+    {
+      label: "declared need using metric unit alias resolves carried and stored metric totals",
+      target: workspaceOf({
+        horizon: "stage",
+        goalKind: "gathering",
+        goal: "Top up expedition fuel",
+        needs: [{ resource: "mj", quantity: 60 }],
+        checklist: [{ id: "chk_1", text: "Stockpile fuel", status: "active", updatedAt: 1_000 }],
+      }),
+      facts: {
+        resourceMetrics: catalog,
+        assetCounts: new Map([["coal_block", 4], ["timber", 3]]),
+        verifiedStorageAssetCounts: new Map([["peat", 5]]),
+      },
+      expected: [
+        "Declared needs (carried and verified storage vs budget): mj 47 MJ carried + 10 MJ stored / 60 MJ [short 3 MJ]",
+        "Observed carried shortfalls: mj short 13 MJ.",
+      ],
+    },
   ];
 
   for (const c of cases) {
@@ -3305,6 +3325,36 @@ test("ResourceMetricCatalog aggregates interchangeable supplies in Declared need
       assert.doesNotMatch(overview, pattern, c.label);
     }
   }
+});
+
+test("resolveResourceMetric resolves unique unit aliases without hijacking item names or ambiguous units", () => {
+  const catalog = {
+    primary_pool: { unit: "fuelPts", perUnit: { ration_a: 5, coal: 8 }, excludedItems: ["bad_ration"] },
+    secondary_pool: { unit: "sat", perUnit: { ration_a: 6 } },
+    item_named_unit: { unit: "coal", perUnit: { peat: 2 } },
+    dup_a: { unit: "sharedUnit", perUnit: { cell_a: 1 } },
+    dup_b: { unit: "shared_unit", perUnit: { cell_b: 1 } },
+  } as const;
+
+  const cases: ReadonlyArray<{ readonly label: string; readonly input: string; readonly expectedKey: string | undefined }> = [
+    { label: "exact key", input: "primary_pool", expectedKey: "primary_pool" },
+    { label: "normalized key", input: "PRIMARY-POOL", expectedKey: "primary_pool" },
+    { label: "exact unit", input: "fuelPts", expectedKey: "primary_pool" },
+    { label: "lowercase unit", input: "fuelpts", expectedKey: "primary_pool" },
+    { label: "underscore/hyphen separated compact unit", input: "fuel_pts", expectedKey: "primary_pool" },
+    { label: "secondary unique unit", input: "SAT", expectedKey: "secondary_pool" },
+    { label: "never hijacks perUnit item name matching another metric unit", input: "coal", expectedKey: undefined },
+    { label: "never hijacks excluded item name", input: "bad_ration", expectedKey: undefined },
+    { label: "ordinary contributor item returns undefined", input: "ration_a", expectedKey: undefined },
+    { label: "ambiguous normalized/compact unit across two metrics returns undefined", input: "sharedUnit", expectedKey: undefined },
+    { label: "ambiguous underscore variant across two metrics returns undefined", input: "shared_unit", expectedKey: undefined },
+    { label: "empty input returns undefined", input: "   ", expectedKey: undefined },
+  ];
+
+  for (const c of cases) {
+    assert.equal(resolveResourceMetric(c.input, catalog)?.key, c.expectedKey, c.label);
+  }
+  assert.equal(resolveResourceMetric("fuelPts", undefined), undefined, "absent catalog");
 });
 
 test("separates loss channels and expands the approach ledger only for macro retrospectives", () => {

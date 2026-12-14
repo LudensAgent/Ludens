@@ -4577,4 +4577,81 @@ describe("Session Driver", () => {
       await recoveryDriver.stop("s-cont-err");
     }
   });
+
+  it("schedules fast follow-up when a closed stage boundary awaits deliberate planning", async () => {
+    let now = 1_000;
+    let pendingBoundary = true;
+    const scheduledDelays: number[] = [];
+    const runTriggers: unknown[] = [];
+
+    const boundaryDriver = createSessionDriver({
+      service: {
+        get: async () => ({ phase: "running" }),
+        spec: async () => ({
+          driver: { idleHeartbeatSeconds: 30, prePlanDelayMs: 0 },
+          limits: { maxRunsPerHour: 100, maxConsecutiveFailedRuns: 5 },
+        }),
+        workspace: async () => ({ lifecycle: "closed" }),
+        hasPendingClosedStageBoundary: () => pendingBoundary,
+        openingRunInput: async () => null,
+        markOpeningDelivered: async () => undefined,
+        recordRunFinished: async () => undefined,
+        subscribeReflexTriggers: () => () => undefined,
+        adapterHealth: () => ({ status: "healthy" }),
+        flushLearning: async () => undefined,
+        driverPort: async () => ({
+          sessionId: "ses_boundary",
+          observer: { subscribe: () => () => undefined, history: () => [] },
+          runtime: {
+            getSessionStatus: async () => ({
+              activeRun: undefined,
+              openExecutionIds: [],
+              runningExecutionIds: [],
+            }),
+            getPendingEventCount: async () => 0,
+            processPendingEvents: async () => ({ wakeup: { started: false } }),
+            run: async (input: { trigger: unknown }) => {
+              runTriggers.push(input.trigger);
+              pendingBoundary = false;
+              return { runId: "run_boundary", status: "completed", endReason: "final_response" };
+            },
+          },
+          drainSignals: () => [],
+        }),
+      } as never,
+      wakeups: {
+        read: async () => null,
+        clear: async () => undefined,
+        schedule: async () => undefined,
+        subscribe: () => () => undefined,
+      } as never,
+      clock: () => now,
+      timer: {
+        schedule: (delayMs) => {
+          scheduledDelays.push(delayMs);
+          return () => undefined;
+        },
+      },
+    });
+
+    try {
+      await boundaryDriver.start("s-boundary");
+      // Opening tick found no openingRunInput and closed workspace, yet pendingBoundary=true
+      // must schedule the 3s fast follow-up instead of sleeping 30s.
+      assert.equal(runTriggers.length, 0);
+      assert.equal(scheduledDelays.at(-1), 3_000, "pending closed-stage boundary uses fast 3s follow-up");
+
+      now += 3_000;
+      await boundaryDriver.tick("s-boundary");
+      assert.equal(runTriggers.length, 1, "fast follow-up triggers idle_heartbeat planning turn at +3s");
+      assert.deepEqual(runTriggers[0], { type: "scheduled", reason: "idle_heartbeat" });
+      assert.equal(
+        scheduledDelays.at(-1),
+        60_000,
+        "after boundary is consumed with no open stage or tool calls, driver exits fast follow-up and backs off to 60s"
+      );
+    } finally {
+      await boundaryDriver.stop("s-boundary");
+    }
+  });
 });

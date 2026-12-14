@@ -457,3 +457,181 @@ test("removeFindingIds on update and parent retirement via removeAnchorIds/remov
   assert.deepEqual(updatedParent?.findings.map((f) => f.statement), ["Verified shaft route"]);
   assert.deepEqual(updatedParent?.constraints.map((c) => c.text), ["Keep real guard"]);
 });
+
+test("context__workspace exposes configured resourceMetrics keys and units in needs schema", () => {
+  const { store, limits } = createTestStore();
+  const [plainTool] = createWorkspaceTools({ store, limits });
+  const plainNeeds = (plainTool.parameters as {
+    properties: { needs: { items: { properties: { resource: { description?: string } } } } };
+  }).properties.needs;
+  assert.equal(plainNeeds.items.properties.resource.description, undefined);
+
+  const [metricTool] = createWorkspaceTools({
+    store,
+    limits,
+    resourceMetrics: {
+      energy: { unit: "MJ", perUnit: { cell: 5 } },
+      reserve: { perUnit: { pack: 2 } },
+    },
+  });
+  const metricNeeds = (metricTool.parameters as {
+    properties: { needs: { items: { properties: { resource: { description?: string } } } } };
+  }).properties.needs;
+  assert.equal(
+    metricNeeds.items.properties.resource.description,
+    "Exact item ID, or one of the aggregate resource metric keys: energy (unit: MJ), reserve."
+  );
+});
+
+test("same-Run stage create after closing a stage in fast mode is deferred so next turn escalates to deliberate", async () => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly mode: "fast" | "deliberate";
+    readonly deferPolicy: boolean;
+    readonly closeVia: "close" | "update";
+    readonly createRunId: string;
+    readonly createArgs: Record<string, unknown>;
+    readonly expectCloseHint: boolean;
+    readonly expectCreateStatus: "completed" | "failed";
+  }> = [
+    {
+      label: "fast mode blocks same-Run stage create after operation:close",
+      mode: "fast",
+      deferPolicy: true,
+      closeVia: "close",
+      createRunId: "run_1",
+      createArgs: { operation: "create", horizon: "stage", goal: "Next step" },
+      expectCloseHint: true,
+      expectCreateStatus: "failed",
+    },
+    {
+      label: "fast mode blocks same-Run stage create after update lifecycle:closed",
+      mode: "fast",
+      deferPolicy: true,
+      closeVia: "update",
+      createRunId: "run_1",
+      createArgs: { operation: "create", horizon: "stage", goal: "Next step" },
+      expectCloseHint: true,
+      expectCreateStatus: "failed",
+    },
+    {
+      label: "fast mode allows subsequent Run to create stage even if still fast (no deadlock)",
+      mode: "fast",
+      deferPolicy: true,
+      closeVia: "close",
+      createRunId: "run_2",
+      createArgs: { operation: "create", horizon: "stage", goal: "Next step" },
+      expectCloseHint: true,
+      expectCreateStatus: "completed",
+    },
+    {
+      label: "deliberate mode allows same-Run close -> create without deferral hint",
+      mode: "deliberate",
+      deferPolicy: true,
+      closeVia: "close",
+      createRunId: "run_1",
+      createArgs: { operation: "create", horizon: "stage", goal: "Planned stage" },
+      expectCloseHint: false,
+      expectCreateStatus: "completed",
+    },
+    {
+      label: "emergency (deferPolicy=false) allows same-Run close -> create in fast mode",
+      mode: "fast",
+      deferPolicy: false,
+      closeVia: "close",
+      createRunId: "run_1",
+      createArgs: { operation: "create", horizon: "stage", goal: "Emergency shelter" },
+      expectCloseHint: false,
+      expectCreateStatus: "completed",
+    },
+    {
+      label: "survival_urgent stage create is exempt even in fast mode",
+      mode: "fast",
+      deferPolicy: true,
+      closeVia: "close",
+      createRunId: "run_1",
+      createArgs: {
+        operation: "create",
+        horizon: "stage",
+        goal: "Escape hazard",
+        switchKind: "survival_urgent",
+        switchReason: "Acute threat",
+      },
+      expectCloseHint: true,
+      expectCreateStatus: "completed",
+    },
+    {
+      label: "project workspace create is exempt even in fast mode",
+      mode: "fast",
+      deferPolicy: true,
+      closeVia: "close",
+      createRunId: "run_1",
+      createArgs: { operation: "create", horizon: "project", goal: "Long-term plan" },
+      expectCloseHint: true,
+      expectCreateStatus: "completed",
+    },
+    {
+      label: "background stage create (select:false) is exempt even in fast mode",
+      mode: "fast",
+      deferPolicy: true,
+      closeVia: "close",
+      createRunId: "run_1",
+      createArgs: { operation: "create", horizon: "stage", select: false, goal: "Queued idea" },
+      expectCloseHint: true,
+      expectCreateStatus: "completed",
+    },
+  ];
+
+  for (const c of cases) {
+    const { store, limits } = createTestStore();
+    const [tool] = createWorkspaceTools({
+      store,
+      limits,
+      currentFacts: () => ({ reasoningMode: c.mode }),
+      deferSameRunStageCreate: () => c.deferPolicy,
+    });
+    const stage = await store.create({
+      sessionId: SESSION,
+      horizon: "stage",
+      checklist: ["Finish work"],
+    });
+    const closeArgs =
+      c.closeVia === "close"
+        ? { operation: "close", workspaceId: stage.workspaceId, expectedRevision: stage.revision, summary: "Done" }
+        : { operation: "update", workspaceId: stage.workspaceId, expectedRevision: stage.revision, lifecycle: "closed" };
+    const closeRes = await tool.handler(closeArgs, {
+      ...testContext(),
+      sessionId: SESSION,
+      runId: "run_1",
+      toolCallId: "close_call",
+    });
+    assert.equal(closeRes.status, "completed", `${c.label}: close`);
+    const closeReceipt = JSON.parse(closeRes.content);
+    assert.equal(
+      closeReceipt.nextTurnEscalation,
+      c.expectCloseHint ? "deliberate" : undefined,
+      `${c.label}: close receipt nextTurnEscalation`
+    );
+    if (c.expectCloseHint) {
+      assert.match(closeReceipt.nextStepHint ?? "", /deliberate/i, `${c.label}: close receipt hint`);
+    } else {
+      assert.equal(closeReceipt.nextStepHint, undefined, `${c.label}: no hint expected`);
+    }
+
+    const beforeCount = (await store.list(SESSION)).length;
+    const createRes = await tool.handler(c.createArgs, {
+      ...testContext(),
+      sessionId: SESSION,
+      runId: c.createRunId,
+      toolCallId: "create_call",
+    });
+    assert.equal(createRes.status, c.expectCreateStatus, `${c.label}: create status (${createRes.content})`);
+    if (c.expectCreateStatus === "failed") {
+      assert.equal(createRes.metadata?.errorCode, "invalid_request", `${c.label}: errorCode`);
+      assert.match(createRes.content, /deliberate/i, `${c.label}: deferral message`);
+      assert.equal((await store.list(SESSION)).length, beforeCount, `${c.label}: no stage created`);
+    } else {
+      assert.equal((await store.list(SESSION)).length, beforeCount + 1, `${c.label}: stage created`);
+    }
+  }
+});

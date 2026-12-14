@@ -225,6 +225,20 @@ export interface MindRuntimeContextStateWorkspaceOptions {
    * them into searchable long-term memory.
    */
   onPromoteToParent?: import("@ludensagent/core/context-state/workspace-tools.ts").WorkspaceToolsOptions["onPromoteToParent"];
+
+  /**
+   * Optional adapter-declared aggregate resource metrics exposed in the
+   * `context__workspace` `needs` tool schema so the Agent sees canonical keys
+   * and units.
+   */
+  resourceMetrics?: import("@ludensagent/core/context-state/workspace-tools.ts").WorkspaceToolsOptions["resourceMetrics"];
+
+  /**
+   * Optional composition predicate returning true when closing a stage inside a
+   * `fast` Run should defer next-stage creation to the next Run so
+   * strategic-boundary escalation to `deliberate` is not bypassed in-turn.
+   */
+  deferSameRunStageCreate?: import("@ludensagent/core/context-state/workspace-tools.ts").WorkspaceToolsOptions["deferSameRunStageCreate"];
 }
 
 /**

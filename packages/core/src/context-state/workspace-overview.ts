@@ -1325,8 +1325,11 @@ export interface ResourceMetricTotalResult {
 
 /**
  * Resolves a declared need resource against an optional adapter metric catalog.
- * Exact or normalized metric-key match returns the metric definition; ordinary
- * item names return `undefined`.
+ * Exact or normalized metric-key match returns the metric definition; otherwise
+ * a unique metric unit label (exact normalized or underscore-free compact form)
+ * resolves to that metric as long as it does not collide with an item key in
+ * any metric's `perUnit` or `excludedItems`. Ordinary item names return
+ * `undefined`.
  */
 export function resolveResourceMetric(
   resource: string,
@@ -1337,10 +1340,44 @@ export function resolveResourceMetric(
   if (!trimmed) return undefined;
   if (Object.hasOwn(catalog, trimmed)) return { key: trimmed, definition: catalog[trimmed]! };
   const normalized = normalizeAssetKey(trimmed);
-  for (const [key, definition] of Object.entries(catalog)) {
+  const entries = Object.entries(catalog);
+  for (const [key, definition] of entries) {
     if (normalizeAssetKey(key) === normalized) return { key, definition };
   }
-  return undefined;
+  const normalizedLocal = normalizeAssetKey(localAssetKey(trimmed));
+  for (const [, definition] of entries) {
+    for (const itemKey of Object.keys(definition.perUnit)) {
+      const normItem = normalizeAssetKey(itemKey);
+      if (normItem === normalized || normalizeAssetKey(localAssetKey(itemKey)) === normalizedLocal) {
+        return undefined;
+      }
+    }
+    for (const excluded of definition.excludedItems ?? []) {
+      const normExcluded = normalizeAssetKey(excluded);
+      if (normExcluded === normalized || normalizeAssetKey(localAssetKey(excluded)) === normalizedLocal) {
+        return undefined;
+      }
+    }
+  }
+  const compact = normalized.replace(/_/g, "");
+  const exactUnitMatches: { readonly key: string; readonly definition: ResourceMetricDefinition }[] = [];
+  const compactUnitMatches: { readonly key: string; readonly definition: ResourceMetricDefinition }[] = [];
+  for (const [key, definition] of entries) {
+    if (definition.unit === undefined) continue;
+    const normUnit = normalizeAssetKey(definition.unit);
+    if (!normUnit) continue;
+    if (normUnit === normalized) {
+      exactUnitMatches.push({ key, definition });
+    }
+    if (normUnit.replace(/_/g, "") === compact) {
+      compactUnitMatches.push({ key, definition });
+    }
+  }
+  if (exactUnitMatches.length === 1 && compactUnitMatches.length === 1) {
+    return exactUnitMatches[0];
+  }
+  if (exactUnitMatches.length > 1) return undefined;
+  return compactUnitMatches.length === 1 ? compactUnitMatches[0] : undefined;
 }
 
 /**

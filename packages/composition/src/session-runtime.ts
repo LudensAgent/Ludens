@@ -309,6 +309,8 @@ export interface SessionRuntimeHandle {
   };
   /** Consumes a pending closed-stage boundary id so strategic planning can escalate once. */
   consumeClosedStageBoundary?: () => string | undefined;
+  /** Returns true while a closed-stage boundary is awaiting next-stage strategic planning. */
+  hasPendingClosedStageBoundary?: () => boolean;
   /** Checks static inputs against the readable pinned contract and optional base adapter. */
   readonly validateSkillInputs?: SkillInputValidator;
   /** Validates a SkillRef and inputs against its pinned contract without dispatching. */
@@ -4895,6 +4897,12 @@ export async function createSessionRuntime(
         workspace: {
           // The default store already owns the configured storage limits.
           ...(workspaceOptions?.store === undefined ? {} : workspaceOptions),
+          ...(workspaceOptions?.resourceMetrics === undefined
+            ? {}
+            : { resourceMetrics: workspaceOptions.resourceMetrics }),
+          ...(workspaceOptions?.deferSameRunStageCreate === undefined
+            ? {}
+            : { deferSameRunStageCreate: workspaceOptions.deferSameRunStageCreate }),
           store: observedWorkspaceStore,
           readRuntimeFacts,
           onPromoteToParent,
@@ -5602,6 +5610,8 @@ export async function createSessionRuntime(
         pendingClosedStageBoundaryId = undefined;
         return id;
       },
+      hasPendingClosedStageBoundary: () =>
+        pendingClosedStageBoundaryId !== undefined,
       validateSkillInputs: (skill, inputs) =>
         validateSkillInputs(skill, inputs, "reflex").catch((error: unknown) => ({
           ok: false,

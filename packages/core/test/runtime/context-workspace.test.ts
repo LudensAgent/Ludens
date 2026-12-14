@@ -617,6 +617,20 @@ test("rejects invalid workspace configuration", async (t) => {
         workspace: { store: { create: async () => ({}) } },
       },
     },
+    {
+      label: "workspace resourceMetrics must be an object",
+      contextState: {
+        enabled: true,
+        workspace: { resourceMetrics: "hunger" },
+      },
+    },
+    {
+      label: "workspace deferSameRunStageCreate must be a function",
+      contextState: {
+        enabled: true,
+        workspace: { deferSameRunStageCreate: true },
+      },
+    },
   ];
   for (const item of cases) {
     assert.throws(
