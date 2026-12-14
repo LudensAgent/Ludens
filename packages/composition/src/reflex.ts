@@ -34,6 +34,7 @@ export const REFLEX_TOOL_NAMES = {
 } as const;
 
 export const MAX_ACTIVE_STANDING_ORDERS = 8;
+export const MAX_RETAINED_EXPIRED_STANDING_ORDERS = 20;
 
 export const REFLEX_FIELDS = [
   "type",
@@ -420,15 +421,20 @@ function matchesCondition(signal: GameSignal, condition: ReflexCondition): boole
   }
 }
 
+/** Returns true when a standing order has neither expired by time nor exhausted its trigger cap. */
+export function isStandingOrderActive(
+  order: Pick<StandingOrder, "expiresAt" | "triggerCount" | "maxTriggers">,
+  now: number,
+): boolean {
+  return now < order.expiresAt && order.triggerCount < order.maxTriggers;
+}
+
 export function matchesOrder(
   order: StandingOrder,
   signal: GameSignal,
   now: number,
 ): boolean {
-  if (now >= order.expiresAt) {
-    return false;
-  }
-  if (order.triggerCount >= order.maxTriggers) {
+  if (!isStandingOrderActive(order, now)) {
     return false;
   }
   if (
@@ -447,6 +453,7 @@ export interface ReflexStoreOptions {
   readonly dataDir: string;
   readonly clock?: () => number;
   readonly maxActiveOrders?: number;
+  readonly maxRetainedExpiredOrders?: number;
 }
 
 export interface ReplaceStandingOrdersInput {
@@ -457,6 +464,11 @@ export interface ReplaceStandingOrdersInput {
 export interface ReplaceStandingOrdersResult {
   readonly removedIds: readonly string[];
   readonly createdOrders: readonly StandingOrder[];
+}
+
+export interface RemoveStandingOrdersResult {
+  readonly removedIds: readonly string[];
+  readonly missingIds: readonly string[];
 }
 
 export interface ReflexStore {
@@ -488,6 +500,13 @@ export interface ReflexStore {
     at: number,
   ): Promise<StandingOrder | null>;
   remove(sessionKey: string, orderId: string): Promise<boolean>;
+  /** Atomically removes multiple orders by ID and reports removed vs missing IDs. */
+  removeMany(
+    sessionKey: string,
+    orderIds: readonly string[],
+  ): Promise<RemoveStandingOrdersResult>;
+  /** Atomically removes all currently active orders at `at` (default store clock), keeping expired history. */
+  clearActive(sessionKey: string, at?: number): Promise<readonly string[]>;
 }
 
 function parseSkillRefForStore(value: unknown): SkillRef {
@@ -644,6 +663,95 @@ export function standingOrderSkillLabel(order: StandingOrder): string {
   return "reflex.ir";
 }
 
+function expiredOrderRecency(order: StandingOrder): number {
+  const triggerExpired = order.triggerCount >= order.maxTriggers;
+  return triggerExpired
+    ? Math.max(
+        order.expiryNotifiedAt ?? 0,
+        order.lastTriggeredAt ?? 0,
+        order.createdAt,
+      )
+    : Math.max(
+        order.expiryNotifiedAt ?? 0,
+        order.expiresAt,
+        order.lastTriggeredAt ?? 0,
+        order.createdAt,
+      );
+}
+
+function rankExpiredOrders(
+  orders: readonly StandingOrder[],
+  now: number,
+  protectedIds?: ReadonlySet<string>,
+): readonly StandingOrder[] {
+  const expired: Array<{
+    readonly order: StandingOrder;
+    readonly index: number;
+    readonly recency: number;
+  }> = [];
+  for (let index = 0; index < orders.length; index += 1) {
+    const order = orders[index]!;
+    if (!isStandingOrderActive(order, now) && protectedIds?.has(order.id) !== true) {
+      expired.push({
+        order,
+        index,
+        recency: expiredOrderRecency(order),
+      });
+    }
+  }
+  expired.sort((a, b) => b.recency - a.recency || b.index - a.index);
+  return expired.map((entry) => entry.order);
+}
+
+function pruneExpiredOrders(
+  orders: readonly StandingOrder[],
+  now: number,
+  maxRetainedExpired: number,
+  protectedIds?: ReadonlySet<string>,
+): StandingOrder[] {
+  const expired = rankExpiredOrders(orders, now, protectedIds);
+  if (expired.length <= maxRetainedExpired) {
+    return [...orders];
+  }
+  const retainedExpiredIds = new Set(
+    expired.slice(0, maxRetainedExpired).map((entry) => entry.id),
+  );
+  return orders.filter(
+    (order) =>
+      isStandingOrderActive(order, now) ||
+      protectedIds?.has(order.id) === true ||
+      retainedExpiredIds.has(order.id),
+  );
+}
+
+function summarizeStandingOrder(
+  order: StandingOrder,
+  active: boolean,
+): Record<string, unknown> {
+  return {
+    id: order.id,
+    status: active ? "active" : "expired",
+    eventType: order.eventType,
+    skillLabel: standingOrderSkillLabel(order),
+    ...(order.summarySkills === undefined ? {} : { summarySkills: order.summarySkills }),
+    conditions: order.conditions,
+    ...(order.interruptActive === undefined ? {} : { interruptActive: order.interruptActive }),
+    ...(order.note === undefined ? {} : { note: order.note }),
+    createdAt: order.createdAt,
+    expiresAt: order.expiresAt,
+    maxTriggers: order.maxTriggers,
+    remainingTriggers: Math.max(0, order.maxTriggers - order.triggerCount),
+    cooldownSeconds: order.cooldownSeconds,
+    triggerCount: order.triggerCount,
+    preemptedCount: order.preemptedCount ?? 0,
+    ...(order.lastPreemptedAt === undefined ? {} : { lastPreemptedAt: order.lastPreemptedAt }),
+    ...(order.rejectedCount === undefined ? {} : { rejectedCount: order.rejectedCount }),
+    ...(order.lastTriggeredAt === undefined ? {} : { lastTriggeredAt: order.lastTriggeredAt }),
+    ...(order.expiryNotifiedAt === undefined ? {} : { expiryNotifiedAt: order.expiryNotifiedAt }),
+    format: order.program !== undefined ? "ir" : "legacy",
+  };
+}
+
 export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
   if (
     typeof options !== "object" ||
@@ -655,6 +763,17 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
   }
   const clock = options.clock ?? Date.now;
   const maxActiveOrders = options.maxActiveOrders ?? MAX_ACTIVE_STANDING_ORDERS;
+  const maxRetainedExpiredOrders =
+    options.maxRetainedExpiredOrders ?? MAX_RETAINED_EXPIRED_STANDING_ORDERS;
+  if (
+    !Number.isSafeInteger(maxRetainedExpiredOrders) ||
+    maxRetainedExpiredOrders < 0
+  ) {
+    throw new ReflexError(
+      "invalid_input",
+      "maxRetainedExpiredOrders must be a non-negative integer",
+    );
+  }
   const queue = createSerialQueue();
   const cache = new Map<string, { version: string; orders: StandingOrder[] }>();
   const pathFor = (sessionKey: string): string =>
@@ -731,7 +850,15 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
           invalid(`standing order ${order.id} already exists`);
         }
         const created = parseOrder(order);
-        await write(sessionKey, [...orders, created]);
+        await write(
+          sessionKey,
+          pruneExpiredOrders(
+            [...orders, created],
+            clock(),
+            maxRetainedExpiredOrders,
+            new Set([created.id]),
+          ),
+        );
         return created;
       });
     },
@@ -762,8 +889,8 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
         }
         const now = clock();
         const combined = [...kept, ...parsedCreated];
-        const activeCount = combined.filter(
-          (entry) => now < entry.expiresAt && entry.triggerCount < entry.maxTriggers,
+        const activeCount = combined.filter((entry) =>
+          isStandingOrderActive(entry, now),
         ).length;
         if (activeCount > maxActiveOrders) {
           throw new ReflexError(
@@ -771,7 +898,15 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
             `active standing orders (${activeCount}) would exceed maximum (${maxActiveOrders}); replace or clear older orders first`,
           );
         }
-        await write(sessionKey, combined);
+        await write(
+          sessionKey,
+          pruneExpiredOrders(
+            combined,
+            now,
+            maxRetainedExpiredOrders,
+            new Set(parsedCreated.map((entry) => entry.id)),
+          ),
+        );
         return { removedIds, createdOrders: parsedCreated };
       });
     },
@@ -810,13 +945,27 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
           : { ...order, rejectedCount: (order.rejectedCount ?? 0) + 1 },
       );
     },
-    markExpired(sessionKey, orderId, at) {
-      return changeOrder(sessionKey, orderId, (order) =>
-        order.expiryNotifiedAt === undefined &&
-        (at >= order.expiresAt || order.triggerCount >= order.maxTriggers)
-          ? { ...order, expiryNotifiedAt: at }
-          : null,
-      );
+    markExpired(rawSessionKey, orderId, at) {
+      return queue.serialize(async () => {
+        const sessionKey = key(rawSessionKey);
+        const orders = await read(sessionKey);
+        const index = orders.findIndex((order) => order.id === orderId);
+        if (index < 0) return null;
+        const current = orders[index]!;
+        if (
+          current.expiryNotifiedAt !== undefined ||
+          isStandingOrderActive(current, at)
+        ) {
+          return null;
+        }
+        const updated: StandingOrder = { ...current, expiryNotifiedAt: at };
+        orders[index] = updated;
+        await write(
+          sessionKey,
+          pruneExpiredOrders(orders, at, maxRetainedExpiredOrders),
+        );
+        return updated;
+      });
     },
     remove(rawSessionKey, orderId) {
       return queue.serialize(async () => {
@@ -830,18 +979,56 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
         return true;
       });
     },
+    removeMany(rawSessionKey, orderIds) {
+      return queue.serialize(async () => {
+        const sessionKey = key(rawSessionKey);
+        const orders = await read(sessionKey);
+        const uniqueIds = [...new Set(orderIds)];
+        const existingIds = new Set(orders.map((entry) => entry.id));
+        const removedIds = uniqueIds.filter((id) => existingIds.has(id));
+        const missingIds = uniqueIds.filter((id) => !existingIds.has(id));
+        if (removedIds.length > 0) {
+          const removeSet = new Set(removedIds);
+          await write(
+            sessionKey,
+            orders.filter((entry) => !removeSet.has(entry.id)),
+          );
+        }
+        return { removedIds, missingIds };
+      });
+    },
+    clearActive(rawSessionKey, at) {
+      return queue.serialize(async () => {
+        const sessionKey = key(rawSessionKey);
+        const orders = await read(sessionKey);
+        const now = at ?? clock();
+        const removedIds = orders
+          .filter((entry) => isStandingOrderActive(entry, now))
+          .map((entry) => entry.id);
+        if (removedIds.length > 0) {
+          const removeSet = new Set(removedIds);
+          await write(
+            sessionKey,
+            orders.filter((entry) => !removeSet.has(entry.id)),
+          );
+        }
+        return removedIds;
+      });
+    },
   };
 }
 
 export interface ReflexToolOptions {
   readonly store: ReflexStore;
   readonly sessionKey: string;
+  readonly clock?: () => number;
 }
 
 /** Creates the Agent-facing standing-order inspection and removal tools (`reflex__clear`, `reflex__list`). */
 export function createReflexTools(
   options: ReflexToolOptions,
 ): readonly RegisteredTool[] {
+  const clock = options.clock ?? Date.now;
   const base = {
     category: "cognition" as const,
     executionMode: "immediate" as const,
@@ -855,54 +1042,212 @@ export function createReflexTools(
   const clear: RegisteredTool = {
     ...base,
     name: REFLEX_TOOL_NAMES.clear,
-    description: "Remove one of your standing responses.",
+    description:
+      "Remove standing responses by single orderId, batch orderIds, or all: true (clears all currently active standing responses).",
     parameters: {
       type: "object",
-      properties: { orderId: { type: "string" } },
-      required: ["orderId"],
+      properties: {
+        orderId: {
+          type: "string",
+          description: "Remove a single standing order by ID.",
+        },
+        orderIds: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 1,
+          description: "Remove multiple standing orders by ID in one atomic call.",
+        },
+        all: {
+          type: "boolean",
+          description: "Set true to clear all currently active standing orders.",
+        },
+      },
       additionalProperties: false,
     },
     async handler(args) {
-      if (typeof args.orderId !== "string" || args.orderId.length === 0) {
+      const hasOrderId = args.orderId !== undefined;
+      const hasOrderIds = args.orderIds !== undefined;
+      const hasAll = args.all !== undefined;
+      if (hasAll && typeof args.all !== "boolean") {
+        return {
+          status: "failed",
+          content: "all must be a boolean",
+          metadata: { errorCode: "invalid_arguments" },
+        };
+      }
+      if (
+        hasOrderId &&
+        (typeof args.orderId !== "string" || args.orderId.trim().length === 0)
+      ) {
         return {
           status: "failed",
           content: "orderId must be a non-empty string",
           metadata: { errorCode: "invalid_arguments" },
         };
       }
-      const removed = await options.store.remove(
-        options.sessionKey,
-        args.orderId,
-      );
-      return removed
-        ? { status: "completed", content: JSON.stringify({ removed: true }) }
-        : {
+      if (
+        hasOrderIds &&
+        (!Array.isArray(args.orderIds) ||
+          args.orderIds.length === 0 ||
+          args.orderIds.some(
+            (id) => typeof id !== "string" || id.trim().length === 0,
+          ))
+      ) {
+        return {
+          status: "failed",
+          content: "orderIds must be a non-empty array of non-empty strings",
+          metadata: { errorCode: "invalid_arguments" },
+        };
+      }
+      const clearAll = args.all === true;
+      const selectorCount =
+        Number(hasOrderId) + Number(hasOrderIds) + Number(clearAll);
+      if (selectorCount !== 1) {
+        return {
+          status: "failed",
+          content: "specify exactly one of orderId, orderIds, or all: true",
+          metadata: { errorCode: "invalid_arguments" },
+        };
+      }
+      if (hasOrderId) {
+        const orderId = args.orderId as string;
+        const removed = await options.store.remove(options.sessionKey, orderId);
+        return removed
+          ? {
+              status: "completed",
+              content: JSON.stringify({
+                removed: true,
+                removedCount: 1,
+                removedIds: [orderId],
+              }),
+            }
+          : {
+              status: "failed",
+              content: `standing order ${orderId} does not exist`,
+              metadata: { errorCode: "not_found" },
+            };
+      }
+      if (hasOrderIds) {
+        const result = await options.store.removeMany(
+          options.sessionKey,
+          args.orderIds as readonly string[],
+        );
+        if (result.removedIds.length === 0) {
+          return {
             status: "failed",
-            content: `standing order ${args.orderId} does not exist`,
+            content: `none of the requested standing orders exist: ${result.missingIds.join(", ")}`,
             metadata: { errorCode: "not_found" },
           };
+        }
+        return {
+          status: "completed",
+          content: JSON.stringify({
+            removed: true,
+            removedCount: result.removedIds.length,
+            removedIds: result.removedIds,
+            ...(result.missingIds.length === 0
+              ? {}
+              : { missingIds: result.missingIds }),
+          }),
+        };
+      }
+      const removedIds = await options.store.clearActive(
+        options.sessionKey,
+        clock(),
+      );
+      return {
+        status: "completed",
+        content: JSON.stringify({
+          removed: removedIds.length > 0,
+          removedCount: removedIds.length,
+          removedIds,
+        }),
+      };
     },
   };
 
   const list: RegisteredTool = {
     ...base,
     name: REFLEX_TOOL_NAMES.list,
-    description: "List your standing responses and their trigger and preemption counts.",
+    description:
+      "List compact summaries of active standing responses (omitting IR AST by default). Pass includeExpired: true to include expired summaries after active ones, or orderId to inspect one order's full compiled IR or legacy inputs.",
     parameters: {
       type: "object",
-      properties: {},
+      properties: {
+        includeExpired: {
+          type: "boolean",
+          description:
+            "Include expired or exhausted orders as compact summaries after active orders (default false).",
+        },
+        orderId: {
+          type: "string",
+          description:
+            "Inspect one standing order by ID in full detail, including its compiled IR program or legacy inputs.",
+        },
+      },
       additionalProperties: false,
     },
-    async handler() {
+    async handler(args) {
+      if (
+        args.includeExpired !== undefined &&
+        typeof args.includeExpired !== "boolean"
+      ) {
+        return {
+          status: "failed",
+          content: "includeExpired must be a boolean",
+          metadata: { errorCode: "invalid_arguments" },
+        };
+      }
+      if (
+        args.orderId !== undefined &&
+        (typeof args.orderId !== "string" || args.orderId.trim().length === 0)
+      ) {
+        return {
+          status: "failed",
+          content: "orderId must be a non-empty string",
+          metadata: { errorCode: "invalid_arguments" },
+        };
+      }
+      const now = clock();
       const orders = await options.store.list(options.sessionKey);
+      if (typeof args.orderId === "string") {
+        const found = orders.find((entry) => entry.id === args.orderId);
+        if (found === undefined) {
+          return {
+            status: "failed",
+            content: `standing order ${args.orderId} does not exist`,
+            metadata: { errorCode: "not_found" },
+          };
+        }
+        return {
+          status: "completed",
+          content: JSON.stringify({
+            order: {
+              ...found,
+              status: isStandingOrderActive(found, now) ? "active" : "expired",
+              skillLabel: standingOrderSkillLabel(found),
+              remainingTriggers: Math.max(0, found.maxTriggers - found.triggerCount),
+              preemptedCount: found.preemptedCount ?? 0,
+            },
+          }),
+        };
+      }
+      const includeExpired = args.includeExpired === true;
+      const activeOrders = orders.filter((entry) =>
+        isStandingOrderActive(entry, now),
+      );
+      const expiredOrders = rankExpiredOrders(orders, now);
       return {
         status: "completed",
         content: JSON.stringify({
-          orders: orders.map((order) => ({
-            ...order,
-            skillLabel: standingOrderSkillLabel(order),
-            preemptedCount: order.preemptedCount ?? 0,
-          })),
+          activeCount: activeOrders.length,
+          expiredCount: expiredOrders.length,
+          orders: [
+            ...activeOrders.map((entry) => summarizeStandingOrder(entry, true)),
+            ...(includeExpired
+              ? expiredOrders.map((entry) => summarizeStandingOrder(entry, false))
+              : []),
+          ],
         }),
       };
     },
