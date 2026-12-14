@@ -3376,7 +3376,7 @@ export async function createSessionRuntime(
         reply.snapshot.status === "unknown"
       ) {
         recordTerminalExecution(request.executionId);
-        await refreshInvalidatedBlueprintPatrol(request.sessionId, signal);
+        await refreshInvalidatedBlueprintPatrol(request.sessionId, signal).catch(() => undefined);
         if (reply.snapshot.status !== "unknown") {
           reply = { ...reply, snapshot: await withTerminalFacts(reply.snapshot, reply.snapshot.status === "completed" ? derivedRoot : undefined) };
         }
@@ -3394,7 +3394,9 @@ export async function createSessionRuntime(
       if (reply.kind === "known") {
         consumeTerminalExecMeta(executionId, reply.snapshot.status, reply.snapshot.summary, clock());
         recordTerminalExecution(executionId);
-        await refreshInvalidatedBlueprintPatrol(sessionId, signal);
+        if (activeSessionIdForTail !== undefined) {
+          await refreshInvalidatedBlueprintPatrol(activeSessionIdForTail, signal).catch(() => undefined);
+        }
         if (reply.snapshot.status === "completed" || reply.snapshot.status === "failed" || reply.snapshot.status === "cancelled") {
           reply = { ...reply, snapshot: await withTerminalFacts(reply.snapshot, reply.snapshot.status === "completed" ? root : undefined) };
         }

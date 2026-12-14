@@ -7593,4 +7593,123 @@ describe("createSessionRuntime", () => {
       }
     });
   });
+
+  it("reconciles orphaned running executions during restoreSession without TDZ ReferenceError", async () => {
+    for (const scenario of [
+      {
+        label: "L4 reports unknown after process restart",
+        recoveredStatus: "unknown" as const,
+        expectedKnowledge: "unknown" as const,
+        expectedOpenCount: 1,
+      },
+      {
+        label: "L4 reports completed across process restart",
+        recoveredStatus: "completed" as const,
+        expectedKnowledge: "known" as const,
+        expectedOpenCount: 0,
+      },
+    ]) {
+      await withRuntime(async (input) => {
+        const moveRef = await registerMoveStep(input.stores);
+        let startedExecutionId: string | undefined;
+        let firstCall = true;
+        const first = await createSessionRuntime({
+          ...input,
+          stores: {
+            ...input.stores,
+            l4: {
+              ...input.stores.l4,
+              async start({ executionId }) {
+                startedExecutionId = executionId;
+                return {
+                  kind: "accepted",
+                  executionId,
+                  revision: 1,
+                  status: "running",
+                  summary: `${executionId} running`,
+                };
+              },
+              async getStatus(executionId) {
+                return {
+                  executionId,
+                  status: "running",
+                  summary: `${executionId} running`,
+                  updatedAt: 1_500,
+                  resultRefs: [],
+                  completeness: "partial",
+                };
+              },
+            },
+          },
+          model: {
+            id: "orphan-start-model",
+            async generate(request) {
+              if (firstCall) {
+                firstCall = false;
+                return {
+                  finishReason: "tool_calls",
+                  content: "",
+                  toolCalls: [{
+                    id: "call-orphan-start",
+                    name: "skill__execute",
+                    arguments: { skill: moveRef, inputs: { target: "east" } },
+                  }],
+                  metadata: { providerId: "fake", model: request.model },
+                };
+              }
+              return { finishReason: "stop", content: "waiting", metadata: { providerId: "fake", model: request.model } };
+            },
+          },
+        });
+        const sessionId = first.sessionId;
+        try {
+          await first.runtime.run({ trigger: { type: "user_input", content: "move east" } });
+          assert.ok(startedExecutionId, scenario.label);
+        } finally {
+          await first.close();
+        }
+
+        // Simulate a fresh process restoring the session while the persisted P6 journal still says "running".
+        const restored = await createSessionRuntime({
+          ...input,
+          session: { sessionId },
+          stores: {
+            ...input.stores,
+            l4: {
+              ...input.stores.l4,
+              async getStatus(executionId) {
+                return {
+                  executionId,
+                  status: scenario.recoveredStatus,
+                  summary: `${executionId} ${scenario.recoveredStatus}`,
+                  updatedAt: 2_000,
+                  resultRefs: [],
+                  completeness: scenario.recoveredStatus === "unknown" ? "unknown" : "complete",
+                  ...(scenario.recoveredStatus === "unknown"
+                    ? { error: { code: "runtime_interrupted", message: "execution is not active in this runtime instance" } }
+                    : {}),
+                };
+              },
+            },
+          },
+        });
+        try {
+          const issues = restored.restore?.issues ?? [];
+          assert.deepEqual(
+            issues.filter((issue) => issue.includes("status_query_failed") || issue.includes("Cannot access")),
+            [],
+            `${scenario.label}: restore issues=${JSON.stringify(issues)}`
+          );
+          const sessionStatus = await restored.runtime.getSessionStatus(sessionId);
+          assert.deepEqual(sessionStatus.runningExecutionIds, [], scenario.label);
+          assert.equal(sessionStatus.openExecutionIds.length, scenario.expectedOpenCount, scenario.label);
+          const record = await input.stores.journal.get(startedExecutionId!);
+          assert.ok(record, scenario.label);
+          assert.equal(record.knowledge, scenario.expectedKnowledge, scenario.label);
+        } finally {
+          await restored.close();
+        }
+      });
+    }
+  });
 });
