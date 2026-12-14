@@ -885,6 +885,31 @@ test("terminal summaries include compact verified outcome details and bound larg
         output: BigInt(42),
         expectAbsent: /output=/,
       },
+      {
+        label: "duplicate output.summary is omitted in favor of distinct domain fields",
+        executionId: "exec-outcome-dedupe-summary",
+        output: {
+          summary: "Case duplicate output.summary is omitted in favor of distinct domain fields",
+          counts: { total: 9, observed: 6, occluded: 3 },
+          cells: Array.from({ length: 30 }, (_, idx) => ({ id: idx, status: "occluded" })),
+        },
+        expectMatch: /output=\{"counts":\{"total":9,"observed":6,"occluded":3\}\} \(\+1 field omitted\)/,
+        expectAbsent: /output=\{.*"summary":/,
+      },
+      {
+        label: "output containing only a duplicated summary omits redundant suffix",
+        executionId: "exec-outcome-dedupe-only-summary",
+        output: {
+          summary: "Case output containing only a duplicated summary omits redundant suffix",
+        },
+        expectAbsent: /output=/,
+      },
+      {
+        label: "distinct output.summary that adds facts beyond call summary is preserved",
+        executionId: "exec-outcome-distinct-summary",
+        output: { summary: "extra structured note" },
+        expectMatch: /output=\{"summary":"extra structured note"\}/,
+      },
     ];
     for (const testCase of outputCases) {
       const caseAdapter = createFakeAdapter({
@@ -917,6 +942,68 @@ test("terminal summaries include compact verified outcome details and bound larg
           testCase.expectAbsent,
           testCase.label,
         );
+      }
+    }
+
+    // 2d. Rich single-step observation summaries (>300 chars, <=900 chars) are
+    // preserved without mid-field truncation, while unbounded summaries stay capped.
+    const richSummaryCases: ReadonlyArray<{
+      readonly label: string;
+      readonly executionId: string;
+      readonly summary: string;
+      readonly expectContains: string;
+      readonly expectTruncated: boolean;
+    }> = [
+      {
+        label: "520-char inspection summary with trailing occlusion diagnostics stays intact",
+        executionId: "exec-outcome-rich-summary",
+        summary: `scan_report ${"block_a(x=1) ".repeat(34)}blocked_by=[stone@(-41,83,82)x2]`,
+        expectContains: "blocked_by=[stone@(-41,83,82)x2]",
+        expectTruncated: false,
+      },
+      {
+        label: "1200-char oversized summary still truncates cleanly within bound",
+        executionId: "exec-outcome-oversized-summary",
+        summary: `scan_report ${"v".repeat(1200)} TAIL_MARKER`,
+        expectContains: "...",
+        expectTruncated: true,
+      },
+    ];
+    for (const testCase of richSummaryCases) {
+      const richAdapter = createFakeAdapter({
+        result: {
+          operationId: "op",
+          status: "completed",
+          summary: testCase.summary,
+          output: {
+            summary: testCase.summary,
+            counts: { observed: 6, occluded: 3 },
+          },
+          observedAt: 1_000,
+          evidence: [],
+          consumedEffects: [],
+          effectsKnown: true,
+        },
+      });
+      const startedRich = await startExecution(runtime, store, {
+        adapter: richAdapter.port,
+        executionId: testCase.executionId,
+      });
+      const richStatus = await waitForStatus(
+        runtime,
+        startedRich.executionId,
+        "completed",
+      );
+      const text = richStatus?.summary ?? "";
+      assert.ok(
+        text.includes(testCase.expectContains),
+        `${testCase.label}: expected ${testCase.expectContains} in ${text}`,
+      );
+      if (testCase.expectTruncated) {
+        assert.ok(!text.includes("TAIL_MARKER"), `${testCase.label}: tail must be clipped`);
+        assert.ok(text.length < 1_000, `${testCase.label}: summary must stay bounded`);
+      } else {
+        assert.ok(!text.includes("..."), `${testCase.label}: rich summary should not truncate`);
       }
     }
 
