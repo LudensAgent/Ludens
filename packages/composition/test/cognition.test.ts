@@ -3522,6 +3522,153 @@ describe("createCognitionLayer", () => {
     });
   });
 
+  it("patrols substantially-built uncompleted blueprints for solid breaches while skipping unbuilt or retired plans", async () => {
+    const solids = [0, 1, 2, 3, 4, 5, 6, 7].map((x) => ({ x, y: 0, z: 0, expect: x === 7 ? "oak_door" : "panel" }));
+    const clearances = [0, 1, 2, 3].map((x) => ({ x, y: 1, z: 0, expect: "empty" }));
+    const cells = [...solids, ...clearances];
+    const intactBuiltStatuses: Record<string, "matched" | "misplaced"> = {
+      "0,0,0": "matched",
+      "1,0,0": "matched",
+      "2,0,0": "matched",
+      "3,0,0": "matched",
+      "4,0,0": "matched",
+      "5,0,0": "matched",
+      "6,0,0": "matched",
+      "7,0,0": "misplaced",
+      "0,1,0": "misplaced",
+      "1,1,0": "misplaced",
+      "2,1,0": "misplaced",
+      "3,1,0": "misplaced",
+    };
+    const makeRecord = (
+      blueprintId: string,
+      status: "planned" | "in_progress" | "paused" | "abandoned",
+      observedCellStatuses?: Record<string, "matched" | "missing" | "misplaced">,
+    ): SpatialBlueprintRecord => ({
+      blueprintId,
+      title: `Shelter ${blueprintId}`,
+      revision: 1,
+      status,
+      updatedAt: 1,
+      cells,
+      ...buildBlueprintMetadata(cells),
+      ...(observedCellStatuses === undefined ? {} : {
+        progress: {
+          blueprintId,
+          revision: 1,
+          status,
+          totalCells: cells.length,
+          matchedCells: Object.values(observedCellStatuses).filter((s) => s === "matched").length,
+          missingCells: Object.values(observedCellStatuses).filter((s) => s === "missing").length,
+          misplacedCells: Object.values(observedCellStatuses).filter((s) => s === "misplaced").length,
+          unobservedCells: 0,
+          observedCellStatuses,
+          updatedAt: 1,
+        },
+      }),
+    });
+
+    const cases = [
+      {
+        label: "substantially-built planned blueprint detects solid breach without clearance noise and clears on repair",
+        record: makeRecord("built-planned", "planned", intactBuiltStatuses),
+        expectPatrolled: true,
+      },
+      {
+        label: "substantially-built in_progress blueprint detects solid breach without clearance noise and clears on repair",
+        record: makeRecord("built-progress", "in_progress", intactBuiltStatuses),
+        expectPatrolled: true,
+      },
+      {
+        label: "brand-new unbuilt planned blueprint without progress is not patrolled",
+        record: makeRecord("fresh-planned", "planned", undefined),
+        expectPatrolled: false,
+      },
+      {
+        label: "partially built planned blueprint below 50% built threshold is not patrolled",
+        record: makeRecord("partial-planned", "planned", {
+          "0,0,0": "matched",
+          "1,0,0": "matched",
+          "2,0,0": "missing",
+          "3,0,0": "missing",
+          "4,0,0": "missing",
+          "5,0,0": "missing",
+        }),
+        expectPatrolled: false,
+      },
+      {
+        label: "paused substantially-built blueprint is not patrolled",
+        record: makeRecord("paused-built", "paused", intactBuiltStatuses),
+        expectPatrolled: false,
+      },
+      {
+        label: "abandoned substantially-built blueprint is not patrolled",
+        record: makeRecord("abandoned-built", "abandoned", intactBuiltStatuses),
+        expectPatrolled: false,
+      },
+    ] as const;
+
+    for (const row of cases) {
+      let reads = 0;
+      const breachedObs = [
+        ...[0, 1, 2, 3].map((x) => ({ x, y: 0, z: 0, status: "observed" as const, actual: "panel", empty: false })),
+        ...[4, 5, 6, 7].map((x) => ({ x, y: 0, z: 0, status: "observed" as const, actual: "empty", empty: true })),
+        // Occupied un-excavated headroom cells must NEVER trigger clearance alerts on an uncompleted blueprint.
+        ...[0, 1, 2, 3].map((x) => ({ x, y: 1, z: 0, status: "observed" as const, actual: "rubble", empty: false })),
+      ];
+      let liveObs = breachedObs;
+      await withCognition(async (layer) => {
+        const alerts1 = await layer.patrolCompletedBlueprints({ force: true });
+        if (!row.expectPatrolled) {
+          assert.equal(reads, 0, row.label);
+          assert.deepEqual(alerts1, [], row.label);
+          return;
+        }
+        assert.equal(reads, 1, row.label);
+        assert.equal(alerts1.length, 1, row.label);
+        assert.partialDeepStrictEqual(alerts1[0], {
+          blueprintId: row.record.blueprintId,
+          baselineSolidCount: 8,
+          breachedSolidCount: 4,
+          missingByMaterial: { panel: 3, oak_door: 1 },
+        });
+        assert.equal(alerts1[0]?.obstructedEmptyCount, undefined, `${row.label}: uncompleted patrol must ignore clearance`);
+        assert.partialDeepStrictEqual(layer.readActiveBlueprints(), [{
+          blueprintId: row.record.blueprintId,
+          status: "in_progress",
+          progress: {
+            missingCells: 4,
+            completionBaseline: { uncompletedBaseline: true },
+          },
+        }]);
+
+        // Second patrol while still damaged keeps ignoring un-excavated clearance cells.
+        const alerts2 = await layer.patrolCompletedBlueprints({ force: true });
+        assert.equal(alerts2.length, 1, `${row.label}: second patrol retains solid breach`);
+        assert.equal(alerts2[0]?.obstructedEmptyCount, undefined, `${row.label}: second patrol still ignores clearance`);
+
+        // Repairing the 4 breached solids clears the integrity alert even while empty headroom cells stay occupied.
+        liveObs = breachedObs.map((cell) =>
+          cell.y === 0 && cell.x >= 4 && cell.x <= 6
+            ? { ...cell, actual: "panel", empty: false }
+            : cell.y === 0 && cell.x === 7
+              ? { ...cell, actual: "birch_door", empty: false }
+              : cell
+        );
+        const alerts3 = await layer.patrolCompletedBlueprints({ force: true });
+        assert.deepEqual(alerts3, [], `${row.label}: repairing breached solids clears alert`);
+      }, {
+        initialBlueprints: [row.record],
+        useSpatialMemory: false,
+        cognitiveStates: new Map(),
+        observeSpatialRegion: async () => {
+          reads++;
+          return liveObs;
+        },
+      });
+    }
+  });
+
   it("forwards the blueprint design domain's non-supporting labels to the planning tool", async () => {
     const events = new EventEmitter();
     await withCognition(async (layer) => {

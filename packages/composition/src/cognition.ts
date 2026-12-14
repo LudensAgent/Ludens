@@ -1342,6 +1342,22 @@ export async function createCognitionLayer(
     return record.status === "in_progress" &&
       (reason?.startsWith("Observed structural damage:") === true || reason?.startsWith("Observed clearance obstruction:") === true);
   };
+  const hasSubstantialBuiltBaseline = (record: SpatialBlueprintRecord) => {
+    if (record.solidCount <= 0) return false;
+    const statuses = record.progress?.observedCellStatuses;
+    if (statuses === undefined) return false;
+    const transforms = record.progress?.observedInPlaceTransforms;
+    let intactSolids = 0;
+    for (const { x, y, z, expect } of record.cells) {
+      if (expect === "empty") continue;
+      const key = `${x},${y},${z}`;
+      const status = statuses[key];
+      if (status === "matched" || (status === "misplaced" && transforms?.[key] !== true)) {
+        intactSolids++;
+      }
+    }
+    return intactSolids >= Math.min(record.solidCount, 4) && intactSolids * 2 >= record.solidCount;
+  };
   const hasCultivationSubstrate = (record: SpatialBlueprintRecord) => cultivationRules !== undefined &&
     [...cultivationRules.substrateLabels].reduce((sum, label) => sum + (record.countsByExpect[label] ?? 0), 0) >= 4;
   const integrityInPlaceTransformations = compileBlueprintInPlaceTransformations(domainSpec?.inPlaceTransformations);
@@ -1478,8 +1494,11 @@ export async function createCognitionLayer(
       const localBlueprints = activeBlueprints.filter((record) =>
         liveSpaceId === undefined || record.spaceId === undefined || record.spaceId === liveSpaceId);
       const candidates = localBlueprints.filter((record) => record.status === "completed");
-      const inProgressCandidates = localBlueprints.filter((record) =>
-        record.status === "in_progress" && (isStructurallyReopened(record) || hasCultivationSubstrate(record)));
+      const uncompletedCandidates = localBlueprints.filter((record) =>
+        (record.status === "in_progress" && (isStructurallyReopened(record) || hasCultivationSubstrate(record))) ||
+        ((record.status === undefined || record.status === "planned" ||
+          (record.status === "in_progress" && !isStructurallyReopened(record))) &&
+          hasSubstantialBuiltBaseline(record)));
       for (let record of candidates) {
         if (signal?.aborted) break;
         const { min, max } = record.bounds;
@@ -1557,11 +1576,13 @@ export async function createCognitionLayer(
           entry.status === "in_progress" && entry.progress?.updatedAt === progress.updatedAt)) continue;
         setIntegrityAlert(record, audit, progress.updatedAt, liveSpaceId);
       }
-      for (const record of inProgressCandidates) {
+      for (const record of uncompletedCandidates) {
         if (signal?.aborted) break;
         const { blueprintId, title, bounds, revision } = record;
+        const reopened = isStructurallyReopened(record);
         const isCurrent = () => activeBlueprints.some((current) =>
-          current.blueprintId === blueprintId && current.status === "in_progress" && current.revision === revision);
+          current.blueprintId === blueprintId && current.status === record.status && current.revision === revision &&
+          isStructurallyReopened(current) === reopened);
         if (!isCurrent()) continue;
         const observations = await readObservedRegion(bounds, signal, true, liveSpaceId).catch(() => []);
         if (signal?.aborted) break;
@@ -1571,22 +1592,50 @@ export async function createCognitionLayer(
           continue;
         }
         let audit: ReturnType<typeof auditBlueprintIntegrity> | undefined;
-        if (isStructurallyReopened(record)) {
+        if (reopened) {
           let auditRecord = record;
-          if (record.progress?.completionBaseline?.toleratedOccupiedEmptyCount === 0) {
+          const ignoreClearance = record.progress?.completionBaseline?.uncompletedBaseline === true;
+          if (!ignoreClearance && record.progress?.completionBaseline?.toleratedOccupiedEmptyCount === 0) {
             // A reopening checkpoint marks newly blocked cells as misplaced even when completion tolerated none.
             const { observedCellStatuses: _statuses, ...progress } = record.progress;
             auditRecord = { ...record, progress };
           }
-          audit = auditBlueprintIntegrity(auditRecord, observations, integrityOptions);
+          audit = auditBlueprintIntegrity(
+            auditRecord,
+            observations,
+            ignoreClearance ? { ...integrityOptions, ignoreClearance: true } : integrityOptions,
+          );
           if (audit.breachedSolidCount > 0 || (audit.obstructedEmptyCount ?? 0) > 0) {
             const detectedAt = integrityAlerts.get(blueprintId)?.alert.detectedAt ?? record.progress?.updatedAt ?? record.updatedAt;
             setIntegrityAlert(record, audit, detectedAt, liveSpaceId);
           } else {
             integrityAlerts.delete(blueprintId);
           }
+        } else if (hasSubstantialBuiltBaseline(record)) {
+          if (liveSpaceId === undefined || record.spaceId !== undefined ||
+            matchesBlueprintSpaceEvidence(record, observations, integrityOptions)) {
+            audit = auditBlueprintIntegrity(record, observations, { ...integrityOptions, ignoreClearance: true });
+            const { progress } = audit;
+            if (progress !== undefined) {
+              cultivationReports.delete(blueprintId);
+              const current = await blueprintStore.get(blueprintId);
+              if (current === null || current.status !== record.status || current.revision !== revision ||
+                isStructurallyReopened(current) || signal?.aborted) continue;
+              if (blueprintStore.saveProgress !== undefined) {
+                await blueprintStore.saveProgress(progress);
+              } else {
+                await blueprintStore.save(withBlueprintProgress(current, progress));
+              }
+              const records = await blueprintStore.list();
+              onBlueprintChanged(records);
+              if (!records.some((entry) => entry.blueprintId === blueprintId &&
+                entry.status === "in_progress" && entry.progress?.updatedAt === progress.updatedAt)) continue;
+              setIntegrityAlert(record, audit, progress.updatedAt, liveSpaceId);
+              continue;
+            }
+          }
         }
-        if (!hasCultivationSubstrate(record)) continue;
+        if (record.status !== "in_progress" || !hasCultivationSubstrate(record)) continue;
         const { bareCoords, minorObstructedCount: _mo, minorObstructedCells: _moc, ...summary } =
           summarizeBlueprintCultivation(record, observations, { ...integrityOptions, cultivationRules, ...(audit === undefined ? {} : { audit }) });
         if (summary.substrateTotal >= 4 && summary.observedSubstrateCount >= 4 &&

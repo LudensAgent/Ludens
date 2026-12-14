@@ -358,4 +358,59 @@ describe("createDirectorySpatialBlueprintStore", () => {
       await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
+
+  it("persists integrity statusReason to meta.json across restarts for both planned and in_progress blueprints", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-bp-integrity-meta-"));
+    t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+    const blueprintsDir = join(dir, "blueprints");
+    const store = createDirectorySpatialBlueprintStore(blueprintsDir);
+    const planned = makeLargeBuilding(2, 1, 2);
+    const active: SpatialBlueprintRecord = {
+      ...planned,
+      blueprintId: "active-shelter",
+      status: "in_progress",
+      statusReason: "initial build",
+    };
+    await store.save(planned);
+    await store.save(active);
+
+    const plannedDamage = "Observed structural damage: 2/4 intact solid cells breached (50.0% intact; missing dirt x2)";
+    const activeDamage = "Observed structural damage: 3/4 intact solid cells breached (25.0% intact; missing dirt x3)";
+    await store.saveProgress!({
+      blueprintId: planned.blueprintId,
+      revision: 1,
+      status: "in_progress",
+      statusReason: plannedDamage,
+      totalCells: 4,
+      matchedCells: 2,
+      missingCells: 2,
+      misplacedCells: 0,
+      unobservedCells: 0,
+      updatedAt: 5_000,
+    });
+    await store.saveProgress!({
+      blueprintId: active.blueprintId,
+      revision: 1,
+      status: "in_progress",
+      statusReason: activeDamage,
+      totalCells: 4,
+      matchedCells: 1,
+      missingCells: 3,
+      misplacedCells: 0,
+      unobservedCells: 0,
+      updatedAt: 6_000,
+    });
+
+    const reloaded = createDirectorySpatialBlueprintStore(blueprintsDir);
+    assert.partialDeepStrictEqual(await reloaded.get(planned.blueprintId), {
+      status: "in_progress",
+      statusReason: plannedDamage,
+      updatedAt: 5_000,
+    });
+    assert.partialDeepStrictEqual(await reloaded.get(active.blueprintId), {
+      status: "in_progress",
+      statusReason: activeDamage,
+      updatedAt: 6_000,
+    });
+  });
 });

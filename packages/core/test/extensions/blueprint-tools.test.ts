@@ -25,6 +25,7 @@ import {
   summarizeBlueprintCultivation,
   summarizeFacilityApronTerrain,
   summarizeObservedSiteForDesign,
+  withBlueprintProgress,
   type BlueprintCultivationRules,
   type BlueprintEquivalentMaterialGroup,
   type BlueprintInPlaceTransformation,
@@ -6162,5 +6163,170 @@ describe("blueprint__plan", () => {
       assert.ok((res.candidateVantages?.length ?? 0) >= 1, c.label);
       assert.match(res.hint, c.expectedHint, c.label);
     }
+  });
+
+  it("audits substantially-built uncompleted blueprints for solid breaches without clearance false alarms or completion bypass", async () => {
+    const solids = [0, 1, 2, 3, 4, 5, 6, 7].map((x) => ({ x, y: 70, z: 0, expect: x === 7 ? "oak_door" : "cobble" }));
+    const clearances = [0, 1, 2, 3].map((x) => ({ x, y: 71, z: 0, expect: "empty" }));
+    const cells = [...solids, ...clearances];
+    const baseRecord: SpatialBlueprintRecord = {
+      blueprintId: "uncompleted_shelter",
+      revision: 1,
+      title: "Hillside Shelter",
+      status: "planned",
+      ...buildBlueprintMetadata(cells),
+      cells,
+      progress: {
+        blueprintId: "uncompleted_shelter",
+        revision: 1,
+        status: "planned",
+        totalCells: cells.length,
+        matchedCells: 7,
+        missingCells: 0,
+        misplacedCells: 5,
+        unobservedCells: 0,
+        observedCellStatuses: {
+          "0,70,0": "matched",
+          "1,70,0": "matched",
+          "2,70,0": "matched",
+          "3,70,0": "matched",
+          "4,70,0": "matched",
+          "5,70,0": "matched",
+          "6,70,0": "matched",
+          // Substituted intact solid (e.g. birch_door for oak_door) without inPlaceTransform:
+          "7,70,0": "misplaced",
+          // Un-excavated empty headroom cells:
+          "0,71,0": "misplaced",
+          "1,71,0": "misplaced",
+          "2,71,0": "misplaced",
+          "3,71,0": "misplaced",
+        },
+        updatedAt: 1_000,
+      },
+      updatedAt: 1_000,
+    };
+
+    // 1. withBlueprintProgress transition table: only integrity statusReason promotes planned -> in_progress; paused/abandoned stay untouched.
+    const progressCases = [
+      {
+        label: "planned + normal in_progress keeps planned",
+        record: baseRecord,
+        progress: { ...baseRecord.progress!, status: "in_progress" as const, updatedAt: 2_000 },
+        expectStatus: "planned",
+        expectReason: undefined,
+      },
+      {
+        label: "planned + integrity damage promotes to in_progress with statusReason",
+        record: baseRecord,
+        progress: {
+          ...baseRecord.progress!,
+          status: "in_progress" as const,
+          statusReason: "Observed structural damage: 4/8 intact solid cells breached",
+          updatedAt: 2_500,
+        },
+        expectStatus: "in_progress",
+        expectReason: "Observed structural damage: 4/8 intact solid cells breached",
+      },
+      {
+        label: "in_progress + integrity damage refreshes statusReason",
+        record: { ...baseRecord, status: "in_progress" as const, statusReason: "old note" },
+        progress: {
+          ...baseRecord.progress!,
+          status: "in_progress" as const,
+          statusReason: "Observed structural damage: 5/8 intact solid cells breached",
+          updatedAt: 3_000,
+        },
+        expectStatus: "in_progress",
+        expectReason: "Observed structural damage: 5/8 intact solid cells breached",
+      },
+      {
+        label: "paused + integrity damage preserves paused status",
+        record: { ...baseRecord, status: "paused" as const, statusReason: "agent paused" },
+        progress: {
+          ...baseRecord.progress!,
+          status: "in_progress" as const,
+          statusReason: "Observed structural damage: 4/8 intact solid cells breached",
+          updatedAt: 3_500,
+        },
+        expectStatus: "paused",
+        expectReason: "agent paused",
+      },
+      {
+        label: "abandoned + integrity damage preserves abandoned status",
+        record: { ...baseRecord, status: "abandoned" as const, statusReason: "retired" },
+        progress: {
+          ...baseRecord.progress!,
+          status: "in_progress" as const,
+          statusReason: "Observed structural damage: 4/8 intact solid cells breached",
+          updatedAt: 4_000,
+        },
+        expectStatus: "abandoned",
+        expectReason: "retired",
+      },
+    ] as const;
+    for (const row of progressCases) {
+      const next = withBlueprintProgress(row.record, row.progress);
+      assert.equal(next.status, row.expectStatus, row.label);
+      assert.equal(next.statusReason, row.expectReason, row.label);
+    }
+
+    // 2. auditBlueprintIntegrity with ignoreClearance: true ignores un-excavated headroom when solids are intact.
+    const intactWithOccupiedClearance: SpatialBlueprintObservedCell[] = [
+      ...[0, 1, 2, 3, 4, 5, 6].map((x) => ({ x, y: 70, z: 0, status: "observed" as const, actual: "cobble", empty: false })),
+      { x: 7, y: 70, z: 0, status: "observed" as const, actual: "birch_door", empty: false },
+      ...[0, 1, 2, 3].map((x) => ({ x, y: 71, z: 0, status: "observed" as const, actual: "dirt", empty: false })),
+    ];
+    const cleanAudit = auditBlueprintIntegrity(baseRecord, intactWithOccupiedClearance, {
+      clock: () => 2_000,
+      ignoreClearance: true,
+    });
+    assert.equal(cleanAudit.degraded, false);
+    assert.equal(cleanAudit.baselineSolidCount, 8);
+    assert.equal(cleanAudit.breachedSolidCount, 0);
+    assert.equal(cleanAudit.obstructedEmptyCount, undefined);
+
+    // 3. When 4 solids (including the previously substituted door) are blown open, ignoreClearance flags only solid breaches and tags uncompletedBaseline.
+    const breachedObs = intactWithOccupiedClearance.map((cell) =>
+      cell.y === 70 && cell.x >= 4 ? { ...cell, actual: "empty", empty: true } : cell
+    );
+    const breachAudit = auditBlueprintIntegrity(baseRecord, breachedObs, {
+      clock: () => 2_500,
+      ignoreClearance: true,
+    });
+    assert.equal(breachAudit.degraded, true);
+    assert.equal(breachAudit.baselineSolidCount, 8);
+    assert.equal(breachAudit.breachedSolidCount, 4);
+    assert.equal(breachAudit.obstructedEmptyCount, undefined);
+    assert.equal(breachAudit.progress?.completionBaseline?.uncompletedBaseline, true);
+    assert.equal(breachAudit.progress?.completionBaseline?.intactSolidKeys.length, 8);
+    const damagedRecord = withBlueprintProgress(baseRecord, breachAudit.progress!);
+    assert.deepEqual(
+      parseSpatialBlueprintRecord(damagedRecord).progress,
+      breachAudit.progress,
+      "uncompletedBaseline: true round-trips through parseSpatialBlueprintRecord"
+    );
+    assert.throws(
+      () =>
+        parseSpatialBlueprintRecord({
+          ...damagedRecord,
+          progress: {
+            ...breachAudit.progress!,
+            completionBaseline: { ...breachAudit.progress!.completionBaseline!, uncompletedBaseline: false },
+          },
+        }),
+      /completionBaseline is invalid/
+    );
+
+    // 4. Negative check: uncompletedBaseline does NOT let blueprint__plan(complete) bypass exposed occupied empty clearance limits.
+    const store = createInMemorySpatialBlueprintStore();
+    await store.save(damagedRecord);
+    const [tool] = createBlueprintTools({ store, clock: () => 3_000 });
+    const completeAttempt = await tool!.handler({
+      operation: "complete",
+      blueprintId: "uncompleted_shelter",
+      observed: intactWithOccupiedClearance.map(({ x, y, z, actual }) => ({ x, y, z, actual })),
+    }, CTX);
+    assert.equal(completeAttempt.status, "failed", "uncompletedBaseline must not tolerate unfinished occupied clearances during complete");
+    assert.equal(completeAttempt.metadata?.errorCode, "incomplete_blueprint");
   });
 });
