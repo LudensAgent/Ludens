@@ -443,8 +443,8 @@ function outcomeStatus(result: {
 }
 
 const MAX_FAILURE_DETAIL_CHARS = 300;
-const MAX_OUTCOME_DETAIL_CHARS = 300;
-const MAX_MULTI_STEP_DETAIL_CHARS = 720;
+const MAX_OUTCOME_DETAIL_CHARS = 900;
+const MAX_MULTI_STEP_DETAIL_CHARS = 960;
 const MAX_OUTCOME_OUTPUT_CHARS = 220;
 
 function boundedText(message: string, maxChars: number): string {
@@ -490,19 +490,33 @@ function safeJsonStringify(value: unknown): string | undefined {
   }
 }
 
-function compactVerifiedOutput(output: unknown): string {
+function compactVerifiedOutput(
+  output: unknown,
+  includedSummary = "",
+): string {
   if (output === undefined) {
     return "";
   }
-  const raw = safeJsonStringify(output);
+  const effectiveOutput =
+    isPlainObject(output) &&
+    includedSummary.length > 0 &&
+    typeof output.summary === "string" &&
+    output.summary.trim() === includedSummary
+      ? Object.fromEntries(
+          Object.entries(output).filter(
+            ([key, value]) => key !== "summary" && value !== undefined,
+          ),
+        )
+      : output;
+  const raw = safeJsonStringify(effectiveOutput);
   if (raw === undefined || raw === "{}") {
     return "";
   }
   if (raw.length <= MAX_OUTCOME_OUTPUT_CHARS) {
     return `output=${raw}`;
   }
-  if (isPlainObject(output)) {
-    const definedEntries = Object.entries(output).filter(
+  if (isPlainObject(effectiveOutput)) {
+    const definedEntries = Object.entries(effectiveOutput).filter(
       ([, value]) => value !== undefined,
     );
     const primary = definedEntries.filter(
@@ -575,9 +589,9 @@ function verifiedOutcomeDetail(
       ? report.calls[report.calls.length - 1]
       : undefined;
   const lastCallSummary = lastCall === undefined ? "" : lastCall.summary.trim();
-  const outputText = compactVerifiedOutput(verifiedOutcomeOutput(material));
   const parts: string[] = [];
   let hasMultiStepDetail = stepCalls.length > 1;
+  let includedSummary = "";
 
   if (report.status === "completed") {
     if (stepCalls.length > 1) {
@@ -589,6 +603,7 @@ function verifiedOutcomeDetail(
       !alreadyMentioned.includes(lastCallSummary)
     ) {
       parts.push(lastCallSummary);
+      includedSummary = lastCallSummary;
     }
   } else {
     const completedSteps = stepCalls.filter(
@@ -608,9 +623,14 @@ function verifiedOutcomeDetail(
       !alreadyMentioned.includes(lastCallSummary)
     ) {
       parts.push(lastCallSummary);
+      includedSummary = lastCallSummary;
     }
   }
 
+  const outputText = compactVerifiedOutput(
+    verifiedOutcomeOutput(material),
+    includedSummary,
+  );
   if (
     outputText.length > 0 &&
     !lastCallSummary.includes(outputText.slice("output=".length))
