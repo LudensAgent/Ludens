@@ -369,7 +369,7 @@ export function createDirectorySpatialBlueprintStore(
           await writeRecordFiles(updated);
         } else {
           await writeJsonAtomic(join(dir, "progress.json"), progress, { compact: true });
-          if (updated.status !== existing.status) {
+          if (updated.status !== existing.status || updated.statusReason !== existing.statusReason) {
             await writeJsonAtomic(join(dir, "meta.json"), {
               ...meta, status: updated.status, statusReason: updated.statusReason, updatedAt: updated.updatedAt,
             });
