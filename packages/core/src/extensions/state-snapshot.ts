@@ -421,10 +421,10 @@ function summarizeInventoryComposition(raw: string): string | undefined {
   return sections.length > 0 ? sections.join(" | ") : undefined;
 }
 
-function isFreshSlotFact(entry: ContextEntry, includeReported = false): boolean {
+function isFreshSlotFact(entry: ContextEntry): boolean {
   const origin = entry.metadata?.origin;
   return (entry.freshness === "current" || entry.freshness === "recent") &&
-    entry.provenance === "source" && (origin === undefined || origin === "observed" || (includeReported && origin === "reported"));
+    entry.provenance === "source" && (origin === undefined || origin === "observed" || origin === "reported");
 }
 
 /**
@@ -504,7 +504,7 @@ function factLine(
       .join(" · ");
   const raw = worldValue(entry);
   const value = formatSnapshotValue(raw, slot);
-  const counts = slot === "inventory" && isFreshSlotFact(entry, true) ? parseAssetCounts(raw, "complete") : undefined;
+  const counts = slot === "inventory" && isFreshSlotFact(entry) ? parseAssetCounts(raw, "complete") : undefined;
   const empty = counts !== undefined && [...counts.values()].every((quantity) => quantity === 0)
     ? (entry.metadata?.origin === "reported" ? " (0 carried items reported)" : " (0 carried items)")
     : "";
@@ -611,7 +611,8 @@ function renderSnapshot(input: StateSnapshotInput, splitInventory: boolean) {
     if (item.slot === "inventory" && isFreshSlotFact(item.entry)) {
       const structure = summarizeInventoryComposition(worldValue(item.entry));
       if (structure !== undefined) {
-        const line = `- inventory_structure: ${structure}`;
+        const originNote = item.entry.metadata?.origin === "reported" ? " (reported)" : "";
+        const line = `- inventory_structure: ${structure}${originNote}`;
         (asset ? inventory : lines).push(line);
       }
     }
@@ -939,7 +940,7 @@ export function extractWorkspaceRuntimeFacts(
     invProp === undefined
       ? undefined
       : fieldFact(facts, "inventory", invProp, declaration?.selfSubject);
-  const inventory = invFact !== undefined && isFreshSlotFact(invFact, true) ? worldValue(invFact) : undefined;
+  const inventory = invFact !== undefined && isFreshSlotFact(invFact) ? worldValue(invFact) : undefined;
   const origin = invFact?.metadata?.origin === "reported" ? "reported" : "observed";
   const assetCounts = inventory === undefined ? undefined : parseAssetCounts(inventory, "complete");
   const carriedDurability = inventory === undefined ? undefined : parseAssetDurability(inventory, "complete");
@@ -951,7 +952,7 @@ export function extractWorkspaceRuntimeFacts(
 
   const dimProp = fields.dimension;
   const dimFact = dimProp === undefined ? undefined : fieldFact(facts, "dimension", dimProp, declaration?.selfSubject);
-  const space = dimFact !== undefined && isFreshSlotFact(dimFact, true) ? worldValue(dimFact).trim() : "";
+  const space = dimFact !== undefined && isFreshSlotFact(dimFact) ? worldValue(dimFact).trim() : "";
   const currentSpace = space.length > 0 && space.toLowerCase() !== "unknown" ? space : undefined;
 
   if (currentPosition === undefined && assetCounts === undefined && currentSpace === undefined &&

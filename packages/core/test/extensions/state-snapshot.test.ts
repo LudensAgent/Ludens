@@ -1373,6 +1373,9 @@ test("tight inventory reports observed slot occupancy and combined wear for dupl
       "multi-stack items: fiber (3 slots, x11) | worn duplicates: gauge x3 (2 slots, combined 41/230 durability)"],
     ["uncompacted bulk", "fiber x4 [s2], fiber x1 [s8] (1 empty, e.g. s3)",
       "multi-stack items: fiber (2 slots, x5)"],
+    ["nested capacity note with off-hand slot",
+      "stone x64 [s13], stone x64 [s17], stone x58 [s22], slate x64 [s21], slate x44 [s19], guard x1 (336/336) [s45 off-hand] (0 empty slots in 9..44 (partial stacks absorb drops))",
+      "multi-stack items: stone (3 slots, x186), slate (2 slots, x108)"],
     ["worn copies in one slot", "gauge x2 (0/100) [s3] (2 empty slots)",
       "worn duplicates: gauge x2 (1 slot, combined 0/200 durability)"],
     ["one slot repeated", "fiber x5 [s1], fiber x5 [s1] (0 empty)", undefined],
@@ -1398,21 +1401,24 @@ test("tight inventory reports observed slot occupancy and combined wear for dupl
   }
 });
 
-test("fresh inventory counts retain their origin and capacity facts require an observation", () => {
+test("fresh observed and reported inventory facts retain provenance while stale or inferred entries stay excluded", () => {
   const cases = [
-    ["current", "observed", true, false],
-    ["recent", "observed", true, false],
-    ["unknown", "observed", false, false],
-    ["historical", "observed", false, false],
-    ["recent", "reported", false, true],
-    ["historical", "reported", false, false],
+    ["current", "observed", true, false, "- inventory_structure: multi-stack items: fiber (2 slots, x11)"],
+    ["recent", "observed", true, false, "- inventory_structure: multi-stack items: fiber (2 slots, x11)"],
+    ["unknown", "observed", false, false, undefined],
+    ["historical", "observed", false, false, undefined],
+    ["current", "reported", false, true, "- inventory_structure: multi-stack items: fiber (2 slots, x11) (reported)"],
+    ["recent", "reported", false, true, "- inventory_structure: multi-stack items: fiber (2 slots, x11) (reported)"],
+    ["historical", "reported", false, false, undefined],
+    ["current", "inferred", false, false, undefined],
   ] as const;
-  for (const [freshness, origin, observed, reported] of cases) {
+  for (const [freshness, origin, observed, reported, expectedStructure] of cases) {
     const entry = fact(SELF, "inventory.slots", "fiber x5 [s1], fiber x6 [s2] (0 empty)");
     const facts = [{ ...entry, freshness, metadata: { ...entry.metadata, origin } }];
     const snapshot = createStateSnapshotSignal({ declaration: DECLARATION, facts, executions: [], online: true, now: 2_000 });
     const runtime = extractWorkspaceRuntimeFacts(facts, DECLARATION);
-    assert.equal(snapshot?.summary.includes("- inventory_structure:"), observed, `${freshness} ${origin}`);
+    const structureLine = snapshot?.summary.split("\n").find((line) => line.startsWith("- inventory_structure:"));
+    assert.equal(structureLine, expectedStructure, `${freshness} ${origin}`);
     assert.equal(runtime?.assetCounts?.get("fiber"), observed ? 11 : undefined, `${freshness} ${origin}`);
     assert.equal(runtime?.reportedAssetCounts?.get("fiber"), reported ? 11 : undefined, `${freshness} ${origin}`);
   }
