@@ -381,11 +381,11 @@ export function normalizeResourceKey(resource: string) {
 
 /**
  * Resolves a declared need against the metric catalog by contributor item rather
- * than by metric key. `resolveResourceMetric` only matches metric keys (for
- * example `"energy"`), so interchangeable contributor items (for example
- * `"ration_a"`) return `undefined`. This returns the owning non-companion metric
- * key for a reliable, non-excluded `perUnit` contributor so alias variants roll
- * up under a single recurrence bucket.
+ * than by metric key or unit. `resolveResourceMetric` matches metric keys and
+ * unique unit labels (for example `"energy"` or `"MJ"`), so interchangeable
+ * contributor items (for example `"ration_a"`) return `undefined`. This returns
+ * the owning non-companion metric key for a reliable, non-excluded `perUnit`
+ * contributor so alias variants roll up under a single recurrence bucket.
  */
 function resolveContributorMetric(resource: string, catalog?: ResourceMetricCatalog): string | undefined {
   if (catalog === undefined) return undefined;

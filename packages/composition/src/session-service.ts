@@ -433,6 +433,8 @@ export interface SessionService {
   lastModeDecision(sessionKey: string): ModeChangeRecord | null;
   /** Consumes one pending deliberate-mode escalation when goal progress stagnates. */
   consumeGoalStagnationEscalation?(sessionKey: string): boolean;
+  /** Returns true while a closed stage awaits a deliberate next-stage planning turn. */
+  hasPendingClosedStageBoundary?(sessionKey: string): boolean;
   /** Pause external action dispatch for the duration of one scheduled review Run. */
   withMacroRetrospectiveGate<T>(sessionKey: string, fn: () => Promise<T>): Promise<T>;
   peekMacroRetrospective?(sessionKey: string): ReturnType<GoalProgressTracker["peekMacroRetrospective"]>;
@@ -3254,6 +3256,10 @@ export function createSessionService(
           workspace: {
             store: workspaceStore,
             readRuntimeFacts: readWorkspaceRuntimeFacts,
+            ...(facts.resourceMetrics === undefined
+              ? {}
+              : { resourceMetrics: facts.resourceMetrics }),
+            deferSameRunStageCreate: () => hazardTracker.isSafeForReview(clock()),
           },
           // Bound large tool results into projected artifacts. Without this
           // option the runtime leaves every result inline, and one orientation
@@ -5353,6 +5359,10 @@ export function createSessionService(
       const session = live.get(sessionKey);
       const affectEscalation = session?.affectController?.consumeEscalation() ?? false;
       return (session?.goalProgress.consumeEscalation() ?? false) || affectEscalation;
+    },
+
+    hasPendingClosedStageBoundary(sessionKey) {
+      return live.get(sessionKey)?.handle.hasPendingClosedStageBoundary?.() ?? false;
     },
 
     subscribeReflexTriggers(sessionKey, listener) {

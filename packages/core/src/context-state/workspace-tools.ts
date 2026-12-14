@@ -1,6 +1,10 @@
 import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 import type { RegisteredTool, ToolCallContext } from "@ludensagent/core/tools/types.ts";
-import { workspaceCarriedNeeds, type WorkspaceRuntimeFacts } from "@ludensagent/core/context-state/workspace-overview.ts";
+import {
+  workspaceCarriedNeeds,
+  type ResourceMetricCatalog,
+  type WorkspaceRuntimeFacts,
+} from "@ludensagent/core/context-state/workspace-overview.ts";
 import {
   completedToolResult,
   toolFailure,
@@ -45,7 +49,18 @@ export interface WorkspaceToolsOptions {
   readonly currentFacts?: (context: ToolCallContext) => WorkspaceRuntimeFacts | undefined;
   /** Best-effort archive hook when durable anchors or findings are promoted to a project workspace. */
   readonly onPromoteToParent?: (event: WorkspacePromoteArchiveEvent) => Promise<void> | void;
+  /** Optional adapter-declared aggregate resource metrics exposed in the `needs` schema. */
+  readonly resourceMetrics?: ResourceMetricCatalog;
+  /**
+   * Optional composition policy predicate returning true when closing a stage
+   * inside a `fast` Run should defer next-stage creation to the next Run so
+   * strategic-boundary escalation to `deliberate` is not bypassed in-turn.
+   */
+  readonly deferSameRunStageCreate?: (context: ToolCallContext) => boolean;
 }
+
+const STAGE_BOUNDARY_DEFER_MESSAGE =
+  "Stage closed in fast mode. End this turn without creating the next stage so the next turn automatically opens in deliberate mode with the project ledger for next-stage planning.";
 
 function invalid(
   message: string,
@@ -511,7 +526,21 @@ async function reconcileCloseParent(
   return updatedParent;
 }
 
-function workspaceParameters(): Record<string, unknown> {
+function formatNeedResourceDescription(
+  resourceMetrics?: ResourceMetricCatalog
+): string | undefined {
+  if (resourceMetrics === undefined) return undefined;
+  const entries = Object.entries(resourceMetrics)
+    .filter(([key]) => key.trim().length > 0)
+    .map(([key, def]) => {
+      const unit = def.unit?.trim();
+      return unit ? `${key} (unit: ${unit})` : key;
+    });
+  if (entries.length === 0) return undefined;
+  return `Exact item ID, or one of the aggregate resource metric keys: ${entries.join(", ")}.`;
+}
+
+function workspaceParameters(resourceMetrics?: ResourceMetricCatalog): Record<string, unknown> {
   const stringArraySchema: Record<string, unknown> = {
     type: "array",
     items: { type: "string" },
@@ -681,7 +710,12 @@ function workspaceParameters(): Record<string, unknown> {
         items: {
           type: "object",
           properties: {
-            resource: { type: "string" },
+            resource: {
+              type: "string",
+              ...(formatNeedResourceDescription(resourceMetrics) === undefined
+                ? {}
+                : { description: formatNeedResourceDescription(resourceMetrics) }),
+            },
             quantity: { type: "number" },
             note: { type: "string" },
           },
@@ -765,6 +799,8 @@ interface WorkspaceWriteReceipt {
     readonly constraints: number;
     readonly uncertainties: number;
   };
+  readonly nextTurnEscalation?: "deliberate";
+  readonly nextStepHint?: string;
 }
 
 /**
@@ -777,7 +813,8 @@ function workspaceWriteReceipt(
   operation: WorkspaceWriteReceipt["operation"],
   workspace: WorkingContext,
   completion?: { currentFacts?: WorkspaceRuntimeFacts },
-  parent?: WorkingContext
+  parent?: WorkingContext,
+  stageBoundaryDeferral = false
 ): WorkspaceWriteReceipt {
   const milestones = workspace.milestones ?? [];
   const activeMilestones = milestones.filter((item) => item.status !== "dropped");
@@ -849,6 +886,12 @@ function workspaceWriteReceipt(
       constraints: workspace.constraints.length,
       uncertainties: workspace.uncertainties.length,
     },
+    ...(stageBoundaryDeferral
+      ? {
+          nextTurnEscalation: "deliberate" as const,
+          nextStepHint: STAGE_BOUNDARY_DEFER_MESSAGE,
+        }
+      : {}),
   };
 }
 
@@ -861,12 +904,16 @@ export function createWorkspaceTools(
   options: WorkspaceToolsOptions
 ): RegisteredTool[] {
   const store = options.store;
+  let lastClosedStageRunId: string | undefined;
+  const shouldDeferAfterStageClose = (context: ToolCallContext): boolean =>
+    options.currentFacts?.(context)?.reasoningMode === "fast" &&
+    options.deferSameRunStageCreate?.(context) === true;
   return [
     {
       name: CONTEXT_STATE_TOOL_NAMES.workspace,
       description:
         "Track long-horizon project milestones or a bounded execution stage. Activate to focus. Close accepts summary/checklistOps, plus milestoneOps or promoteToParent (anchors/addAnchors, removeAnchorIds, addFindings, removeFindingIds, removeConstraintIds) for an open parentWorkspaceId.",
-      parameters: workspaceParameters(),
+      parameters: workspaceParameters(options.resourceMetrics),
       category: "memory",
       executionMode: "immediate",
       sideEffect: "session",
@@ -924,6 +971,16 @@ export function createWorkspaceTools(
               const currentMethod = optionalString(args, "currentMethod");
               const anchors = optionalAnchors(args, "anchors");
               const needs = optionalNeeds(args, "needs");
+              if (
+                horizon !== "project" &&
+                select !== false &&
+                switchKind !== "survival_urgent" &&
+                lastClosedStageRunId !== undefined &&
+                lastClosedStageRunId === context.runId &&
+                shouldDeferAfterStageClose(context)
+              ) {
+                throw invalid(STAGE_BOUNDARY_DEFER_MESSAGE);
+              }
               const workspace = await store.create({
                 sessionId: context.sessionId,
                 ...(taskRef === undefined ? {} : { taskRef }),
@@ -1135,6 +1192,10 @@ export function createWorkspaceTools(
               const markedDone = checklistOps?.some((op) => op.op === "mark_done") ||
                 milestoneOps?.some((op) => op.op === "mark_done");
               const completion = markedDone ? { currentFacts: options.currentFacts?.(context) } : undefined;
+              const previousForClose =
+                lifecycle === "closed"
+                  ? await store.get(context.sessionId, workspaceId)
+                  : null;
               const workspace = await store.update({
                 sessionId: context.sessionId,
                 workspaceId,
@@ -1198,9 +1259,19 @@ export function createWorkspaceTools(
                   })
                 ).catch(() => undefined);
               }
+              const transitionedStageToClosed =
+                lifecycle === "closed" &&
+                previousForClose?.lifecycle !== "closed" &&
+                workspace.horizon === "stage" &&
+                workspace.lifecycle === "closed";
+              if (transitionedStageToClosed) {
+                lastClosedStageRunId = context.runId;
+              }
+              const stageBoundaryDeferral =
+                transitionedStageToClosed && shouldDeferAfterStageClose(context);
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
-                workspaceWriteReceipt("update", workspace, completion),
+                workspaceWriteReceipt("update", workspace, completion, undefined, stageBoundaryDeferral),
                 {
                   operation,
                   workspaceId: workspace.workspaceId,
@@ -1235,13 +1306,27 @@ export function createWorkspaceTools(
                 ...(revisionReason === undefined ? {} : { revisionReason }),
               };
               const close = { ...transition, summary, checklistOps };
+              const previousForClose =
+                operation === "close"
+                  ? await store.get(context.sessionId, workspaceId)
+                  : null;
               const parent = operation === "close" ? await reconcileCloseParent(options, close, args) : undefined;
               const workspace = summary !== undefined || checklistOps !== undefined
                 ? await store.update(close)
                 : await store.setLifecycle(transition);
+              const transitionedStageToClosed =
+                operation === "close" &&
+                previousForClose?.lifecycle !== "closed" &&
+                workspace.horizon === "stage" &&
+                workspace.lifecycle === "closed";
+              if (transitionedStageToClosed) {
+                lastClosedStageRunId = context.runId;
+              }
+              const stageBoundaryDeferral =
+                transitionedStageToClosed && shouldDeferAfterStageClose(context);
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
-                workspaceWriteReceipt(operation, workspace, completion, parent),
+                workspaceWriteReceipt(operation, workspace, completion, parent, stageBoundaryDeferral),
                 {
                   operation,
                   workspaceId: workspace.workspaceId,

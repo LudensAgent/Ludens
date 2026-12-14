@@ -57,6 +57,7 @@ export type DriverServicePort = Pick<
       | "workspace"
       | "agenda"
       | "consumeGoalStagnationEscalation"
+      | "hasPendingClosedStageBoundary"
       | "withMacroRetrospectiveGate"
       | "peekMacroRetrospective"
       | "consumeMacroRetrospective"
@@ -1049,6 +1050,9 @@ export function createSessionDriver(
     );
     const workspaceLifecycle =
       (await options.service.workspace?.(sessionKey))?.lifecycle ?? null;
+    const pendingStageBoundary =
+      !activeSleepWakeup &&
+      (options.service.hasPendingClosedStageBoundary?.(sessionKey) ?? false);
     const unfinishedWorkspace =
       workspaceLifecycle === "open" || workspaceLifecycle === "suspended";
     const budgetFollowupActive =
@@ -1056,7 +1060,7 @@ export function createSessionDriver(
       state.consecutiveBudgetFollowups < MAX_CONSECUTIVE_BUDGET_FOLLOWUPS &&
       heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS;
     const fastFollowupActive =
-      (workspaceLifecycle === "open" &&
+      ((workspaceLifecycle === "open" || pendingStageBoundary) &&
         state.consecutiveIdleHeartbeats < 2 &&
         heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS) ||
       budgetFollowupActive;
@@ -1191,21 +1195,25 @@ export function createSessionDriver(
           ? Number.POSITIVE_INFINITY
           : heartbeatSeconds * 1_000);
     }
+    const wakeup = await options.wakeups.read(sessionKey);
+    const activeSleepWakeup = hasActiveSleepWakeup(state, wakeup);
     const activeWorkspace =
       (await options.service.workspace?.(sessionKey))?.lifecycle === "open";
+    const pendingStageBoundary =
+      !activeSleepWakeup &&
+      (options.service.hasPendingClosedStageBoundary?.(sessionKey) ?? false);
     const budgetFollowupActive =
       state.lastRunBudgetExhausted &&
       state.consecutiveBudgetFollowups < MAX_CONSECUTIVE_BUDGET_FOLLOWUPS;
     const fastFollowupAt =
       heartbeatSeconds > 0 &&
-      ((activeWorkspace && state.consecutiveIdleHeartbeats < 2) ||
+      (((activeWorkspace || pendingStageBoundary) &&
+        state.consecutiveIdleHeartbeats < 2) ||
         budgetFollowupActive) &&
       heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS
         ? (state.lastRunEndedAt ?? state.startedAt) +
           ACTIVE_WORKSPACE_FOLLOWUP_MS
         : Number.POSITIVE_INFINITY;
-    const wakeup = await options.wakeups.read(sessionKey);
-    const activeSleepWakeup = hasActiveSleepWakeup(state, wakeup);
     const wakeupAt = wakeup?.at ?? Number.POSITIVE_INFINITY;
     let next = Math.min(
       wakeupAt,

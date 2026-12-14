@@ -431,6 +431,8 @@ interface ResolvedWorkspaceState extends WorkspaceLimitsConfig {
     sessionId: SessionId
   ) => Partial<WorkspaceRuntimeFacts> | undefined;
   onPromoteToParent?: WorkspaceToolsOptions["onPromoteToParent"];
+  resourceMetrics?: WorkspaceToolsOptions["resourceMetrics"];
+  deferSameRunStageCreate?: WorkspaceToolsOptions["deferSameRunStageCreate"];
 }
 
 interface ProjectionRuntimeConfig {
@@ -462,6 +464,8 @@ interface WorkspaceRuntimeConfig extends WorkspaceLimitsConfig {
     sessionId: SessionId
   ) => Partial<WorkspaceRuntimeFacts> | undefined;
   onPromoteToParent?: WorkspaceToolsOptions["onPromoteToParent"];
+  resourceMetrics?: WorkspaceToolsOptions["resourceMetrics"];
+  deferSameRunStageCreate?: WorkspaceToolsOptions["deferSameRunStageCreate"];
 }
 
 interface CompositionContext {
@@ -1048,6 +1052,21 @@ function resolveContextState(
         "contextState.workspace.onPromoteToParent must be a function"
       );
     }
+    const resourceMetrics = value.workspace.resourceMetrics;
+    if (resourceMetrics !== undefined && !isRecord(resourceMetrics)) {
+      throw invalidConfiguration(
+        "contextState.workspace.resourceMetrics must be an object"
+      );
+    }
+    const deferSameRunStageCreate = value.workspace.deferSameRunStageCreate;
+    if (
+      deferSameRunStageCreate !== undefined &&
+      typeof deferSameRunStageCreate !== "function"
+    ) {
+      throw invalidConfiguration(
+        "contextState.workspace.deferSameRunStageCreate must be a function"
+      );
+    }
     const runtimeFactsProp = {
       ...(readRuntimeFacts === undefined
         ? {}
@@ -1063,6 +1082,22 @@ function resolveContextState(
             onPromoteToParent:
               onPromoteToParent as NonNullable<
                 ResolvedWorkspaceState["onPromoteToParent"]
+              >,
+          }),
+      ...(resourceMetrics === undefined
+        ? {}
+        : {
+            resourceMetrics:
+              resourceMetrics as NonNullable<
+                ResolvedWorkspaceState["resourceMetrics"]
+              >,
+          }),
+      ...(deferSameRunStageCreate === undefined
+        ? {}
+        : {
+            deferSameRunStageCreate:
+              deferSameRunStageCreate as NonNullable<
+                ResolvedWorkspaceState["deferSameRunStageCreate"]
               >,
           }),
     };
@@ -2032,6 +2067,12 @@ async function createSessionComposition(
         ...(context.workspace.onPromoteToParent === undefined
           ? {}
           : { onPromoteToParent: context.workspace.onPromoteToParent }),
+        ...(context.workspace.resourceMetrics === undefined
+          ? {}
+          : { resourceMetrics: context.workspace.resourceMetrics }),
+        ...(context.workspace.deferSameRunStageCreate === undefined
+          ? {}
+          : { deferSameRunStageCreate: context.workspace.deferSameRunStageCreate }),
       })) {
         tools.register(tool);
       }
@@ -4248,6 +4289,18 @@ export function createMindRuntimeInst(
             : {
                 onPromoteToParent:
                   resolvedContextState.workspace.onPromoteToParent,
+              }),
+          ...(resolvedContextState.workspace.resourceMetrics === undefined
+            ? {}
+            : {
+                resourceMetrics:
+                  resolvedContextState.workspace.resourceMetrics,
+              }),
+          ...(resolvedContextState.workspace.deferSameRunStageCreate === undefined
+            ? {}
+            : {
+                deferSameRunStageCreate:
+                  resolvedContextState.workspace.deferSameRunStageCreate,
               }),
         };
 

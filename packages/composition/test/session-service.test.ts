@@ -119,6 +119,7 @@ function observableModule(
     readonly corruptEnvironmentFacts?: boolean;
     readonly secretFields?: readonly string[];
     readonly onBaseInvoke?: () => void;
+    readonly resourceMetrics?: import("@ludensagent/core/context-state").ResourceMetricCatalog;
   } = {}
 ): GameAdapterModule {
   return {
@@ -137,11 +138,12 @@ function observableModule(
           }
           if (
             property === "readEnvironmentIdentity" &&
-            options.corruptEnvironmentFacts === true
+            (options.corruptEnvironmentFacts === true || options.resourceMetrics !== undefined)
           ) {
             return async () => ({
               ...(await target.readEnvironmentIdentity()),
-              gameId: "other-game",
+              ...(options.corruptEnvironmentFacts === true ? { gameId: "other-game" } : {}),
+              ...(options.resourceMetrics === undefined ? {} : { resourceMetrics: options.resourceMetrics }),
             });
           }
           if (property === "openLease") {
@@ -241,6 +243,7 @@ async function fixture(
     readonly wrapL4?: (
       l4: Awaited<ReturnType<typeof createDeploymentStores>>["l4"]
     ) => Awaited<ReturnType<typeof createDeploymentStores>>["l4"];
+    readonly resourceMetrics?: import("@ludensagent/core/context-state").ResourceMetricCatalog;
   } = {}
 ): Promise<Fixture> {
   const dir = await mkdtemp(join(tmpdir(), "ludens-service-"));
@@ -292,6 +295,9 @@ async function fixture(
       ...(options.observeSkillCalls === true
         ? { onBaseInvoke: () => (skillCalls.count += 1) }
         : {}),
+      ...(options.resourceMetrics === undefined
+        ? {}
+        : { resourceMetrics: options.resourceMetrics }),
     }),
   ]);
   const stateStore = createPackageStateStore({
@@ -9396,5 +9402,172 @@ describe("Unified non-urgent completion escalation", () => {
     await port.runtime.run({ trigger: { type: "scheduled", reason: "idle_heartbeat" } });
     await port.runtime.run({ trigger: { type: "scheduled", reason: "idle_heartbeat" } });
     assert.deepEqual(modelsSeen, ["deliberate-model", "fast-model"]);
+  });
+
+  it("defers same-Run stage create after fast close until the deliberate turn and exposes adapter resourceMetrics in workspace schema", async (t) => {
+    const modelsSeen: string[] = [];
+    let workspaceToolSchema: unknown;
+    let toolBatches: Array<Array<{ id: string; name: string; arguments: Record<string, unknown> }>> = [];
+    const fx = await fixture({
+      resourceMetrics: {
+        energy: { unit: "energyPts", perUnit: { ration: 5 } },
+      },
+      modelFor: () => ({
+        id: "boundary-same-run-model",
+        async generate(request: ModelRequest) {
+          modelsSeen.push(request.model);
+          const wsTool = request.tools?.find((tool) => tool.name === "context__workspace");
+          if (wsTool !== undefined) {
+            workspaceToolSchema = wsTool.parameters;
+          }
+          const nextBatch = toolBatches.shift();
+          if (nextBatch !== undefined && nextBatch.length > 0) {
+            return {
+              finishReason: "tool_calls" as const,
+              toolCalls: nextBatch,
+              metadata: { providerId: "fake", model: request.model },
+            };
+          }
+          return stopResponse();
+        },
+      }),
+    });
+    t.after(() => fx.cleanup());
+    await fx.profiles.create({
+      profileId: "alpha",
+      displayName: "Alpha",
+      persona: "I plan carefully.",
+      models: {
+        provider: { providerId: "fake" },
+        fast: "fast-model",
+        deliberate: "deliberate-model",
+        fastTemplate: {
+          context: {
+            mode: "fast",
+            budget: { maxInputTokens: 64_000, maxOutputTokens: 2_048 },
+            maxHistoryMessages: 20,
+            historyRetainMessages: 10,
+            maxDynamicEntries: 14,
+            retrieval: "minimal",
+          },
+        },
+        deliberateTemplate: {
+          context: {
+            mode: "deliberate",
+            budget: { maxInputTokens: 64_000, maxOutputTokens: 4_000 },
+            maxHistoryMessages: 80,
+            historyRetainMessages: 40,
+            maxDynamicEntries: 24,
+            retrieval: "full",
+          },
+        },
+      },
+      memoryScope: "per_world",
+    });
+    await fx.service.createSession(
+      spec({
+        driver: {
+          idleHeartbeatSeconds: 30,
+          modeDefaults: { first_run: "fast", idle_heartbeat: "fast" },
+        },
+      }),
+    );
+    await fx.service.start("session-1");
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+
+    const store = createWorkingContextStore({
+      persistence: createFileWorkingContextPersistence({
+        dataDir: join(fx.dataDir, "sessions", "session-1", "workspace"),
+      }),
+    });
+    const project = await store.create({
+      sessionId: port.sessionId,
+      horizon: "project",
+      goal: "Build durable outpost",
+      select: false,
+    });
+    const stage1 = await store.create({
+      sessionId: port.sessionId,
+      horizon: "stage",
+      parentWorkspaceId: project.workspaceId,
+      goal: "Scout ridge",
+      checklist: ["Map ridge"],
+    });
+
+    // In a fast Run, close + immediate create in the same batch must reject create
+    // while keeping the pending closed-stage boundary alive for the next Run.
+    toolBatches = [
+      [
+        {
+          id: "close-1",
+          name: "context__workspace",
+          arguments: {
+            operation: "close",
+            workspaceId: stage1.workspaceId,
+            checklistOps: [{ op: "mark_done", id: stage1.checklist![0]!.id }],
+            summary: "Ridge mapped",
+          },
+        },
+        {
+          id: "create-same-fast-run",
+          name: "context__workspace",
+          arguments: {
+            operation: "create",
+            horizon: "stage",
+            parentWorkspaceId: project.workspaceId,
+            goal: "Rushed next stage",
+          },
+        },
+      ],
+    ];
+    const fastRun = await port.runtime.run({ trigger: { type: "scheduled", reason: "idle_heartbeat" } });
+    assert.equal(fastRun.status, "completed");
+    assert.deepEqual(modelsSeen, ["fast-model", "fast-model"]);
+    assert.equal((await store.get(port.sessionId, stage1.workspaceId))?.lifecycle, "closed");
+    assert.equal((await store.list(port.sessionId)).length, 2, "same-Run fast create must not create a new stage");
+    assert.equal(
+      fx.service.hasPendingClosedStageBoundary?.("session-1"),
+      true,
+      "closed-stage boundary must remain pending after rejected same-Run create"
+    );
+
+    // Verify adapter resourceMetrics are exposed in the context__workspace needs schema.
+    const resourceDesc = (
+      workspaceToolSchema as {
+        properties?: { needs?: { items?: { properties?: { resource?: { description?: string } } } } };
+      } | undefined
+    )?.properties?.needs?.items?.properties?.resource?.description;
+    assert.equal(
+      resourceDesc,
+      "Exact item ID, or one of the aggregate resource metric keys: energy (unit: energyPts)."
+    );
+
+    // Next Run escalates to deliberate-model, where creating a new stage AND even
+    // closing + creating in the same deliberate Run succeed without deferral.
+    modelsSeen.length = 0;
+    toolBatches = [
+      [
+        {
+          id: "create-in-deliberate",
+          name: "context__workspace",
+          arguments: {
+            operation: "create",
+            horizon: "stage",
+            parentWorkspaceId: project.workspaceId,
+            goal: "Planned stage in deliberate",
+            needs: [{ resource: "energy", quantity: 20 }],
+          },
+        },
+      ],
+    ];
+    const deliberateRun = await port.runtime.run({ trigger: { type: "scheduled", reason: "idle_heartbeat" } });
+    assert.equal(deliberateRun.status, "completed");
+    assert.deepEqual(modelsSeen, ["deliberate-model", "deliberate-model"]);
+    assert.equal(fx.service.hasPendingClosedStageBoundary?.("session-1"), false);
+    const allWorkspaces = await store.list(port.sessionId);
+    assert.equal(allWorkspaces.length, 3, "deliberate Run must create the planned stage");
+    const activeStage = await store.getActive(port.sessionId);
+    assert.equal(activeStage?.goal, "Planned stage in deliberate");
   });
 });
