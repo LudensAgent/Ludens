@@ -2694,7 +2694,7 @@ export function createSessionService(
         };
       const reflexEnabled = spec.driver.reflexEnabled !== false;
       const reflexStore = reflexEnabled
-        ? createReflexStore({ dataDir: options.dataDir })
+        ? createReflexStore({ dataDir: options.dataDir, clock })
         : undefined;
       const reflexPackage: ToolPackageInput | undefined = reflexEnabled
         ? {
@@ -2706,7 +2706,7 @@ export function createSessionService(
                 "Design, list and clear your own event-triggered standing responses.",
               toolNames: Object.values(REFLEX_TOOL_NAMES),
               quickGuide:
-                "reflex__design delegates natural-language tactical standing-response requests to an isolated IR compiler subagent (async start/status/list/cancel). Describe what event(s), conditions, preemption intent, replacements, and reaction(s) you want (plus optional expiresInSeconds, maxTriggers, cooldownSeconds overrides); the subagent checks real event schemas and Skill contracts, compiles a Schema-1 Skill IR program, mounts it atomically, and notifies you (or reports cannot_fulfill if a capability or prerequisite is missing). Use reflex__list to inspect active orders and reflex__clear to remove an order.",
+                "reflex__design delegates natural-language tactical standing-response requests to an isolated IR compiler subagent (async start/status/list/cancel). Describe what event(s), conditions, preemption intent, replacements, and reaction(s) you want (plus optional expiresInSeconds, maxTriggers, cooldownSeconds overrides); the subagent checks real event schemas and Skill contracts, compiles a Schema-1 Skill IR program, mounts it atomically, and notifies you (or reports cannot_fulfill if a capability or prerequisite is missing). Active standing-order IDs appear directly in the Standing reflexes runtime tail; use reflex__list for compact active summaries (optional includeExpired: true or orderId for full IR detail) and reflex__clear with orderId, orderIds, or all: true to remove orders.",
               documents: [],
             },
             documents: [],
@@ -3082,6 +3082,7 @@ export function createSessionService(
               ...createReflexTools({
                 store: reflexStore,
                 sessionKey: record.sessionKey,
+                clock,
               }),
             ]
           : [];

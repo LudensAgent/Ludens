@@ -11,12 +11,14 @@ import type { GameSignal } from "@ludensagent/core/events";
 
 import {
   MAX_ACTIVE_STANDING_ORDERS,
+  MAX_RETAINED_EXPIRED_STANDING_ORDERS,
   REFLEX_TOOL_NAMES,
   ReflexError,
   createReflexEngine,
   createReflexStore,
   createReflexTools,
   isAllowedSignalField,
+  isStandingOrderActive,
   matchesOrder,
   resolveOrderInputs,
   signalToIrInputs,
@@ -416,12 +418,13 @@ describe("reflex tools and engine", () => {
     };
   }
 
-  it("exposes only reflex__clear and reflex__list (no reflex__set) and renders IR and legacy orders", async () => {
+  it("exposes only reflex__clear and reflex__list (no reflex__set) and renders compact IR and legacy summaries", async () => {
     await withDir(async (dataDir) => {
-      const store = createReflexStore({ dataDir });
+      const store = createReflexStore({ dataDir, clock: () => 2_000 });
       const tools = createReflexTools({
         store,
         sessionKey: "session-1",
+        clock: () => 2_000,
       });
       assert.deepEqual(
         tools.map((tool) => tool.name),
@@ -436,15 +439,27 @@ describe("reflex tools and engine", () => {
       } as never);
       assert.equal(listed.status, "completed");
       const parsed = JSON.parse(listed.content) as {
-        orders: Array<{ id: string; skillLabel?: string; summarySkills?: string[]; note?: string }>;
+        activeCount: number;
+        expiredCount: number;
+        orders: Array<Record<string, unknown>>;
       };
+      assert.equal(parsed.activeCount, 2);
+      assert.equal(parsed.expiredCount, 0);
       assert.equal(parsed.orders.length, 2);
       assert.equal(parsed.orders[0]?.id, "order-legacy");
+      assert.equal(parsed.orders[0]?.status, "active");
       assert.equal(parsed.orders[0]?.skillLabel, "grid.move_step");
+      assert.equal(parsed.orders[0]?.format, "legacy");
+      assert.equal("inputs" in (parsed.orders[0] ?? {}), false);
+      assert.equal("skill" in (parsed.orders[0] ?? {}), false);
       assert.equal(parsed.orders[1]?.id, "order-ir");
+      assert.equal(parsed.orders[1]?.status, "active");
       assert.equal(parsed.orders[1]?.skillLabel, "grid.move_step");
       assert.deepEqual(parsed.orders[1]?.summarySkills, ["grid.move_step"]);
       assert.equal(parsed.orders[1]?.note, "Step away when threat approaches");
+      assert.equal(parsed.orders[1]?.format, "ir");
+      assert.equal("program" in (parsed.orders[1] ?? {}), false);
+      assert.equal("eventInputSchema" in (parsed.orders[1] ?? {}), false);
       assert.equal(standingOrderSkillLabel(irOrder({ summarySkills: ["a", "b"] })), "a+b");
 
       const removed = await clear.handler(
@@ -472,6 +487,412 @@ describe("reflex tools and engine", () => {
       assert.equal(clearedSecond.status, "completed");
       assert.deepEqual(await store.list("session-1"), []);
     });
+  });
+
+  it("bounds retained expired orders on create, replaceOrders, and markExpired while preserving active orders", async () => {
+    assert.equal(MAX_RETAINED_EXPIRED_STANDING_ORDERS, 20);
+    for (const invalidCap of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(
+        () => createReflexStore({ dataDir: "x", maxRetainedExpiredOrders: invalidCap }),
+        (error: unknown) => error instanceof ReflexError && error.code === "invalid_input",
+        `invalid maxRetainedExpiredOrders=${String(invalidCap)}`
+      );
+    }
+
+    await withDir(async (dataDir) => {
+      let now = 50_000;
+      const store = createReflexStore({
+        dataDir,
+        clock: () => now,
+        maxRetainedExpiredOrders: 2,
+      });
+      assert.equal(isStandingOrderActive(order({ expiresAt: 60_000, triggerCount: 0, maxTriggers: 2 }), now), true);
+      assert.equal(isStandingOrderActive(order({ expiresAt: 50_000, triggerCount: 0, maxTriggers: 2 }), now), false);
+      assert.equal(isStandingOrderActive(order({ expiresAt: 60_000, triggerCount: 2, maxTriggers: 2 }), now), false);
+
+      // Seed 3 expired orders (trigger-exhausted at 12_000, time-expired at 20_000, time-expired at 35_000)
+      // plus 1 active order; creating another active order prunes only the oldest expired order.
+      const sessionDir = join(dataDir, "sessions", "prune-s");
+      await mkdir(sessionDir, { recursive: true });
+      await writeFile(
+        join(sessionDir, "reflex.json"),
+        JSON.stringify([
+          order({ id: "exp-exhausted-old", createdAt: 1_000, expiresAt: 999_000, triggerCount: 2, maxTriggers: 2, lastTriggeredAt: 12_000 }),
+          order({ id: "exp-time-mid", createdAt: 2_000, expiresAt: 20_000, triggerCount: 0, maxTriggers: 5 }),
+          order({ id: "active-1", createdAt: 3_000, expiresAt: 90_000, triggerCount: 0, maxTriggers: 5 }),
+          order({ id: "exp-time-new", createdAt: 4_000, expiresAt: 35_000, triggerCount: 0, maxTriggers: 5 }),
+        ]),
+        "utf8"
+      );
+
+      await store.create(
+        "prune-s",
+        order({ id: "active-2", createdAt: 50_000, expiresAt: 95_000 }),
+        "agent_tool"
+      );
+      assert.deepEqual(
+        (await store.list("prune-s")).map((entry) => entry.id),
+        ["exp-time-mid", "active-1", "exp-time-new", "active-2"]
+      );
+
+      // Marking an active or missing order does nothing; marking an expired order prunes oldest expired.
+      assert.equal(await store.markExpired("prune-s", "active-1", now), null);
+      assert.equal(await store.markExpired("prune-s", "missing-id", now), null);
+
+      // Advance clock so active-1 expires and markExpired transitions it -> oldest expired (exp-time-mid) is pruned.
+      now = 91_000;
+      const marked = await store.markExpired("prune-s", "active-1", now);
+      assert.equal(marked?.expiryNotifiedAt, 91_000);
+      assert.equal(await store.markExpired("prune-s", "active-1", now), null);
+      assert.deepEqual(
+        (await store.list("prune-s")).map((entry) => entry.id),
+        ["active-1", "exp-time-new", "active-2"]
+      );
+
+      // Advance clock so active-2 also expires; replaceOrders installs active-3 and caps expired to 2 most recent.
+      now = 96_000;
+      await store.replaceOrders(
+        "prune-s",
+        {
+          removeIds: [],
+          createOrders: [irOrder({ id: "active-3", createdAt: 96_000, expiresAt: 200_000 })],
+        },
+        "agent_tool"
+      );
+      assert.deepEqual(
+        (await store.list("prune-s")).map((entry) => entry.id),
+        ["active-1", "active-2", "active-3"]
+      );
+    });
+  });
+
+  it("supports atomic removeMany and clearActive on ReflexStore without erasing expired history", async () => {
+    await withDir(async (dataDir) => {
+      const store = createReflexStore({ dataDir, clock: () => 10_000 });
+      await store.create("batch-s", order({ id: "a1", expiresAt: 50_000 }), "agent_tool");
+      await store.create("batch-s", order({ id: "a2", expiresAt: 60_000 }), "agent_tool");
+      await store.create("batch-s", order({ id: "exp1", expiresAt: 5_000 }), "agent_tool");
+
+      const partial = await store.removeMany("batch-s", ["a1", "missing", "a1"]);
+      assert.deepEqual(partial, { removedIds: ["a1"], missingIds: ["missing"] });
+      assert.deepEqual((await store.list("batch-s")).map((entry) => entry.id), ["a2", "exp1"]);
+
+      const noneFound = await store.removeMany("batch-s", ["missing-2"]);
+      assert.deepEqual(noneFound, { removedIds: [], missingIds: ["missing-2"] });
+
+      const cleared = await store.clearActive("batch-s");
+      assert.deepEqual(cleared, ["a2"]);
+      assert.deepEqual((await store.list("batch-s")).map((entry) => entry.id), ["exp1"]);
+
+      const clearedAgain = await store.clearActive("batch-s", 10_000);
+      assert.deepEqual(clearedAgain, []);
+    });
+  });
+
+  it("layers reflex__list across compact active-only, includeExpired, and single-order full IR detail", async () => {
+    await withDir(async (dataDir) => {
+      const now = 20_000;
+      const store = createReflexStore({ dataDir, clock: () => now });
+      const [, list] = createReflexTools({ store, sessionKey: "layered", clock: () => now });
+
+      await store.create(
+        "layered",
+        irOrder({ id: "exp-old", createdAt: 1_000, expiresAt: 5_000, note: "Old expired" }),
+        "agent_tool"
+      );
+      await store.create(
+        "layered",
+        order({ id: "act-legacy", createdAt: 2_000, expiresAt: 80_000, triggerCount: 1, maxTriggers: 4 }),
+        "agent_tool"
+      );
+      await store.create(
+        "layered",
+        irOrder({ id: "exp-new", createdAt: 3_000, expiresAt: 15_000, note: "Recent expired" }),
+        "agent_tool"
+      );
+      await store.create(
+        "layered",
+        irOrder({ id: "act-ir", createdAt: 4_000, expiresAt: 90_000, triggerCount: 0, maxTriggers: 5 }),
+        "agent_tool"
+      );
+
+      const cases = [
+        {
+          label: "default active-only compact list omits IR program and expired orders",
+          args: {},
+          check: (res: Awaited<ReturnType<typeof list.handler>>) => {
+            assert.equal(res.status, "completed");
+            const body = JSON.parse(res.content) as {
+              activeCount: number;
+              expiredCount: number;
+              orders: Array<Record<string, unknown>>;
+            };
+            assert.equal(body.activeCount, 2);
+            assert.equal(body.expiredCount, 2);
+            assert.deepEqual(body.orders.map((entry) => entry.id), ["act-legacy", "act-ir"]);
+            assert.deepEqual(body.orders.map((entry) => entry.status), ["active", "active"]);
+            assert.equal(body.orders[0]?.remainingTriggers, 3);
+            assert.equal(body.orders[1]?.remainingTriggers, 5);
+            for (const entry of body.orders) {
+              assert.equal("program" in entry, false);
+              assert.equal("eventInputSchema" in entry, false);
+              assert.equal("inputs" in entry, false);
+              assert.equal("skill" in entry, false);
+            }
+          },
+        },
+        {
+          label: "includeExpired places active orders before newest-first expired summaries without IR AST",
+          args: { includeExpired: true },
+          check: (res: Awaited<ReturnType<typeof list.handler>>) => {
+            assert.equal(res.status, "completed");
+            const body = JSON.parse(res.content) as {
+              activeCount: number;
+              expiredCount: number;
+              orders: Array<Record<string, unknown>>;
+            };
+            assert.equal(body.activeCount, 2);
+            assert.equal(body.expiredCount, 2);
+            assert.deepEqual(body.orders.map((entry) => entry.id), [
+              "act-legacy",
+              "act-ir",
+              "exp-new",
+              "exp-old",
+            ]);
+            assert.deepEqual(body.orders.map((entry) => entry.status), [
+              "active",
+              "active",
+              "expired",
+              "expired",
+            ]);
+            for (const entry of body.orders) {
+              assert.equal("program" in entry, false);
+            }
+          },
+        },
+        {
+          label: "orderId returns full single-order detail including compiled IR program",
+          args: { orderId: "act-ir" },
+          check: (res: Awaited<ReturnType<typeof list.handler>>) => {
+            assert.equal(res.status, "completed");
+            const body = JSON.parse(res.content) as {
+              orders?: unknown;
+              order: Record<string, unknown>;
+            };
+            assert.equal(body.orders, undefined);
+            assert.equal(body.order.id, "act-ir");
+            assert.equal(body.order.status, "active");
+            assert.deepEqual(body.order.program, sampleIrProgram);
+            assert.ok(body.order.eventInputSchema);
+          },
+        },
+        {
+          label: "orderId can also inspect an expired order in full detail",
+          args: { orderId: "exp-old", includeExpired: true },
+          check: (res: Awaited<ReturnType<typeof list.handler>>) => {
+            assert.equal(res.status, "completed");
+            const body = JSON.parse(res.content) as { order: Record<string, unknown> };
+            assert.equal(body.order.id, "exp-old");
+            assert.equal(body.order.status, "expired");
+            assert.deepEqual(body.order.program, sampleIrProgram);
+          },
+        },
+        {
+          label: "unknown orderId fails with not_found",
+          args: { orderId: "does-not-exist" },
+          check: (res: Awaited<ReturnType<typeof list.handler>>) => {
+            assert.equal(res.status, "failed");
+            assert.equal(res.metadata?.errorCode, "not_found");
+          },
+        },
+        {
+          label: "empty orderId fails with invalid_arguments",
+          args: { orderId: "   " },
+          check: (res: Awaited<ReturnType<typeof list.handler>>) => {
+            assert.equal(res.status, "failed");
+            assert.equal(res.metadata?.errorCode, "invalid_arguments");
+          },
+        },
+        {
+          label: "non-boolean includeExpired fails with invalid_arguments",
+          args: { includeExpired: "yes" },
+          check: (res: Awaited<ReturnType<typeof list.handler>>) => {
+            assert.equal(res.status, "failed");
+            assert.equal(res.metadata?.errorCode, "invalid_arguments");
+          },
+        },
+      ];
+
+      for (const tc of cases) {
+        const res = await list.handler(tc.args as Record<string, unknown>, {} as never);
+        tc.check(res);
+      }
+    });
+  });
+
+  it("supports single orderId, batch orderIds, and all: true in reflex__clear with strict validation", async () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly args: Record<string, unknown>;
+      readonly seedActive?: boolean;
+      readonly expectedStatus: "completed" | "failed";
+      readonly expectedErrorCode?: string;
+      readonly expectedBody?: Record<string, unknown>;
+      readonly expectedRemaining: readonly string[];
+    }> = [
+      {
+        label: "single orderId removes one active order",
+        args: { orderId: "a1" },
+        expectedStatus: "completed",
+        expectedBody: { removed: true, removedCount: 1, removedIds: ["a1"] },
+        expectedRemaining: ["a2", "e1"],
+      },
+      {
+        label: "single orderId with all: false still removes target order",
+        args: { orderId: "a1", all: false },
+        expectedStatus: "completed",
+        expectedBody: { removed: true, removedCount: 1, removedIds: ["a1"] },
+        expectedRemaining: ["a2", "e1"],
+      },
+      {
+        label: "single missing orderId returns not_found",
+        args: { orderId: "ghost" },
+        expectedStatus: "failed",
+        expectedErrorCode: "not_found",
+        expectedRemaining: ["a1", "a2", "e1"],
+      },
+      {
+        label: "batch orderIds removes multiple orders and deduplicates repeats",
+        args: { orderIds: ["a1", "a2", "a1"] },
+        expectedStatus: "completed",
+        expectedBody: { removed: true, removedCount: 2, removedIds: ["a1", "a2"] },
+        expectedRemaining: ["e1"],
+      },
+      {
+        label: "batch orderIds partial hit reports removedIds and missingIds honestly",
+        args: { orderIds: ["a1", "ghost"] },
+        expectedStatus: "completed",
+        expectedBody: {
+          removed: true,
+          removedCount: 1,
+          removedIds: ["a1"],
+          missingIds: ["ghost"],
+        },
+        expectedRemaining: ["a2", "e1"],
+      },
+      {
+        label: "batch orderIds with zero hits fails with not_found",
+        args: { orderIds: ["ghost-1", "ghost-2"] },
+        expectedStatus: "failed",
+        expectedErrorCode: "not_found",
+        expectedRemaining: ["a1", "a2", "e1"],
+      },
+      {
+        label: "all: true clears all active orders while preserving expired history",
+        args: { all: true },
+        expectedStatus: "completed",
+        expectedBody: { removed: true, removedCount: 2, removedIds: ["a1", "a2"] },
+        expectedRemaining: ["e1"],
+      },
+      {
+        label: "all: true when no active orders exist succeeds idempotently with removed: false",
+        args: { all: true },
+        seedActive: false,
+        expectedStatus: "completed",
+        expectedBody: { removed: false, removedCount: 0, removedIds: [] },
+        expectedRemaining: ["e1"],
+      },
+      {
+        label: "empty arguments rejected",
+        args: {},
+        expectedStatus: "failed",
+        expectedErrorCode: "invalid_arguments",
+        expectedRemaining: ["a1", "a2", "e1"],
+      },
+      {
+        label: "all: false alone rejected",
+        args: { all: false },
+        expectedStatus: "failed",
+        expectedErrorCode: "invalid_arguments",
+        expectedRemaining: ["a1", "a2", "e1"],
+      },
+      {
+        label: "non-boolean all rejected",
+        args: { all: "true" },
+        expectedStatus: "failed",
+        expectedErrorCode: "invalid_arguments",
+        expectedRemaining: ["a1", "a2", "e1"],
+      },
+      {
+        label: "whitespace orderId rejected",
+        args: { orderId: "   " },
+        expectedStatus: "failed",
+        expectedErrorCode: "invalid_arguments",
+        expectedRemaining: ["a1", "a2", "e1"],
+      },
+      {
+        label: "empty orderIds array rejected",
+        args: { orderIds: [] },
+        expectedStatus: "failed",
+        expectedErrorCode: "invalid_arguments",
+        expectedRemaining: ["a1", "a2", "e1"],
+      },
+      {
+        label: "orderIds containing blank string rejected",
+        args: { orderIds: ["a1", ""] },
+        expectedStatus: "failed",
+        expectedErrorCode: "invalid_arguments",
+        expectedRemaining: ["a1", "a2", "e1"],
+      },
+      {
+        label: "combining orderId and orderIds rejected",
+        args: { orderId: "a1", orderIds: ["a2"] },
+        expectedStatus: "failed",
+        expectedErrorCode: "invalid_arguments",
+        expectedRemaining: ["a1", "a2", "e1"],
+      },
+      {
+        label: "combining orderId and all: true rejected",
+        args: { orderId: "a1", all: true },
+        expectedStatus: "failed",
+        expectedErrorCode: "invalid_arguments",
+        expectedRemaining: ["a1", "a2", "e1"],
+      },
+      {
+        label: "combining orderIds and all: true rejected",
+        args: { orderIds: ["a1"], all: true },
+        expectedStatus: "failed",
+        expectedErrorCode: "invalid_arguments",
+        expectedRemaining: ["a1", "a2", "e1"],
+      },
+    ];
+
+    for (const tc of cases) {
+      await withDir(async (dataDir) => {
+        const now = 10_000;
+        const store = createReflexStore({ dataDir, clock: () => now });
+        const [clear] = createReflexTools({ store, sessionKey: "clear-s", clock: () => now });
+        if (tc.seedActive !== false) {
+          await store.create("clear-s", order({ id: "a1", expiresAt: 50_000 }), "agent_tool");
+          await store.create("clear-s", irOrder({ id: "a2", expiresAt: 60_000 }), "agent_tool");
+        }
+        await store.create("clear-s", order({ id: "e1", expiresAt: 5_000 }), "agent_tool");
+
+        const res = await clear.handler(tc.args, {} as never);
+        assert.equal(res.status, tc.expectedStatus, tc.label);
+        if (tc.expectedErrorCode !== undefined) {
+          assert.equal(res.metadata?.errorCode, tc.expectedErrorCode, tc.label);
+        }
+        if (tc.expectedBody !== undefined) {
+          assert.deepEqual(JSON.parse(res.content), tc.expectedBody, tc.label);
+        }
+        assert.deepEqual(
+          (await store.list("clear-s")).map((entry) => entry.id),
+          tc.expectedRemaining,
+          tc.label
+        );
+      });
+    }
   });
 
   it("atomically replaces orders and enforces origin and active standing-order cap", async () => {
@@ -617,7 +1038,12 @@ describe("reflex tools and engine", () => {
         order({ interruptActive: true, cooldownSeconds: 0, maxTriggers: 10 }),
         order({ id: "other", eventType: "other-event", triggerCount: 2, maxTriggers: 4 }),
       ]));
-      const [, list] = createReflexTools({ store: createReflexStore({ dataDir }), sessionKey: "s" });
+      let now = 2_000;
+      const [, list] = createReflexTools({
+        store: createReflexStore({ dataDir, clock: () => now }),
+        sessionKey: "s",
+        clock: () => now,
+      });
       const notices: StandingOrderTriggerNotice[] = [];
       const cases = [
         { label: "idle start", at: 2_000, result: { kind: "accepted" }, triggers: 1, preemptions: 0, lastPreemptedAt: undefined, confirmed: false },
@@ -626,7 +1052,6 @@ describe("reflex tools and engine", () => {
         { label: "uninterrupted start", at: 5_000, result: { kind: "accepted", preempted: false }, triggers: 3, preemptions: 1, lastPreemptedAt: 3_000, confirmed: false },
         { label: "second interruption", at: 6_000, result: { kind: "accepted", preempted: true }, triggers: 4, preemptions: 2, lastPreemptedAt: 6_000, confirmed: true },
       ] as const;
-      let now = 2_000;
       const engine = createReflexEngine({
         sessionKey: "s", store, clock: () => now,
         execute: async (_order, index, _inputs, sig) => {

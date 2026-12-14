@@ -163,6 +163,7 @@ import {
 } from "@ludensagent/core/protocol";
 import {
   REFLEX_TOOL_NAMES,
+  isStandingOrderActive,
   type ReflexObjectSchema,
 } from "@ludensagent/composition/reflex";
 import {
@@ -4305,8 +4306,8 @@ export async function createSessionRuntime(
         if (dwell !== undefined) out.push(dwell.signal);
         if (reflexListTool !== undefined && cachedReflexOrders !== undefined) {
           const now = clock();
-          const activeOrders = cachedReflexOrders.filter(
-            (order) => now < order.expiresAt && order.triggerCount < order.maxTriggers
+          const activeOrders = cachedReflexOrders.filter((order) =>
+            isStandingOrderActive(order, now)
           );
           const summary =
             activeOrders.length === 0
@@ -4325,7 +4326,7 @@ export async function createSessionRuntime(
                             ? `${mins / 60}h`
                             : `${Math.floor(mins / 60)}h${mins % 60}m`;
                     const noteTag = order.note === undefined ? "" : ` [${order.note.slice(0, 60)}]`;
-                    return `${order.eventType}->${order.skillId}${noteTag} (remaining=${order.maxTriggers - order.triggerCount}/${order.maxTriggers}, ttl=${ttl}${order.preemptedCount > 0 ? `, preempted=${order.preemptedCount}` : ""})`;
+                    return `${order.id}: ${order.eventType}->${order.skillId}${noteTag} (remaining=${order.maxTriggers - order.triggerCount}/${order.maxTriggers}, ttl=${ttl}${order.preemptedCount > 0 ? `, preempted=${order.preemptedCount}` : ""})`;
                   })
                   .join("; ")}${
                   activeOrders.length > 4

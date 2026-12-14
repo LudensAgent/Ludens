@@ -1010,7 +1010,7 @@ describe("createSessionRuntime", () => {
           if (expectReflexes && active) {
             assert.match(
               context,
-              /\[signal:session:reflexes\][\s\S]*5 active\): alarm->inspect \(remaining=5\/8, ttl=9s, preempted=3\); arrival->inspect \(remaining=20\/20, ttl=42m\); change->inspect \(remaining=5\/8, ttl=1h30m\); steady->inspect \(remaining=5\/8, ttl=2h\) \(\+1 more\)/
+              /\[signal:session:reflexes\][\s\S]*5 active\): a: alarm->inspect \(remaining=5\/8, ttl=9s, preempted=3\); b: arrival->inspect \(remaining=20\/20, ttl=42m\); c: change->inspect \(remaining=5\/8, ttl=1h30m\); d: steady->inspect \(remaining=5\/8, ttl=2h\) \(\+1 more\)/
             );
             assert.doesNotMatch(context, /preempted=[07]|extra->inspect/);
           } else if (expectReflexes) {
@@ -1022,6 +1022,170 @@ describe("createSessionRuntime", () => {
       });
     });
   }
+
+  it("surfaces standing-order IDs in the runtime tail, preserves cache on single-order reflex__list, and refreshes immediately on reflex__clear", async () => {
+    await withRuntime(async (input) => {
+      const { createReflexStore, createReflexTools } = await import("@ludensagent/composition/reflex");
+      const reflexDir = await mkdtemp(join(tmpdir(), "ludens-reflex-tail-"));
+      try {
+        const now = 2_000;
+        const store = createReflexStore({ dataDir: reflexDir, clock: () => now });
+        const skill = {
+          namespace: "gridworld",
+          skillId: "grid.move_step",
+          version: "1.0.0",
+          contentHash: "sha256:abc",
+        };
+        await store.create(
+          "tail-session",
+          {
+            id: "ord_alpha",
+            eventType: "player.hurt",
+            conditions: [],
+            skill,
+            inputs: { target: "east" },
+            note: "Guard on hurt",
+            createdAt: 1_000,
+            expiresAt: 62_000,
+            maxTriggers: 5,
+            cooldownSeconds: 2,
+            triggerCount: 1,
+            preemptedCount: 2,
+          },
+          "agent_tool"
+        );
+        await store.create(
+          "tail-session",
+          {
+            id: "ord_beta",
+            eventType: "world.hazard",
+            conditions: [],
+            skill,
+            inputs: { target: "west" },
+            createdAt: 1_500,
+            expiresAt: 122_000,
+            maxTriggers: 4,
+            cooldownSeconds: 2,
+            triggerCount: 0,
+          },
+          "agent_tool"
+        );
+        await store.create(
+          "tail-session",
+          {
+            id: "ord_expired",
+            eventType: "player.hurt",
+            conditions: [],
+            skill,
+            inputs: { target: "north" },
+            createdAt: 500,
+            expiresAt: 1_000,
+            maxTriggers: 2,
+            cooldownSeconds: 1,
+            triggerCount: 0,
+          },
+          "agent_tool"
+        );
+
+        const { createToolAccessPolicy, DEFAULT_ALLOWED_TOOLS } = await import(
+          "@ludensagent/composition/access-policy"
+        );
+        const contexts: string[] = [];
+        const toolResults: string[] = [];
+        let step = 0;
+        const handle = await createSessionRuntime({
+          ...input,
+          clock: () => now,
+          profiles: {
+            ...input.profiles,
+            fast: { ...input.profiles.fast, maxModelCalls: 4 },
+            deliberate: { ...input.profiles.deliberate, maxModelCalls: 4 },
+          },
+          accessPolicy: createToolAccessPolicy({
+            allowedTools: [...DEFAULT_ALLOWED_TOOLS, "reflex__list", "reflex__clear"],
+          }),
+          additionalToolPackages: [
+            {
+              manifest: {
+                id: "reflex",
+                version: "1.0.0",
+                title: "Standing responses",
+                description: "List and clear standing responses.",
+                toolNames: ["reflex__list", "reflex__clear"],
+                quickGuide: "List and clear standing responses.",
+                documents: [],
+              },
+              documents: [],
+            },
+          ],
+          additionalPreloadedPackageIds: ["reflex"],
+          additionalTools: [...createReflexTools({ store, sessionKey: "tail-session", clock: () => now })],
+          model: {
+            id: "probe",
+            async generate(request) {
+              contexts.push(
+                request.messages
+                  .filter((message) => message.role === "user")
+                  .map((message) => message.content)
+                  .join("\n")
+              );
+              const lastTool = [...request.messages].reverse().find((message) => message.role === "tool");
+              if (typeof lastTool?.content === "string") {
+                toolResults.push(lastTool.content);
+              }
+              step += 1;
+              if (step === 1) {
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [{ id: "tc-1", name: "reflex__list", arguments: { orderId: "ord_alpha" } }],
+                  metadata: { providerId: "probe", model: request.model },
+                };
+              }
+              if (step === 2) {
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [{ id: "tc-2", name: "reflex__clear", arguments: { all: true } }],
+                  metadata: { providerId: "probe", model: request.model },
+                };
+              }
+              return {
+                finishReason: "stop",
+                content: "cleared",
+                metadata: { providerId: "probe", model: request.model },
+              };
+            },
+          },
+        });
+        try {
+          await handle.runtime.run({
+            trigger: { type: "user_input", content: "Inspect and clear standing reflexes" },
+          });
+          assert.equal(contexts.length, 3);
+          assert.equal(toolResults.length, 2);
+          assert.equal(JSON.parse(toolResults[0]!).order.id, "ord_alpha");
+          assert.deepEqual(JSON.parse(toolResults[1]!), {
+            removed: true,
+            removedCount: 2,
+            removedIds: ["ord_alpha", "ord_beta"],
+          });
+          assert.match(
+            contexts[0]!,
+            /Standing reflexes \(2 active\): ord_alpha: player\.hurt->grid\.move_step \[Guard on hurt\] \(remaining=4\/5, ttl=1m, preempted=2\); ord_beta: world\.hazard->grid\.move_step \(remaining=4\/4, ttl=2m\)/
+          );
+          assert.doesNotMatch(contexts[0]!, /ord_expired/);
+          // Single-order reflex__list({ orderId }) must NOT overwrite cachedReflexOrders with a single item.
+          assert.match(contexts[1]!, /Standing reflexes \(2 active\): ord_alpha:[\s\S]*ord_beta:/);
+          // After reflex__clear({ all: true }), cache refreshes immediately and expired history stays in store.
+          assert.match(contexts[2]!, /Standing reflexes: none active/);
+          assert.deepEqual((await store.list("tail-session")).map((entry) => entry.id), ["ord_expired"]);
+        } finally {
+          await handle.close();
+        }
+      } finally {
+        await rm(reflexDir, { recursive: true, force: true });
+      }
+    });
+  });
 
   it("delivers candidate reminders from learning triage to the main model", async () => {
     await withRuntime(async (input) => {
