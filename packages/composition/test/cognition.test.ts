@@ -4234,4 +4234,263 @@ describe("createCognitionLayer", () => {
       await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
+
+  it("rebinds to a replaced live spatialFacts port after reconnect even when sourceEpoch resets", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-port-rotate-"));
+    const stores = await createDeploymentStores({ dataDir, clock: () => 1_000 });
+    const module = createGridworldAdapterModule();
+    const baseHost = await module.createHost({
+      connection: { seed: 0, tokenCount: 1 },
+      dataDir: join(dataDir, "adapter"),
+      worldIdentity: WORLD,
+      baseImplementations: { entries: [] },
+    });
+    const frameRef = {
+      providerId: "test:voxel",
+      resourceType: "spatial-frame" as const,
+      resourceId: "frame-1",
+      revision: "f1",
+    };
+    let currentBindingId = "envbind:session-1";
+    let currentEpoch = "1";
+    let closedOldPortCalls = 0;
+    const seenPortTags: string[] = [];
+
+    const makeIdentity = (bindingId: string, epoch: string, spaceId: string) => ({
+      scope: {
+        worldId: WORLD.worldId,
+        worldKey: WORLD.worldKey,
+        generation: WORLD.generation,
+        adapterId: "gridworld",
+        packageId: "pkg:gridworld",
+        gameId: "gridworld",
+        environmentBindingId: bindingId,
+        sourceId: "gridworld:source",
+        spaceId,
+        representation: "voxel-3d" as const,
+        frameRef,
+        sourceProviderId: "test:voxel",
+        sourceEpoch: epoch,
+      },
+      binding: {
+        worldId: WORLD.worldId,
+        generation: WORLD.generation,
+        adapterId: "gridworld",
+        packageId: "pkg:gridworld",
+        gameId: "gridworld",
+        worldKey: WORLD.worldKey,
+        environmentBindingId: bindingId,
+        sourceId: "gridworld:source",
+        sourceProviderId: "test:voxel",
+        sourceEpoch: epoch,
+      },
+    });
+
+    const makePort = (tag: string): { port: SpatialFactsPort; close: () => void } => {
+      let closed = false;
+      const assertOpen = () => {
+        if (closed) {
+          closedOldPortCalls += 1;
+          throw new Error(`closed port ${tag} must not be queried after reconnect`);
+        }
+      };
+      const port: SpatialFactsPort = {
+        async describe() {
+          assertOpen();
+          seenPortTags.push(`${tag}:describe`);
+          return {
+            providerId: "test:voxel",
+            spaces: [
+              {
+                spaceId: "overworld",
+                representation: "voxel-3d" as const,
+                frame: {
+                  kind: "metric-3d" as const,
+                  axes: [
+                    { name: "x", unit: "block", direction: "+x" },
+                    { name: "y", unit: "block", direction: "+y" },
+                    { name: "z", unit: "block", direction: "+z" },
+                  ],
+                  unit: "block",
+                  resolution: 1,
+                  up: "+y",
+                  revision: "f1",
+                },
+                capabilities: [{
+                  operationId: "spatial.read.voxel-window/v1", contractVersion: "1",
+                  representations: ["voxel-3d"], fields: ["occupancy", "material"],
+                  supportsSnapshotConsistency: true, supportsVersionValidation: true,
+                }],
+                limitations: [],
+                changeSubscription: false,
+              },
+            ],
+            diagnostics: {
+              completeness: "complete" as const,
+              failedProviderIds: [],
+              notQueriedProviderIds: [],
+              truncated: false,
+              issues: [],
+            },
+          };
+        },
+        async readWindow(query) {
+          assertOpen();
+          seenPortTags.push(`${tag}:readWindow`);
+          return {
+            snapshot: {
+              scope: query.scope,
+              revision: `rev-${tag}`,
+              sourceEpoch: query.scope.sourceEpoch,
+              elements: [
+                {
+                  partitionId: "p0",
+                  coordinates: [0, 0, 0],
+                  state: "occupied" as const,
+                  material: "stone",
+                  version: "v1",
+                },
+              ],
+              partitions: [],
+              interfaces: [],
+              coverage: {
+                requestedExtent: "bounds-3d:0,0,0:0,0,0",
+                readExtent: "bounds-3d:0,0,0:0,0,0",
+                elementCount: 1,
+                observedEmpty: 0,
+                observedOccupied: 1,
+                observedPresent: 0,
+                unknown: 0,
+                notResident: 0,
+                unreadable: 0,
+                unscanned: 0,
+                partitionsRead: 1,
+                gaps: [],
+                complete: true,
+              },
+              truncated: false,
+            },
+            diagnostics: {
+              completeness: "complete" as const,
+              failedProviderIds: [],
+              notQueriedProviderIds: [],
+              truncated: false,
+              issues: [],
+            },
+          };
+        },
+        async validateRefs(query) {
+          assertOpen();
+          return {
+            referenceEpoch: query.scope.sourceEpoch,
+            results: query.dependencies.map((dependency) => ({ dependency, status: "unchanged" })),
+            diagnostics: {
+              completeness: "complete" as const,
+              failedProviderIds: [],
+              notQueriedProviderIds: [],
+              truncated: false,
+              issues: [],
+            },
+          };
+        },
+      };
+      return { port, close: () => { closed = true; } };
+    };
+
+    const firstPort = makePort("port-1");
+    const secondPort = makePort("port-2");
+    let activePort: SpatialFactsPort | undefined = firstPort.port;
+
+    const host: CognitionOptions["host"] = Object.create(baseHost);
+    host.readSpatialIdentity = (spaceId) =>
+      activePort === undefined ? undefined : makeIdentity(currentBindingId, currentEpoch, spaceId);
+    Object.defineProperty(host, "spatialFacts", {
+      get: () => activePort,
+      configurable: true,
+    });
+
+    try {
+      const initial = makeIdentity(currentBindingId, currentEpoch, "overworld");
+      const layer = await createCognitionLayer({
+        dataDir,
+        profileId: "profile-port-rotate",
+        partition: "shared",
+        stores,
+        host,
+        scope: { type: "agent", agentId: "agent-1" },
+        memoryScope: { kind: "shared", profileId: "profile-port-rotate" },
+        world: WORLD,
+        environment: environment(),
+        spatial: {
+          sourceProviderId: "test:voxel",
+          space: { spaceId: "overworld", representation: "voxel-3d", frameRef },
+          target: {
+            kind: "metric-window",
+            bounds: { kind: "bounds-3d", frameRef, min: [0, 0, 0], max: [2, 2, 2] },
+          },
+          resolveSpaceId: async () => "overworld",
+          scope: initial.scope,
+          binding: initial.binding,
+        },
+        clock: () => 1_000,
+      });
+      const service = createResourceService({
+        access: { sessionId: "session-1", principalKey: "agent-1" },
+        view: () => ({
+          generation: 0, providers: layer.providers,
+          info: { generation: 0, sessionId: "session-1", providerIds: ["test:voxel"], toolNames: [], catalogRevision: "1" },
+        }),
+      });
+      const resourceTools = createResourceTools({ service });
+      const query = resourceTools.find((tool) => tool.name === "resource__query")!;
+      const planTool = layer.tools.find((tool) => tool.name === "blueprint__plan")!;
+
+      const saved = await planTool.handler(
+        {
+          operation: "define",
+          blueprintId: "bp-rotate",
+          title: "Port rotate test",
+          origin: { x: 0, y: 0, z: 0 },
+          cells: [{ x: 0, y: 0, z: 0, expect: "stone" }],
+        },
+        TOOL_CONTEXT
+      );
+      assert.equal(saved.status, "completed", saved.content);
+
+      const firstQuery = await query.handler({ source: "spatial", query: "stone" }, TOOL_CONTEXT);
+      assert.equal(firstQuery.status, "completed", firstQuery.content);
+      assert.ok(seenPortTags.some((tag) => tag.startsWith("port-1:")));
+
+      // Simulate transient unavailability mid-reconnect when host.spatialFacts is undefined.
+      firstPort.close();
+      activePort = undefined;
+      const unavailableReconcile = await planTool.handler(
+        { operation: "reconcile", blueprintId: "bp-rotate" },
+        TOOL_CONTEXT
+      );
+      assert.equal(unavailableReconcile.status, "failed");
+      assert.equal(unavailableReconcile.metadata?.errorCode, "provider_unavailable");
+      assert.equal(closedOldPortCalls, 0);
+
+      // Reconnect completes with a fresh port instance and new binding id, while sourceEpoch resets to "1".
+      currentBindingId = "envbind:session-2";
+      currentEpoch = "1";
+      activePort = secondPort.port;
+
+      const afterQuery = await query.handler({ source: "spatial", query: "stone" }, TOOL_CONTEXT);
+      assert.equal(afterQuery.status, "completed", afterQuery.content);
+      const afterReconcile = await planTool.handler(
+        { operation: "reconcile", blueprintId: "bp-rotate" },
+        TOOL_CONTEXT
+      );
+      assert.equal(afterReconcile.status, "completed", afterReconcile.content);
+      assert.equal(closedOldPortCalls, 0);
+      assert.ok(seenPortTags.includes("port-2:readWindow"));
+      await layer.disposeBlueprintDesigner();
+    } finally {
+      await baseHost.shutdown();
+      await stores.close();
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
 });

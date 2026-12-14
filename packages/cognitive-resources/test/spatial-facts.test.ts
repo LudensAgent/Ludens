@@ -1747,3 +1747,74 @@ test("derived read limits never exceed the analysis budget", () => {
   });
   assert.equal(topology.timeoutMs, 5_000);
 });
+
+test("bridge preserves cross-bundle DomainProviderError code and message instead of masking them", async () => {
+  class SeparateBundleDomainProviderError extends Error {
+    readonly code: string;
+    readonly retryable: boolean;
+    constructor(code: string, message: string, retryable = false) {
+      super(message);
+      this.name = "DomainProviderError";
+      this.code = code;
+      this.retryable = retryable;
+    }
+  }
+  const { providerId, frameRef, scope } = gridFixture();
+  const binding = makeBinding({ providerId });
+  const failingPort: SpatialFactsPort = {
+    async describe() {
+      throw new SeparateBundleDomainProviderError(
+        "provider_unavailable",
+        "spatial memory is not initialized",
+        true,
+      );
+    },
+    async readWindow() {
+      throw new SeparateBundleDomainProviderError(
+        "permission_denied",
+        "spatial scope does not match the trusted world binding",
+        false,
+      );
+    },
+    async validateRefs() {
+      throw new Error("unexpected raw error");
+    },
+  };
+  const bridge = createSpatialFactsBridge({ port: failingPort, binding });
+
+  await assert.rejects(
+    bridge.describe({ scope }, makeContext(scope)),
+    (error: unknown) =>
+      error instanceof DomainProviderError &&
+      error.code === "provider_unavailable" &&
+      error.message === "spatial memory is not initialized" &&
+      error.retryable === true,
+    "cross-bundle provider_unavailable preserves exact message",
+  );
+  await assert.rejects(
+    bridge.readWindow(
+      readQuery(scope, metricTarget([0, 0], [1, 1], frameRef)),
+      makeContext(scope),
+    ),
+    (error: unknown) =>
+      error instanceof DomainProviderError &&
+      error.code === "permission_denied" &&
+      error.message === "spatial scope does not match the trusted world binding" &&
+      error.retryable === false,
+    "cross-bundle permission_denied preserves exact code and message",
+  );
+  await assert.rejects(
+    bridge.validateRefs(
+      {
+        scope,
+        dependencies: [{ kind: "partition", id: "p-0", version: "v1" }],
+      },
+      makeContext(scope),
+    ),
+    (error: unknown) =>
+      error instanceof DomainProviderError &&
+      error.code === "provider_unavailable" &&
+      error.message === "spatial facts backend failed",
+    "unrecognized raw errors still map to provider_unavailable",
+  );
+});

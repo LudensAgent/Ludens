@@ -11,7 +11,7 @@
 
 import {
   DomainProviderError,
-  isDomainProviderError,
+  normalizeDomainProviderError,
 } from "@ludensagent/cognitive-resources/contracts/errors";
 import type { ResourceDiagnostics } from "@ludensagent/cognitive-resources/contracts";
 import {
@@ -398,8 +398,9 @@ export function createSpatialFactsBridge(
           { cause: error },
         );
       }
-      if (isDomainProviderError(error)) {
-        throw error;
+      const providerError = normalizeDomainProviderError(error);
+      if (providerError !== null) {
+        throw providerError;
       }
       if (isAbortError(error)) {
         stats.cancelled += 1;

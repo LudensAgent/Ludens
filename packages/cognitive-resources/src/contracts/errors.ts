@@ -27,7 +27,16 @@ export interface DomainProviderErrorOptions {
   readonly cause?: unknown;
 }
 
+const DOMAIN_PROVIDER_ERROR_BRAND = Symbol.for(
+  "ludens.cognitive-resources.DomainProviderError",
+);
+
+const VALID_DOMAIN_PROVIDER_ERROR_CODES: ReadonlySet<string> = new Set(
+  DOMAIN_PROVIDER_ERROR_CODES,
+);
+
 export class DomainProviderError extends Error {
+  readonly [DOMAIN_PROVIDER_ERROR_BRAND] = true;
   readonly code: DomainProviderErrorCode;
   readonly retryable: boolean;
   readonly details?: Readonly<Record<string, unknown>>;
@@ -48,5 +57,59 @@ export class DomainProviderError extends Error {
 export function isDomainProviderError(
   error: unknown,
 ): error is DomainProviderError {
-  return error instanceof DomainProviderError;
+  if (error instanceof DomainProviderError) {
+    return true;
+  }
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+  const candidate = error as {
+    readonly [DOMAIN_PROVIDER_ERROR_BRAND]?: unknown;
+    readonly name?: unknown;
+    readonly code?: unknown;
+    readonly retryable?: unknown;
+    readonly message?: unknown;
+    readonly details?: unknown;
+  };
+  if (
+    candidate[DOMAIN_PROVIDER_ERROR_BRAND] !== true &&
+    !(error instanceof Error && candidate.name === "DomainProviderError")
+  ) {
+    return false;
+  }
+  if (
+    typeof candidate.code !== "string" ||
+    !VALID_DOMAIN_PROVIDER_ERROR_CODES.has(candidate.code) ||
+    typeof candidate.retryable !== "boolean" ||
+    typeof candidate.message !== "string"
+  ) {
+    return false;
+  }
+  return (
+    candidate.details === undefined ||
+    (typeof candidate.details === "object" &&
+      candidate.details !== null &&
+      !Array.isArray(candidate.details))
+  );
+}
+
+/**
+ * Returns a same-realm `DomainProviderError` when `error` is a local or
+ * cross-bundle `DomainProviderError`, preserving code, message, retryability,
+ * details, and cause. Returns `null` for unrelated errors.
+ */
+export function normalizeDomainProviderError(
+  error: unknown,
+): DomainProviderError | null {
+  if (error instanceof DomainProviderError) {
+    return error;
+  }
+  if (!isDomainProviderError(error)) {
+    return null;
+  }
+  return new DomainProviderError(error.code, error.message, {
+    retryable: error.retryable,
+    ...(error.details === undefined ? {} : { details: error.details }),
+    cause: error,
+  });
 }
