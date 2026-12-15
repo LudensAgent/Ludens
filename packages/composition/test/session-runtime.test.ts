@@ -2676,8 +2676,10 @@ describe("createSessionRuntime", () => {
         assert.match(anchorSignal, /completed facility or route anchor bounds/);
         assert.ok(anchorSignal.includes(siteBounds), anchorSignal);
         assert.match(anchorSignal, /4 pit cols.*2 1x1 pillar cols/);
+        assert.doesNotMatch(anchorSignal, /apron_batch/, "anchor-only apron reports must not suggest blueprint__plan apron_batch");
         const fact = context.split("\n").find((line) => line.startsWith("Facility perimeter terrain fact:"));
         assert.ok(fact?.includes(anchorId) && fact.includes(siteBounds), fact);
+        assert.doesNotMatch(fact ?? "", /apron_batch/, "anchor-only perimeter fact must not suggest apron_batch");
 
         dimension = "lower";
         await ingest("dimension", dimension);
@@ -7719,5 +7721,179 @@ describe("createSessionRuntime", () => {
         }
       });
     }
+  });
+
+  it("includes compact subgrade substitute summary in ludens.blueprint_design.completed and active blueprint tail when subgrade cells exist", async () => {
+    await withRuntime(async (input) => {
+      const events = new EventEmitter();
+      const release = once(events, "release");
+      let seenContext = "";
+      const base = panelDesignSession(input);
+      let calls = 0;
+      const handle = await createSessionRuntime({
+        ...base,
+        module: {
+          ...input.module,
+          blueprintDesign: {
+            domainId: "test.geometry",
+            representation: "voxel-3d",
+            designPrompt: "Design subgrade backfill.",
+            subgradeMaterialGroup: { members: ["soil", "cobble", "gravel"], placeWith: "soil" },
+          },
+        },
+        model: {
+          id: "fake",
+          async generate(request, signal) {
+            calls += 1;
+            if (calls === 1) return base.model.generate(request, signal);
+            seenContext = request.messages.map(({ content }) => content ?? "").join("\n");
+            return { finishReason: "stop", content: "Noted.", metadata: { providerId: "fake", model: request.model } };
+          },
+        },
+        blueprintModel: {
+          id: "designer",
+          async generate(request) {
+            await release;
+            return {
+              finishReason: "stop",
+              content: JSON.stringify({
+                title: "Subgrade patch",
+                cells: [{ x: 0, y: 0, z: 0, expect: "soil", role: "subgrade", phaseId: "fill" }],
+                route: { phases: [{ phaseId: "fill", title: "Fill" }] },
+              }),
+              metadata: { providerId: "designer", model: request.model },
+            };
+          },
+        },
+      });
+      const unsubscribe = handle.observer.subscribe((event) => {
+        if (event.kind === "wakeup_run_finished") events.emit("woke");
+      });
+      try {
+        const run = await handle.runtime.run({ trigger: { type: "user_input", content: "Design a subgrade patch." } });
+        assert.equal(run.status, "completed", run.endReason);
+        const wakeup = once(events, "woke", { signal: AbortSignal.timeout(5_000) });
+        events.emit("release");
+        await wakeup;
+        const transcript = await input.stores.sessionStorage.read((stores) => stores.transcript.read(handle.sessionId));
+        const notice = transcript.find(({ message }) => message.metadata?.source === "event")?.message;
+        assert.ok(notice?.content, "expected blueprint_design.completed event");
+        assert.match(notice.content, /subgrade=1 \(soil\/cobble\/gravel\)/);
+        assert.match(seenContext, /subgrade \(1 cells\) accepts: soil\/cobble\/gravel/);
+      } finally {
+        events.emit("release");
+        unsubscribe();
+        await handle.close();
+      }
+    });
+  });
+
+  it("omits apron_batch suggestion when only anchor apron reports are present", async () => {
+    await withRuntime(async (input) => {
+      let now = 5_000;
+      let context = "";
+      let receive: ((batch: WorldObservationBatch) => void) | undefined;
+      const host: GameAdapterHost = Object.create(input.host);
+      host.readEnvironmentIdentity = async () => ({
+        ...(await input.host.readEnvironmentIdentity()),
+        dimension: "upper",
+        stateSnapshot: {
+          selfSubject: { kind: "entity", id: "agent" },
+          fields: { position: "gridworld:position", dimension: "gridworld:dimension" },
+        },
+      });
+      host.subscribeObservations = (listener) => {
+        receive = listener;
+        return () => { receive = undefined; };
+      };
+      const observed = (x: number, y: number, z: number, actual: string) =>
+        ({ x, y, z, status: "observed" as const, actual, empty: actual === "empty" });
+      host.observeSpatialRegion = async () => Array.from({ length: 9 }, (_, i) => 96 + i).flatMap((x) =>
+        Array.from({ length: 8 }, (_, i) => -272 + i).flatMap((z) => {
+          const floor = x >= 102 && x <= 103 && z >= -268 && z <= -267 ? 65 : 69;
+          return [observed(x, floor, z, "soil"), observed(x, floor + 1, z, "empty")];
+        })
+      );
+      const workspaceStore = createWorkingContextStore({
+        persistence: createInMemoryWorkingContextPersistence(),
+        clock: () => now,
+      });
+      const agenda = createAgendaStore({ clock: () => now });
+      const handle = await createSessionRuntime({
+        ...input,
+        host,
+        leaseManager: createLeaseManager(host),
+        clock: () => now,
+        lease: { ttlMs: 600_000 },
+        profiles: {
+          ...input.profiles,
+          fast: {
+            ...input.profiles.fast,
+            context: {
+              ...input.profiles.fast.context,
+              budget: { ...input.profiles.fast.context.budget, maxInputTokens: 40_000 },
+            },
+          },
+        },
+        contextState: { enabled: true, workspace: { store: workspaceStore }, agenda: { store: agenda } },
+        model: {
+          id: "fake",
+          async generate(request) {
+            context = request.messages.filter(({ role }) => role === "user")
+              .map(({ content }) => content ?? "").join("\n");
+            return { finishReason: "stop", content: "Observed.", metadata: { providerId: "fake", model: request.model } };
+          },
+        },
+      });
+      const feed = new EventEmitter();
+      const unsubscribe = handle.observer.subscribe((event) => {
+        if (event.kind === "observation_ingested") feed.emit("ingested", event);
+      });
+      try {
+        const workspace = await workspaceStore.create({
+          sessionId: handle.sessionId,
+          horizon: "project",
+          select: false,
+          goal: "Survey anchor",
+          anchors: [{ label: "Portal rim", location: "(100, 70, -268)" }],
+        });
+        const anchorId = `anchor:${workspace.anchors![0]!.id}`;
+        const ingested = once(feed, "ingested", { signal: AbortSignal.timeout(5_000) });
+        const address = { worldId: WORLD.worldId, generation: WORLD.generation };
+        const world = { ...address, adapterId: "gridworld", gameId: "gridworld" };
+        receive!({
+          world,
+          observations: [{
+            observationId: "anchor-pos-1", kind: "assertion", world, origin: "observed",
+            observedAt: now, recordedAt: now,
+            source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: now },
+            evidenceRefs: [],
+            subject: { ...address, kind: "entity", entityId: "agent" },
+            property: { namespace: "gridworld", name: "position" },
+            value: { type: "string", value: "(100, 70, -268)" },
+          }],
+        });
+        await ingested;
+        const firstRun = await handle.runtime.run({ trigger: { type: "user_input", content: "Check anchor." } });
+        assert.equal(firstRun.status, "completed", firstRun.endReason);
+        now += 15_000;
+        const apronSignal = /\[signal:blueprint:apron_terrain\][^\n]*\n([^\n]+)/;
+        const deadline = AbortSignal.timeout(2_000);
+        while (!apronSignal.test(context) && !deadline.aborted) {
+          const run = await handle.runtime.run({ trigger: { type: "user_input", content: "Check anchor." } });
+          assert.equal(run.status, "completed", run.endReason);
+          if (!apronSignal.test(context)) await delay(10);
+        }
+        const apronSummary = context.match(apronSignal)?.[1] ?? "";
+        assert.ok(apronSummary.includes(anchorId), `apronSummary=${apronSummary}`);
+        assert.doesNotMatch(apronSummary, /apron_batch/);
+        const perimeterLine = context.split("\n").find((line) => line.startsWith("Facility perimeter terrain fact:")) ?? "";
+        assert.ok(perimeterLine.includes(anchorId), `perimeterLine=${perimeterLine}`);
+        assert.doesNotMatch(perimeterLine, /apron_batch/);
+      } finally {
+        unsubscribe();
+        await handle.close();
+      }
+    });
   });
 });

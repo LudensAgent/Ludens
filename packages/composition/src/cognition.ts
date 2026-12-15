@@ -1104,11 +1104,18 @@ export async function createCognitionLayer(
     if (!hasLiveBlueprintUpdate) activeBlueprints = records;
   });
   void initialBlueprints.catch(() => undefined);
+  const progressFingerprint = (progress: SpatialBlueprintRecord["progress"]): string | undefined =>
+    progress === undefined
+      ? undefined
+      : `${progress.updatedAt}:${progress.matchedCells}:${progress.missingCells}:${progress.misplacedCells}:${progress.unobservedCells}:${progress.statusReason ?? ""}`;
   const integrityAlerts = new Map<string, {
     readonly alert: BlueprintIntegrityAlert;
     readonly breachedCells: ReturnType<typeof auditBlueprintIntegrity>["breachedCells"];
     readonly obstructedEmptyCells: NonNullable<ReturnType<typeof auditBlueprintIntegrity>["obstructedEmptyCells"]>;
     readonly revision: number;
+    readonly auditedAt: number;
+    readonly sourceProgressUpdatedAt?: number;
+    readonly sourceProgressFingerprint?: string;
   }>();
   const BLUEPRINT_PROXIMITY_HORIZONTAL_LIMIT = 32;
   const BLUEPRINT_PROXIMITY_VERTICAL_LIMIT = 16;
@@ -1154,7 +1161,7 @@ export async function createCognitionLayer(
     }).sort((a, b) => a.horizontal - b.horizontal).map(({ alert }) => alert);
   };
   const setIntegrityAlert = (
-    { blueprintId, title, bounds, revision, spaceId: recordSpaceId }: SpatialBlueprintRecord,
+    { blueprintId, title, bounds, revision, spaceId: recordSpaceId, progress }: SpatialBlueprintRecord,
     { baselineSolidCount, breachedSolidCount, integrityRatio, breachedCells, missingByMaterial,
       obstructedEmptyCells = [], obstructedEmptyCount, obstructedByMaterial }: ReturnType<typeof auditBlueprintIntegrity>,
     detectedAt: number,
@@ -1163,6 +1170,9 @@ export async function createCognitionLayer(
     const spaceId = recordSpaceId ?? liveSpaceId;
     integrityAlerts.set(blueprintId, {
       revision, breachedCells, obstructedEmptyCells,
+      auditedAt: clock(),
+      sourceProgressUpdatedAt: progress?.updatedAt,
+      sourceProgressFingerprint: progressFingerprint(progress),
       alert: {
         blueprintId, title, ...(spaceId === undefined ? {} : { spaceId }), bounds,
         baselineSolidCount, breachedSolidCount, integrityRatio, missingByMaterial,
@@ -1395,7 +1405,16 @@ export async function createCognitionLayer(
         integrityAlerts.delete(blueprintId);
         continue;
       }
-      const { observedCellStatuses, observedInPlaceTransforms } = record.progress ?? {};
+      const progress = record.progress;
+      const fingerprint = progressFingerprint(progress);
+      if (
+        progress === undefined ||
+        progress.updatedAt < entry.auditedAt ||
+        (progress.updatedAt === entry.sourceProgressUpdatedAt && fingerprint === entry.sourceProgressFingerprint)
+      ) {
+        continue;
+      }
+      const { observedCellStatuses, observedInPlaceTransforms } = progress;
       const breachedCells = entry.breachedCells.filter(({ x, y, z }) => {
         const key = `${x},${y},${z}`;
         const status = observedCellStatuses?.[key];
@@ -1416,6 +1435,8 @@ export async function createCognitionLayer(
         const { baselineSolidCount } = entry.alert;
         integrityAlerts.set(blueprintId, {
           ...entry,
+          sourceProgressUpdatedAt: progress.updatedAt,
+          sourceProgressFingerprint: fingerprint,
           breachedCells, obstructedEmptyCells,
           alert: {
             ...entry.alert,
@@ -1572,9 +1593,10 @@ export async function createCognitionLayer(
         }
         const records = await blueprintStore.list();
         onBlueprintChanged(records);
-        if (!records.some((entry) => entry.blueprintId === record.blueprintId &&
-          entry.status === "in_progress" && entry.progress?.updatedAt === progress.updatedAt)) continue;
-        setIntegrityAlert(record, audit, progress.updatedAt, liveSpaceId);
+        const reopenedRecord = records.find((entry) => entry.blueprintId === record.blueprintId &&
+          entry.status === "in_progress" && entry.progress?.updatedAt === progress.updatedAt);
+        if (reopenedRecord === undefined) continue;
+        setIntegrityAlert(reopenedRecord, audit, progress.updatedAt, liveSpaceId);
       }
       for (const record of uncompletedCandidates) {
         if (signal?.aborted) break;
@@ -1592,22 +1614,46 @@ export async function createCognitionLayer(
           continue;
         }
         let audit: ReturnType<typeof auditBlueprintIntegrity> | undefined;
+        let latestRecord = record;
         if (reopened) {
-          let auditRecord = record;
           const ignoreClearance = record.progress?.completionBaseline?.uncompletedBaseline === true;
-          if (!ignoreClearance && record.progress?.completionBaseline?.toleratedOccupiedEmptyCount === 0) {
-            // A reopening checkpoint marks newly blocked cells as misplaced even when completion tolerated none.
-            const { observedCellStatuses: _statuses, ...progress } = record.progress;
-            auditRecord = { ...record, progress };
-          }
           audit = auditBlueprintIntegrity(
-            auditRecord,
+            record,
             observations,
             ignoreClearance ? { ...integrityOptions, ignoreClearance: true } : integrityOptions,
           );
+          if (audit.progress !== undefined) {
+            const prev = record.progress;
+            const next = audit.progress;
+            const progressChanged =
+              prev?.statusReason !== next.statusReason ||
+              prev?.matchedCells !== next.matchedCells ||
+              prev?.missingCells !== next.missingCells ||
+              prev?.misplacedCells !== next.misplacedCells ||
+              prev?.unobservedCells !== next.unobservedCells;
+            if (progressChanged) {
+              const current = await blueprintStore.get(blueprintId);
+              if (
+                current !== null &&
+                current.status === record.status &&
+                current.revision === revision &&
+                current.progress?.updatedAt === record.progress?.updatedAt &&
+                !signal?.aborted
+              ) {
+                if (blueprintStore.saveProgress !== undefined) {
+                  await blueprintStore.saveProgress(next);
+                } else {
+                  await blueprintStore.save(withBlueprintProgress(current, next));
+                }
+                const records = await blueprintStore.list();
+                onBlueprintChanged(records);
+                latestRecord = records.find((entry) => entry.blueprintId === blueprintId) ?? withBlueprintProgress(current, next);
+              }
+            }
+          }
           if (audit.breachedSolidCount > 0 || (audit.obstructedEmptyCount ?? 0) > 0) {
-            const detectedAt = integrityAlerts.get(blueprintId)?.alert.detectedAt ?? record.progress?.updatedAt ?? record.updatedAt;
-            setIntegrityAlert(record, audit, detectedAt, liveSpaceId);
+            const detectedAt = integrityAlerts.get(blueprintId)?.alert.detectedAt ?? latestRecord.progress?.updatedAt ?? latestRecord.updatedAt;
+            setIntegrityAlert(latestRecord, audit, detectedAt, liveSpaceId);
           } else {
             integrityAlerts.delete(blueprintId);
           }
@@ -1628,9 +1674,10 @@ export async function createCognitionLayer(
               }
               const records = await blueprintStore.list();
               onBlueprintChanged(records);
-              if (!records.some((entry) => entry.blueprintId === blueprintId &&
-                entry.status === "in_progress" && entry.progress?.updatedAt === progress.updatedAt)) continue;
-              setIntegrityAlert(record, audit, progress.updatedAt, liveSpaceId);
+              const saved = records.find((entry) => entry.blueprintId === blueprintId &&
+                entry.status === "in_progress" && entry.progress?.updatedAt === progress.updatedAt);
+              if (saved === undefined) continue;
+              setIntegrityAlert(saved, audit, progress.updatedAt, liveSpaceId);
               continue;
             }
           }

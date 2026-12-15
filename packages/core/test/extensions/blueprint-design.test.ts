@@ -2696,6 +2696,47 @@ test("effectiveSiteBounds guards downward expansion against hollow space below s
       expectedNote:
         "Observed open space (4 columns >= 2 cells deep) exists directly below siteBounds.min.y (68); keep all planned cells at y >= 68 and do not backfill the open space below.",
     },
+    {
+      label: "ground site with 4-col crater and deeper buried stone stops footingY at exposed pit floor (65), not buried stone (64)",
+      observed: [
+        ...[0, 1].flatMap((x) => [0, 1].flatMap((z) => [
+          obs(x, 67, z, "empty", true),
+          obs(x, 66, z, "empty", true),
+          obs(x, 65, z, "dirt", false),
+          obs(x, 64, z, "stone", false),
+        ])),
+        ...[2, 3].flatMap((x) => [0, 1, 2, 3].flatMap((z) => [
+          obs(x, 68, z, "grass", false),
+          obs(x, 67, z, "dirt", false),
+          obs(x, 66, z, "stone", false),
+          obs(x, 64, z, "stone", false),
+        ])),
+      ],
+      expectedMinY: 65,
+      expectedNote:
+        "Observed ground pit (4 columns >= 2 cells deep) with solid floor down to y=65; siteBounds.min.y expanded from 68 to 65 so observed pit cells can be backfilled from the floor up.",
+    },
+    {
+      label: "solid flat ground with buried deeper strata expands at most to min.y - 1 (67), ignoring y=66..64",
+      observed: [0, 1, 2, 3].flatMap((x) => [0, 1, 2, 3].flatMap((z) => [
+        obs(x, 68, z, "grass", false),
+        obs(x, 67, z, "dirt", false),
+        obs(x, 66, z, "stone", false),
+        obs(x, 64, z, "stone", false),
+      ])),
+      expectedMinY: 67,
+      expectedNote: null,
+      expectedCellCount: 2,
+    },
+    {
+      label: "solid min.y surface with unobserved min.y - 1 ignores deeper buried stone at y=65",
+      observed: [0, 1, 2, 3].flatMap((x) => [0, 1, 2, 3].flatMap((z) => [
+        obs(x, 68, z, "grass", false),
+        obs(x, 65, z, "stone", false),
+      ])),
+      expectedMinY: 68,
+      expectedNote: null,
+    },
   ] as const;
 
   for (const row of cases) {
@@ -2730,7 +2771,7 @@ test("effectiveSiteBounds guards downward expansion against hollow space below s
       });
       const { job, blueprint } = await completed;
       assert.equal(job.status, "completed", job.errorMessage);
-      assert.equal(blueprint?.cells.length, 1);
+      assert.equal(blueprint?.cells.length, "expectedCellCount" in row ? row.expectedCellCount : 1);
       const brief = requests[0]!.messages[1]!.content ?? "";
       assert.ok(
         brief.includes(`Site bounds: min=(0,${row.expectedMinY},0) max=(3,70,3)`),

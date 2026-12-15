@@ -6329,4 +6329,484 @@ describe("blueprint__plan", () => {
     assert.equal(completeAttempt.status, "failed", "uncompletedBaseline must not tolerate unfinished occupied clearances during complete");
     assert.equal(completeAttempt.metadata?.errorCode, "incomplete_blueprint");
   });
+
+  it("classifies domain fluids occupying non-fluid solid targets as missing rather than intact misplaced", async (t) => {
+    const cells = [
+      { x: 0, y: 1, z: 0, expect: "soil" },
+      { x: 1, y: 1, z: 0, expect: "tilled_soil" },
+      { x: 2, y: 1, z: 0, expect: "soil" },
+      { x: 3, y: 1, z: 0, expect: "tilled_soil" },
+      { x: 4, y: 1, z: 0, expect: "water" },
+      { x: 5, y: 1, z: 0, expect: "soil" },
+    ];
+    const baseRecord = parseSpatialBlueprintRecord({
+      blueprintId: "flooded_plot",
+      revision: 1,
+      status: "completed",
+      title: "Flooded plot",
+      cells,
+      updatedAt: 100,
+      progress: {
+        blueprintId: "flooded_plot",
+        revision: 1,
+        status: "completed",
+        updatedAt: 100,
+        totalCells: 6,
+        matchedCells: 6,
+        missingCells: 0,
+        misplacedCells: 0,
+        unobservedCells: 0,
+        completionBaseline: {
+          completedAt: 100,
+          intactSolidKeys: cells.map(({ x, y, z }) => `${x},${y},${z}`),
+          matchedSolidCount: 6,
+          toleratedWrongMaterialCount: 0,
+          toleratedOccupiedEmptyCount: 0,
+        },
+      },
+    });
+    const inPlaceTransformations = [{ from: ["soil"], to: "tilled_soil", placeWhenEmpty: "soil" }];
+    const fluidLabels = ["water"];
+    const nonSupportingLabels = ["fixture"];
+    const supportObs = [0, 1, 2, 3, 4, 5].map((x) => ({ x, y: 0, z: 0, status: "observed" as const, actual: "stone", empty: false }));
+    const cases = [
+      {
+        label: "fluid occupying solid and tilled_soil targets becomes missing and breached while fluid target matches and non-fluid fixture stays misplaced",
+        observed: [
+          ...supportObs,
+          { x: 0, y: 1, z: 0, status: "observed" as const, actual: "water", empty: false },
+          { x: 1, y: 1, z: 0, status: "observed" as const, actual: "water", empty: false },
+          { x: 2, y: 1, z: 0, status: "observed" as const, actual: "water", empty: false },
+          { x: 3, y: 1, z: 0, status: "observed" as const, actual: "water", empty: false },
+          { x: 4, y: 1, z: 0, status: "observed" as const, actual: "water", empty: false, properties: { level: 0 } },
+          { x: 5, y: 1, z: 0, status: "observed" as const, actual: "fixture", empty: false },
+        ],
+        expectedBreachedCoords: ["0,1,0", "1,1,0", "2,1,0", "3,1,0"],
+        expectedMissing: 4,
+        expectedMisplaced: 1,
+        expectedMatched: 1,
+      },
+    ] as const;
+
+    for (const row of cases) {
+      await t.test(row.label, async () => {
+        const audit = auditBlueprintIntegrity(baseRecord, row.observed, {
+          fluidLabels: new Set(fluidLabels),
+          nonSupportingLabels: new Set(nonSupportingLabels),
+          inPlaceTransformations: new Map([["tilled_soil", new Set(["soil"])]]),
+          clock: () => 200,
+        });
+        assert.equal(audit.degraded, true);
+        assert.deepEqual(
+          audit.breachedCells.map(({ x, y, z }) => `${x},${y},${z}`).sort(),
+          row.expectedBreachedCoords
+        );
+        const store = createInMemorySpatialBlueprintStore();
+        await store.save(withBlueprintProgress(baseRecord, audit.progress!));
+        const [tool] = createBlueprintTools({
+          store,
+          fluidLabels,
+          nonSupportingLabels,
+          inPlaceTransformations,
+          clock: () => 300,
+        });
+        const rec = parseBody<{ counts: { matched: number; missing: number; misplaced: number }; canComplete: boolean }>(
+          await tool!.handler({ operation: "reconcile", blueprintId: "flooded_plot", observed: row.observed }, CTX)
+        );
+        assert.equal(rec.counts.matched, row.expectedMatched);
+        assert.equal(rec.counts.missing, row.expectedMissing);
+        assert.equal(rec.counts.misplaced, row.expectedMisplaced);
+        assert.equal(rec.canComplete, false);
+        const batch = parseBody<{ batch: Array<{ x: number; action: string; expect: string }> }>(
+          await tool!.handler({
+            operation: "next_batch",
+            blueprintId: "flooded_plot",
+            observed: row.observed,
+            actorPosition: { x: 1.5, y: 2, z: 2 },
+            actorEyePosition: { x: 1.5, y: 3.62, z: 2 },
+          }, CTX)
+        );
+        assert.deepEqual(
+          batch.batch.map(({ x, action, expect }) => ({ x, action, expect })).sort((a, b) => a.x - b.x),
+          [
+            { x: 0, action: "place_or_set", expect: "soil" },
+            { x: 1, action: "place_or_set", expect: "soil" },
+            { x: 2, action: "place_or_set", expect: "soil" },
+            { x: 3, action: "place_or_set", expect: "soil" },
+          ],
+          "repair next_batch emits place_or_set (not clear) for water-flooded baseline solid/farmland cells"
+        );
+      });
+    }
+  });
+
+  it("refreshes stale integrity statusReason during reconcile and next_batch on reopened blueprints", async (t) => {
+    const cells = [
+      ...Array.from({ length: 6 }, (_, x) => ({ x, y: 1, z: 0, expect: "soil" })),
+      { x: 6, y: 1, z: 0, expect: "empty" },
+      { x: 7, y: 1, z: 0, expect: "cap" },
+    ];
+    const baseline = {
+      completedAt: 100,
+      intactSolidKeys: Array.from({ length: 6 }, (_, x) => `${x},1,0`),
+      matchedSolidCount: 6,
+      toleratedWrongMaterialCount: 0,
+      toleratedOccupiedEmptyCount: 0,
+    };
+    const cases = [
+      {
+        label: "worsening damage updates breached count from stale 2/6 to 4/6",
+        initialReason: "Observed structural damage: 2/6 intact solid cells breached (66.7% intact; missing soil x2)",
+        observed: [
+          { x: 0, y: 1, z: 0, actual: "soil" },
+          { x: 1, y: 1, z: 0, actual: "soil" },
+          { x: 2, y: 1, z: 0, actual: "empty" },
+          { x: 3, y: 1, z: 0, actual: "empty" },
+          { x: 4, y: 1, z: 0, actual: "empty" },
+          { x: 5, y: 1, z: 0, actual: "empty" },
+          { x: 6, y: 1, z: 0, actual: "empty" },
+          { x: 7, y: 1, z: 0, actual: "empty" },
+        ],
+        expectedReason: "Observed structural damage: 4/6 intact solid cells breached (33.3% intact; missing soil x4)",
+      },
+      {
+        label: "partial repair updates breached count down to 1/6",
+        initialReason: "Observed structural damage: 4/6 intact solid cells breached (33.3% intact; missing soil x4)",
+        observed: [
+          ...Array.from({ length: 5 }, (_, x) => ({ x, y: 1, z: 0, actual: "soil" })),
+          { x: 5, y: 1, z: 0, actual: "empty" },
+          { x: 6, y: 1, z: 0, actual: "empty" },
+          { x: 7, y: 1, z: 0, actual: "empty" },
+        ],
+        expectedReason: "Observed structural damage: 1/6 intact solid cells breached (83.3% intact; missing soil x1)",
+      },
+      {
+        label: "all baseline solids repaired while non-baseline cell remains reports 0/6 intact",
+        initialReason: "Observed structural damage: 2/6 intact solid cells breached (66.7% intact; missing soil x2)",
+        observed: [
+          ...Array.from({ length: 6 }, (_, x) => ({ x, y: 1, z: 0, actual: "soil" })),
+          { x: 6, y: 1, z: 0, actual: "empty" },
+          { x: 7, y: 1, z: 0, actual: "empty" },
+        ],
+        expectedReason: "Observed structural damage: 0/6 intact solid cells breached (100.0% intact)",
+      },
+      {
+        label: "combined structural + clearance transitions to clearance-only once solids are restored",
+        initialReason: "Observed structural damage: 2/6 intact solid cells breached (missing soil x2); 1 required empty cell(s) blocked (stone x1)",
+        observed: [
+          ...Array.from({ length: 6 }, (_, x) => ({ x, y: 1, z: 0, actual: "soil" })),
+          { x: 6, y: 1, z: 0, actual: "stone" },
+          { x: 7, y: 1, z: 0, actual: "empty" },
+        ],
+        expectedReason: "Observed clearance obstruction: 1 required empty cell(s) blocked",
+      },
+    ] as const;
+
+    for (const row of cases) {
+      await t.test(row.label, async () => {
+        const store = createInMemorySpatialBlueprintStore();
+        await store.save(parseSpatialBlueprintRecord({
+          blueprintId: "reopened_reason",
+          revision: 1,
+          status: "in_progress",
+          statusReason: row.initialReason,
+          title: "Reopened reason",
+          cells,
+          updatedAt: 150,
+          progress: {
+            blueprintId: "reopened_reason",
+            revision: 1,
+            status: "in_progress",
+            statusReason: row.initialReason,
+            updatedAt: 150,
+            totalCells: 8,
+            matchedCells: 4,
+            missingCells: 4,
+            misplacedCells: 0,
+            unobservedCells: 0,
+            completionBaseline: baseline,
+          },
+        }));
+        const [tool] = createBlueprintTools({ store, clock: () => 250 });
+        await tool!.handler({ operation: "reconcile", blueprintId: "reopened_reason", observed: row.observed }, CTX);
+        const saved = await store.get("reopened_reason");
+        assert.equal(saved?.statusReason, row.expectedReason);
+        assert.equal(saved?.progress?.statusReason, row.expectedReason);
+      });
+    }
+  });
+
+  it("fills missing actorPosition via resolveActorPose when only actorEyePosition is passed and advances blocked repairScope phases", async (t) => {
+    await t.test("actorEyePosition-only populates actorPosition from nearby live pose or derives feet when explicit eye is far", async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      const cells = [
+        { x: 2, y: 1, z: 0, expect: "panel" },
+        { x: 10, y: 1, z: 0, expect: "panel" },
+      ];
+      await store.save({
+        blueprintId: "eye_only_pose",
+        revision: 1,
+        status: "planned",
+        title: "Eye only pose",
+        ...buildBlueprintMetadata(cells),
+        cells,
+        updatedAt: 1,
+      });
+      let poseCalls = 0;
+      const [tool] = createBlueprintTools({
+        store,
+        resolveActorPose: () => {
+          poseCalls += 1;
+          return { actorPosition: { x: 0.5, y: 1, z: 0.5 }, actorEyePosition: { x: 0.5, y: 2.62, z: 0.5 } };
+        },
+      });
+      const observed = [
+        { x: 0, y: 0, z: 0, actual: "stone" }, { x: 0, y: 1, z: 0, actual: "empty" }, { x: 0, y: 2, z: 0, actual: "empty" },
+        { x: 2, y: 0, z: 0, actual: "stone" }, { x: 2, y: 1, z: 0, actual: "empty" },
+        { x: 9, y: 0, z: 0, actual: "stone" }, { x: 9, y: 1, z: 0, actual: "empty" }, { x: 9, y: 2, z: 0, actual: "empty" },
+        { x: 10, y: 0, z: 0, actual: "stone" }, { x: 10, y: 1, z: 0, actual: "empty" },
+      ];
+      const nearby = parseBody<{ batch: Array<{ x: number; distance?: number }>; nextVantages?: Array<{ x: number }> }>(
+        await tool!.handler({
+          operation: "next_batch",
+          blueprintId: "eye_only_pose",
+          observed,
+          actorEyePosition: { x: 0.5, y: 2.62, z: 0.5 },
+        }, CTX)
+      );
+      assert.equal(poseCalls, 1);
+      assert.deepEqual(nearby.batch.map((c) => c.x), [2]);
+      assert.equal(typeof nearby.batch[0]?.distance, "number");
+      assert.deepEqual(nearby.nextVantages?.map((v) => v.x), [9]);
+
+      // Far explicit actorEyePosition derives feet from eye instead of using mismatched live feet.
+      const far = parseBody<{ batch: Array<{ x: number }> }>(
+        await tool!.handler({
+          operation: "next_batch",
+          blueprintId: "eye_only_pose",
+          observed,
+          actorEyePosition: { x: 9.5, y: 2.62, z: 0.5 },
+        }, CTX)
+      );
+      assert.equal(poseCalls, 2);
+      assert.deepEqual(far.batch.map((c) => c.x), [10]);
+    });
+
+    await t.test("repairScope defers sealed or deep-remote phases while keeping same-level, unreachable-tail, and pinned phases", async () => {
+      const makeObs = (sealedP1: boolean) => {
+        const map = new Map<string, { x: number; y: number; z: number; actual: string }>();
+        const put = (x: number, y: number, z: number, actual: string) => map.set(`${x},${y},${z}`, { x, y, z, actual });
+        // Phase 1 breach at (0, 10, 0) (deep below)
+        put(0, 10, 0, "empty");
+        if (sealedP1) {
+          for (const [dx, dy, dz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const) {
+            put(dx, 10 + dy, dz, "stone");
+          }
+        } else {
+          put(0, 9, 0, "stone");
+          put(1, 9, 0, "stone");
+          put(1, 10, 0, "empty");
+          put(1, 11, 0, "empty");
+        }
+        // Phase 2 breach at (0, 20, 0) (upper level)
+        put(0, 19, 0, "stone");
+        put(0, 20, 0, "empty");
+        put(1, 19, 0, "stone");
+        put(1, 20, 0, "empty");
+        put(1, 21, 0, "empty");
+        return [...map.values()];
+      };
+      const cases = [
+        {
+          label: "sealed repair p1 defers to upper breached p2",
+          sealedP1: true,
+          actorPosition: { x: 1.5, y: 20, z: 0.5 },
+          actorEyePosition: { x: 1.5, y: 21.62, z: 0.5 },
+          phaseId: undefined,
+          expectedPhase: "p2_upper",
+          expectedBatchLen: 1,
+          expectedDeferred: ["p1_lower"],
+        },
+        {
+          label: "remote-elevation repair p1 (>=4 blocks below) defers to immediately reachable p2",
+          sealedP1: false,
+          actorPosition: { x: 1.5, y: 20, z: 0.5 },
+          actorEyePosition: { x: 1.5, y: 21.62, z: 0.5 },
+          phaseId: undefined,
+          expectedPhase: "p2_upper",
+          expectedBatchLen: 1,
+          expectedDeferred: ["p1_lower"],
+        },
+        {
+          label: "remote-elevation repair p1 stays active when p2 is also not immediately reachable",
+          sealedP1: false,
+          actorPosition: { x: 20.5, y: 20, z: 0.5 },
+          actorEyePosition: { x: 20.5, y: 21.62, z: 0.5 },
+          phaseId: undefined,
+          expectedPhase: "p1_lower",
+          expectedBatchLen: 0,
+          expectedDeferred: undefined,
+        },
+        {
+          label: "same-level repositionable repair p1 stays active (does not defer)",
+          sealedP1: false,
+          actorPosition: { x: 8.5, y: 10, z: 0.5 },
+          actorEyePosition: { x: 8.5, y: 11.62, z: 0.5 },
+          phaseId: undefined,
+          expectedPhase: "p1_lower",
+          expectedBatchLen: 0,
+          expectedDeferred: undefined,
+        },
+        {
+          label: "explicit phaseId pins p1 even when sealed or remote",
+          sealedP1: false,
+          actorPosition: { x: 1.5, y: 20, z: 0.5 },
+          actorEyePosition: { x: 1.5, y: 21.62, z: 0.5 },
+          phaseId: "p1_lower",
+          expectedPhase: "p1_lower",
+          expectedBatchLen: 0,
+          expectedDeferred: undefined,
+        },
+      ] as const;
+
+      for (const row of cases) {
+        const store = createInMemorySpatialBlueprintStore();
+        const cells = [
+          { x: 0, y: 10, z: 0, expect: "cobble" },
+          { x: 0, y: 20, z: 0, expect: "cobble" },
+        ];
+        await store.save(parseSpatialBlueprintRecord({
+          blueprintId: "stair_repair",
+          revision: 1,
+          status: "in_progress",
+          statusReason: "Observed structural damage: 2/2 intact solid cells breached (0.0% intact; missing cobble x2)",
+          title: "Stair repair",
+          cells,
+          route: {
+            phases: [
+              { phaseId: "p1_lower", title: "Lower shaft", cells: [{ x: 0, y: 10, z: 0 }] },
+              { phaseId: "p2_upper", title: "Upper exit", dependsOn: ["p1_lower"], cells: [{ x: 0, y: 20, z: 0 }] },
+            ],
+          },
+          updatedAt: 100,
+          progress: {
+            blueprintId: "stair_repair",
+            revision: 1,
+            status: "in_progress",
+            statusReason: "Observed structural damage: 2/2 intact solid cells breached (0.0% intact; missing cobble x2)",
+            updatedAt: 100,
+            totalCells: 2,
+            matchedCells: 0,
+            missingCells: 2,
+            misplacedCells: 0,
+            unobservedCells: 0,
+            observedCellStatuses: { "0,10,0": "missing", "0,20,0": "missing" },
+            completionBaseline: {
+              completedAt: 50,
+              intactSolidKeys: ["0,10,0", "0,20,0"],
+              matchedSolidCount: 2,
+              toleratedWrongMaterialCount: 0,
+              toleratedOccupiedEmptyCount: 0,
+            },
+          },
+        }));
+        const [tool] = createBlueprintTools({ store, clock: () => 200 });
+        const body = parseBody<{
+          phase?: { phaseId: string };
+          batch: Array<{ x: number; y: number; z: number }>;
+          deferredBlockedPhases?: string[];
+        }>(await tool!.handler({
+          operation: "next_batch",
+          blueprintId: "stair_repair",
+          ...(row.phaseId === undefined ? {} : { phaseId: row.phaseId }),
+          actorPosition: row.actorPosition,
+          actorEyePosition: row.actorEyePosition,
+          observed: makeObs(row.sealedP1),
+        }, CTX));
+        assert.equal(body.phase?.phaseId, row.expectedPhase, row.label);
+        assert.equal(body.batch.length, row.expectedBatchLen, row.label);
+        assert.deepEqual(body.deferredBlockedPhases, row.expectedDeferred, row.label);
+      }
+    });
+  });
+
+  it("surfaces accepted subgrade substitute materials in list, get, and active blueprint tail only when subgrade cells exist", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const withSubgrade = parseSpatialBlueprintRecord({
+      blueprintId: "with_subgrade",
+      revision: 1,
+      status: "in_progress",
+      title: "Crater fill",
+      cells: [
+        { x: 0, y: 1, z: 0, expect: "soil", role: "subgrade" },
+        { x: 1, y: 1, z: 0, expect: "soil", role: "subgrade" },
+        { x: 0, y: 2, z: 0, expect: "stone" },
+      ],
+      updatedAt: 20,
+      progress: {
+        blueprintId: "with_subgrade",
+        revision: 1,
+        status: "in_progress",
+        updatedAt: 20,
+        totalCells: 3,
+        matchedCells: 0,
+        missingCells: 3,
+        misplacedCells: 0,
+        unobservedCells: 0,
+        materialProgress: {
+          soil: { total: 2, matched: 0, remaining: 2 },
+          stone: { total: 1, matched: 0, remaining: 1 },
+        },
+      },
+    });
+    const withoutSubgrade = parseSpatialBlueprintRecord({
+      blueprintId: "no_subgrade",
+      revision: 1,
+      status: "in_progress",
+      title: "Stone wall",
+      cells: [{ x: 5, y: 1, z: 0, expect: "stone" }],
+      updatedAt: 10,
+      progress: {
+        blueprintId: "no_subgrade",
+        revision: 1,
+        status: "in_progress",
+        updatedAt: 10,
+        totalCells: 1,
+        matchedCells: 0,
+        missingCells: 1,
+        misplacedCells: 0,
+        unobservedCells: 0,
+        materialProgress: { stone: { total: 1, matched: 0, remaining: 1 } },
+      },
+    });
+    await store.save(withSubgrade);
+    await store.save(withoutSubgrade);
+    const [tool] = createBlueprintTools({
+      store,
+      subgradeMaterialGroup: { members: ["soil", "cobble", "gravel"], placeWith: "soil" },
+    });
+    const listed = parseBody<{ blueprints: Array<Record<string, unknown>> }>(
+      await tool!.handler({ operation: "list" }, CTX)
+    );
+    const sg = listed.blueprints.find((b) => b.blueprintId === "with_subgrade");
+    const plain = listed.blueprints.find((b) => b.blueprintId === "no_subgrade");
+    assert.equal(sg?.subgradeCells, 2);
+    assert.deepEqual(sg?.subgradeAcceptedMaterials, ["soil", "cobble", "gravel"]);
+    assert.equal(plain?.subgradeCells, undefined);
+    assert.equal(plain?.subgradeAcceptedMaterials, undefined);
+
+    const got = parseBody<{ blueprint: Record<string, unknown> }>(
+      await tool!.handler({ operation: "get", blueprintId: "with_subgrade" }, CTX)
+    );
+    assert.equal(got.blueprint.subgradeCells, 2);
+    assert.deepEqual(got.blueprint.subgradeAcceptedMaterials, ["soil", "cobble", "gravel"]);
+
+    const tail = formatActiveBlueprintsTail([withSubgrade, withoutSubgrade], undefined, ["soil", "cobble", "gravel"]) ?? "";
+    assert.match(tail, /with_subgrade[\s\S]*subgrade \(2 cells\) accepts: soil\/cobble\/gravel/);
+    assert.doesNotMatch(tail, /no_subgrade[\s\S]*subgrade \(/);
+
+    const { progress: _omitProgress, ...plannedSubgrade } = withSubgrade;
+    const plannedTail = formatActiveBlueprintsTail([plannedSubgrade], undefined, ["soil", "cobble", "gravel"]) ?? "";
+    assert.match(plannedTail, /subgrade \(2 cells\) accepts: soil\/cobble\/gravel/);
+  });
 });
