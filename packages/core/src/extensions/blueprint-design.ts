@@ -2061,11 +2061,12 @@ export function createBlueprintDesignSubagent(
           ? await readUntilAborted(signal, () => readObservedRegion(siteBounds, signal))
           : [];
       const { min, max } = siteBounds;
-      let footingY = min.y;
       const openBelow1 = new Set<string>();
       const openBelow2 = new Set<string>();
       const solidBelowFloor = new Set<string>();
+      const solidAtMinY = new Set<string>();
       const solidAtOrBelow1 = new Set<string>();
+      const highestSolidBelowMinY = new Map<string, number>();
       for (const { x, y, z, status, empty, actual } of observedCells) {
         if (
           status !== "observed" ||
@@ -2079,11 +2080,15 @@ export function createBlueprintDesignSubagent(
           empty || actual === null || actual === "empty" || nonSupportingLabels.has(actual);
         const colKey = `${x},${z}`;
         if (y === min.y) {
-          if (!isOpen) solidAtOrBelow1.add(colKey);
+          if (!isOpen) {
+            solidAtMinY.add(colKey);
+            solidAtOrBelow1.add(colKey);
+          }
           continue;
         }
         if (!isOpen) {
-          if (y < footingY) footingY = y;
+          const priorHighest = highestSolidBelowMinY.get(colKey);
+          if (priorHighest === undefined || y > priorHighest) highestSolidBelowMinY.set(colKey, y);
           if (y === min.y - 1) {
             solidAtOrBelow1.add(colKey);
           } else if (y <= min.y - 3) {
@@ -2094,6 +2099,12 @@ export function createBlueprintDesignSubagent(
         } else if (y === min.y - 2) {
           openBelow2.add(colKey);
         }
+      }
+      let footingY = min.y;
+      for (const [col, highestSolidY] of highestSolidBelowMinY) {
+        // Ignore deeper buried strata (y <= min.y - 2) underneath an already-solid min.y surface.
+        if (solidAtMinY.has(col) && !openBelow1.has(col) && highestSolidY < min.y - 1) continue;
+        if (highestSolidY < footingY) footingY = highestSolidY;
       }
       const hollowBelowCols: string[] = [];
       for (const col of openBelow1) {

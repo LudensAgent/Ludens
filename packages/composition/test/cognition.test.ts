@@ -4640,4 +4640,114 @@ describe("createCognitionLayer", () => {
       await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
+
+  it("persists worsened reopened damage during patrol and shields live alerts from unrelated blueprint updates", async () => {
+    const farmCells = Array.from({ length: 6 }, (_, x) => ({ x, y: 1, z: 0, expect: "soil" }));
+    const initialFarm = {
+      blueprintId: "farm",
+      title: "Farm",
+      revision: 1,
+      status: "in_progress" as const,
+      statusReason: "Observed structural damage: 2/6 intact solid cells breached (66.7% intact; missing soil x2)",
+      spaceId: "space-a",
+      updatedAt: 10,
+      cells: farmCells,
+      ...buildBlueprintMetadata(farmCells),
+      progress: {
+        blueprintId: "farm",
+        revision: 1,
+        status: "in_progress" as const,
+        statusReason: "Observed structural damage: 2/6 intact solid cells breached (66.7% intact; missing soil x2)",
+        updatedAt: 10,
+        totalCells: 6,
+        matchedCells: 4,
+        missingCells: 2,
+        misplacedCells: 0,
+        unobservedCells: 0,
+        observedCellStatuses: {
+          "0,1,0": "matched" as const, "1,1,0": "matched" as const, "2,1,0": "matched" as const,
+          "3,1,0": "matched" as const, "4,1,0": "missing" as const, "5,1,0": "missing" as const,
+        },
+        completionBaseline: {
+          completedAt: 5,
+          intactSolidKeys: farmCells.map(({ x, y, z }) => `${x},${y},${z}`),
+          matchedSolidCount: 6,
+          toleratedWrongMaterialCount: 0,
+          toleratedOccupiedEmptyCount: 0,
+        },
+      },
+    };
+    const otherCells = [{ x: 20, y: 1, z: 0, expect: "stone" }];
+    const otherBlueprint = {
+      blueprintId: "other",
+      title: "Other",
+      revision: 1,
+      status: "planned" as const,
+      spaceId: "space-a",
+      updatedAt: 10,
+      cells: otherCells,
+      ...buildBlueprintMetadata(otherCells),
+    };
+    let now = 100;
+    let missingCount = 4;
+    await withCognition(async (layer, stores) => {
+      const plan = layer.tools.find((tool) => tool.name === "blueprint__plan");
+      assert.ok(plan);
+      const alerts = await layer.patrolCompletedBlueprints({ force: true });
+      assert.equal(alerts.length, 1);
+      assert.equal(alerts[0]?.breachedSolidCount, 4, "patrol detects worsened 4/6 damage");
+
+      // Reopened patrol persists worsened damage to disk and activeBlueprints.
+      const disk = createDirectorySpatialBlueprintStore(
+        join(stores.dataDir, "profiles", "profile-1", "cognitive", "shared", "blueprints")
+      );
+      const saved = await disk.get("farm");
+      assert.equal(saved?.progress?.missingCells, 4);
+      assert.equal(saved?.progress?.matchedCells, 2);
+      assert.match(saved?.statusReason ?? "", /^Observed structural damage: 4\/6 intact solid cells breached/);
+
+      // A partial/sub-threshold or non-persisted live alert must NOT be reverted when another blueprint updates.
+      now = 200;
+      missingCount = 1;
+      const minorAlerts = await layer.patrolCompletedBlueprints({ force: true });
+      assert.equal(minorAlerts.length, 1);
+      assert.equal(minorAlerts[0]?.breachedSolidCount, 1);
+
+      now = 210;
+      const otherReconcile = await plan.handler({
+        operation: "reconcile",
+        blueprintId: "other",
+        observed: [{ x: 20, y: 1, z: 0, actual: "empty" }],
+      }, TOOL_CONTEXT);
+      assert.equal(otherReconcile.status, "completed");
+      assert.equal(
+        layer.readBlueprintIntegrityAlerts()[0]?.breachedSolidCount,
+        1,
+        "unrelated blueprint update must not revert farm's live alert against stale disk progress"
+      );
+
+      // Same-blueprint reconcile/next_batch repair DOES clear the alert immediately.
+      now = 220;
+      const farmRepair = await plan.handler({
+        operation: "reconcile",
+        blueprintId: "farm",
+        observed: farmCells.map(({ x, y, z }) => ({ x, y, z, actual: "soil" })),
+      }, TOOL_CONTEXT);
+      assert.equal(farmRepair.status, "completed");
+      assert.deepEqual(layer.readBlueprintIntegrityAlerts(), []);
+    }, {
+      initialBlueprints: [initialFarm, otherBlueprint],
+      useSpatialMemory: false,
+      clock: () => now,
+      resolveSpaceId: () => "space-a",
+      async observeSpatialRegion(bounds) {
+        if (bounds.min.x >= 15) return [{ x: 20, y: 1, z: 0, status: "observed", actual: "empty", empty: true }];
+        return farmCells.map(({ x, y, z }) => ({
+          x, y, z, status: "observed",
+          actual: x >= 6 - missingCount ? "empty" : "soil",
+          empty: x >= 6 - missingCount,
+        }));
+      },
+    });
+  });
 });

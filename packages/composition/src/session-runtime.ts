@@ -114,6 +114,9 @@ import type {
 import {
   aggregatePlacedBlueprintMaterials,
   BLUEPRINT_TOOL_NAMES,
+  compileBlueprintEquivalentMaterialRules,
+  compileBlueprintInPlaceTransformations,
+  compileBlueprintSubgradeMaterialRules,
   createResourceService,
   createResourceTools,
   createStateSnapshotCache,
@@ -1845,6 +1848,20 @@ export async function createSessionRuntime(
   let stopObservations: (() => void) | undefined;
   let stopExecution: (() => void) | undefined;
   let disposeSkillAuthor: (() => Promise<void>) | undefined;
+  const acceptedSubgradeMaterials = (() => {
+    const designSpec = input.module.blueprintDesign;
+    if (designSpec?.subgradeMaterialGroup === undefined) return undefined;
+    const transforms = compileBlueprintInPlaceTransformations(designSpec.inPlaceTransformations);
+    const { equivalentPlaceWithByTarget } = compileBlueprintEquivalentMaterialRules(
+      designSpec.equivalentMaterialGroups,
+      transforms,
+    );
+    return compileBlueprintSubgradeMaterialRules(
+      designSpec.subgradeMaterialGroup,
+      transforms,
+      equivalentPlaceWithByTarget,
+    )?.acceptedPlaceableMaterials;
+  })();
   let disposeBlueprintDesigner: (() => Promise<void>) | undefined;
   const blueprintDesignListeners = new Set<(signal: GameSignal) => void>();
   let runtime: MindRuntimeInst | undefined;
@@ -2458,8 +2475,15 @@ export async function createSessionRuntime(
         const errorCode = job.errorCode ?? (completed ? null : "unknown");
         const errorMessage = job.errorMessage?.slice(0, 240) ?? null;
         const identity = `job=${job.jobId} blueprint=${job.blueprintId}`;
+        const subgradeCount = completed && blueprint !== undefined && acceptedSubgradeMaterials !== undefined &&
+          acceptedSubgradeMaterials.length > 0
+          ? blueprint.cells.filter(({ role }) => role === "subgrade").length
+          : 0;
+        const subgradeDetail = subgradeCount > 0
+          ? ` subgrade=${subgradeCount} (${acceptedSubgradeMaterials!.slice(0, 4).join("/")})`
+          : "";
         const details = completed
-          ? `${identity} rev=${blueprintRevision} cells=${totalCells} phases=${phaseCount} nextPhase=${currentPhaseId}`
+          ? `${identity} rev=${blueprintRevision} cells=${totalCells} phases=${phaseCount} nextPhase=${currentPhaseId}${subgradeDetail}`
           : `${identity} status=${job.status} stage=${job.stage} errorCode=${errorCode}${errorMessage ? ` ${errorMessage}` : ""}`;
         const hint = completed
           ? 'Blueprint saved; call blueprint__plan({ operation: "next_batch", blueprintId }) to inspect/execute reachable phase steps.'
@@ -4228,7 +4252,11 @@ export async function createSessionRuntime(
             ? undefined
             : new Set(integrityAlerts.map(({ blueprintId }) => blueprintId));
         const activeBlueprints = readNearbyActiveBlueprints(sessionId, integrityAlertIds);
-        const blueprintTail = formatActiveBlueprintsTail(activeBlueprints, integrityAlertIds);
+        const blueprintTail = formatActiveBlueprintsTail(
+          activeBlueprints,
+          integrityAlertIds,
+          acceptedSubgradeMaterials,
+        );
         if (blueprintTail !== undefined) {
           const latestUpdatedAt = activeBlueprints.reduce(
             (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
@@ -4270,16 +4298,20 @@ export async function createSessionRuntime(
         }
         const apronReports = readNearbyApronReports();
         if (apronReports.length > 0) {
+          const hasFacilityApron = apronReports.some(({ blueprintId }) => !blueprintId.startsWith("anchor:"));
           const lines = apronReports.slice(0, 3).map((report) =>
             `${report.blueprintId} ${JSON.stringify(report.title)}: ${formatFacilityApronDetails(report)}`);
           const more = apronReports.length > lines.length ? ` (+${apronReports.length - lines.length} more locations)` : "";
+          const apronBatchOption = hasFacilityApron
+            ? 'blueprint__plan(operation:"apron_batch") for reachable fill/clear steps, '
+            : "";
           out.push({
             id: "blueprint:apron_terrain",
             kind: "observation",
             source: "spatial_blueprint_apron",
             summary: "Observed rough perimeter terrain (1..6 cells outside completed facility or route anchor bounds): " +
               `${lines.join(" | ")}${more}. Optional if you choose to address it: blueprint__design on a bounded patch siteBounds, ` +
-              'blueprint__plan(operation:"apron_batch") for reachable fill/clear steps, direct block placement/removal, setDetour, or context__agenda.',
+              `${apronBatchOption}direct block placement/removal, setDetour, or context__agenda.`,
             createdAt: Math.max(...apronReports.map(({ detectedAt }) => detectedAt)),
           });
         }
@@ -4816,8 +4848,11 @@ export async function createSessionRuntime(
         const apronReports = readNearbyApronReports();
         let facilityPerimeterFact: string | undefined;
         if (apronReports.length > 0 && baseFacts?.facilityPerimeterFact === undefined) {
+          const hasFacilityApron = apronReports.some(({ blueprintId }) => !blueprintId.startsWith("anchor:"));
           const prefix = "Facility perimeter terrain fact: ";
-          const suffix = "; blueprint__plan apron_batch, blueprint__design, or context__agenda remain optional.";
+          const suffix = hasFacilityApron
+            ? "; blueprint__plan apron_batch, blueprint__design, or context__agenda remain optional."
+            : "; blueprint__design or context__agenda remain optional.";
           const budget = 300 - prefix.length - suffix.length;
           const lines = apronReports.slice(0, 2).map((report) =>
             `${report.blueprintId}: ${formatFacilityApronDetails(report, true)}`.replace(/\s+/g, " "));

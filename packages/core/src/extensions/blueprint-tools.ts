@@ -572,6 +572,21 @@ function matchesSolidBlueprintCell(
     (role === "subgrade" && subgradeMaterials?.has(actual) === true);
 }
 
+function isObservedFluidOccupyingNonFluidTarget(
+  target: SpatialBlueprintCell,
+  obs: SpatialBlueprintObservedCell,
+  fluidLabels?: ReadonlySet<string>,
+): boolean {
+  return (
+    fluidLabels !== undefined &&
+    target.expect !== "empty" &&
+    !fluidLabels.has(target.expect) &&
+    !obs.empty &&
+    obs.actual !== null &&
+    fluidLabels.has(obs.actual)
+  );
+}
+
 function isNonSourceObservedFluid(
   target: SpatialBlueprintCell,
   obs: SpatialBlueprintObservedCell,
@@ -1438,7 +1453,13 @@ function readOptionalMaxItems(value: unknown): number {
   return value;
 }
 
-function summarizeBlueprint(record: SpatialBlueprintRecord): Record<string, unknown> {
+function summarizeBlueprint(
+  record: SpatialBlueprintRecord,
+  acceptedSubgradeMaterials?: readonly string[],
+): Record<string, unknown> {
+  const subgradeCells = acceptedSubgradeMaterials !== undefined && acceptedSubgradeMaterials.length > 0
+    ? record.cells.filter(({ role }) => role === "subgrade").length
+    : 0;
   return {
     blueprintId: record.blueprintId,
     revision: record.revision,
@@ -1451,6 +1472,9 @@ function summarizeBlueprint(record: SpatialBlueprintRecord): Record<string, unkn
     solidCount: record.solidCount,
     emptyCount: record.emptyCount,
     countsByExpect: record.countsByExpect,
+    ...(subgradeCells > 0
+      ? { subgradeCells, subgradeAcceptedMaterials: acceptedSubgradeMaterials }
+      : {}),
     ...(record.route === undefined
       ? {}
       : {
@@ -2226,7 +2250,7 @@ export function reconcileBlueprintInitialProgress(
   options: BlueprintObservationRules,
 ): SpatialBlueprintProgress {
   const reconciliation = reconcileBlueprint(record, args, readBlueprintObservations(args, observations), record, options);
-  return reconciliationProgress(record, reconciliation, record.updatedAt);
+  return reconciliationProgress(record, reconciliation, record.updatedAt, options.equivalentPlaceWithByTarget);
 }
 
 function readBlueprintObservations(
@@ -2413,6 +2437,7 @@ function reconcileBlueprint(
       status = wholeBlueprint.progress?.observedCellStatuses?.[key] ?? "unobserved";
     } else if (observed) {
       const nonSourceFluid = isNonSourceObservedFluid(target, obs, fluidLabels);
+      const fluidOccupyingSolid = isObservedFluidOccupyingNonFluidTarget(target, obs, fluidLabels);
       const matches = target.expect === "empty"
         ? obs.empty || (obs.actual !== null && toleratedEmptyLabels?.has(obs.actual) === true)
         : !obs.empty && obs.actual !== null && !nonSourceFluid &&
@@ -2420,7 +2445,7 @@ function reconcileBlueprint(
       // Grading an occupied, passable cell needs a placement support just like filling an empty cell.
       const passableFill = args.operation === "apron_batch" && target.role === "subgrade" &&
         obs.actual !== null && nonSupportingLabels?.has(obs.actual);
-      status = matches ? "matched" : obs.empty || passableFill || nonSourceFluid ? "missing" : "misplaced";
+      status = matches ? "matched" : obs.empty || passableFill || nonSourceFluid || fluidOccupyingSolid ? "missing" : "misplaced";
     }
     const inPlaceTransform = status === "misplaced" && (preserveStatus
       ? wholeBlueprint.progress?.observedInPlaceTransforms?.[key] === true
@@ -3163,16 +3188,82 @@ function lastMaterialProgress(
   return Object.fromEntries(canonical);
 }
 
+function formatIntegrityStatusReason(input: {
+  readonly baselineSolidCount: number;
+  readonly breachedSolidCount: number;
+  readonly missingCounts: ReadonlyMap<string, number>;
+  readonly obstructedEmptyCount: number;
+  readonly obstructionCounts?: ReadonlyMap<string, number>;
+  readonly solidDegraded: boolean;
+  readonly clearanceDegraded: boolean;
+}): string {
+  const {
+    baselineSolidCount, breachedSolidCount, missingCounts,
+    obstructedEmptyCount, obstructionCounts, solidDegraded, clearanceDegraded,
+  } = input;
+  const integrityRatio = baselineSolidCount === 0 ? 1 : (baselineSolidCount - breachedSolidCount) / baselineSolidCount;
+  const materials = [...missingCounts].map(([label, count]) => `${label} x${count}`).join(", ");
+  const structural = `Observed structural damage: ${breachedSolidCount}/${baselineSolidCount} intact solid cells breached`;
+  const obstructionMaterials = obstructionCounts === undefined
+    ? ""
+    : [...obstructionCounts].map(([label, count]) => `${label} x${count}`).join(", ");
+  const clearance = obstructionMaterials.length > 0
+    ? `${obstructedEmptyCount} required empty cell(s) blocked (${obstructionMaterials})`
+    : `${obstructedEmptyCount} required empty cell(s) blocked`;
+  let reason = solidDegraded
+    ? `${structural} (${(integrityRatio * 100).toFixed(1)}% intact${materials.length > 0 ? `; missing ${materials}` : ""})`
+    : `Observed clearance obstruction: ${clearance}`;
+  if (solidDegraded && clearanceDegraded) {
+    reason = `${structural} (missing ${materials}); ${clearance}`;
+    // Keep both counts visible when long material lists exceed the status reason budget.
+    if (reason.length > 300) reason = `${structural} (missing ${materials.slice(0, 150)}); ${clearance}`;
+  }
+  return reason.slice(0, 300);
+}
+
 function reconciliationProgress(
   record: SpatialBlueprintRecord,
   { data, observedCellStatuses, observedInPlaceTransforms, overall, completion }: ReturnType<typeof reconcileBlueprint>,
   now: number,
+  equivalentPlaceWithByTarget?: ReadonlyMap<string, string>,
 ): SpatialBlueprintProgress {
   const status = record.status === "abandoned" || record.status === "completed" ? record.status
     : overall.matched === record.cells.length ? "completed" : record.status ?? "in_progress";
-  const statusReason = status === "completed" && record.status !== "completed" &&
-    isIntegrityStatusReason(record.statusReason) ? undefined : record.statusReason;
   const existingBaseline = record.progress?.completionBaseline;
+  const priorReason = record.statusReason ?? record.progress?.statusReason;
+  let statusReason: string | undefined = status === "completed" && record.status !== "completed" &&
+    isIntegrityStatusReason(priorReason) ? undefined : record.statusReason;
+  if (status === "in_progress" && isIntegrityStatusReason(priorReason) && existingBaseline !== undefined) {
+    const intactSet = new Set(existingBaseline.intactSolidKeys);
+    const missingCounts = new Map<string, number>();
+    let breachedSolidCount = 0;
+    const hadClearance = priorReason?.startsWith("Observed clearance obstruction:") === true ||
+      priorReason?.includes("required empty cell(s) blocked") === true;
+    let obstructedEmptyCount = 0;
+    for (const { x, y, z, expect } of record.cells) {
+      const key = cellKey(x, y, z);
+      const cellStatus = observedCellStatuses[key];
+      if (expect === "empty") {
+        if (hadClearance && cellStatus === "misplaced") obstructedEmptyCount += 1;
+        continue;
+      }
+      if (!intactSet.has(key)) continue;
+      if (cellStatus === "missing" || (cellStatus === "misplaced" && observedInPlaceTransforms[key] === true)) {
+        breachedSolidCount += 1;
+        const canonicalExpect = equivalentPlaceWithByTarget?.get(expect) ?? expect;
+        missingCounts.set(canonicalExpect, (missingCounts.get(canonicalExpect) ?? 0) + 1);
+      }
+    }
+    const solidDegraded = breachedSolidCount > 0 || (obstructedEmptyCount === 0 && intactSet.size > 0);
+    statusReason = formatIntegrityStatusReason({
+      baselineSolidCount: intactSet.size,
+      breachedSolidCount,
+      missingCounts,
+      obstructedEmptyCount,
+      solidDegraded,
+      clearanceDegraded: obstructedEmptyCount > 0,
+    });
+  }
   const completionBaseline =
     status === "completed" && overall.matched === record.cells.length &&
     (existingBaseline === undefined || existingBaseline.uncompletedBaseline === true)
@@ -3228,7 +3319,8 @@ export function auditBlueprintIntegrity(
   const breachedCells = baseline.filter((target) => {
     const obs = observed.get(cellKey(target.x, target.y, target.z));
     if (obs === undefined) return false;
-    return obs.empty || isNonSourceObservedFluid(target, obs, options.fluidLabels) || (obs.actual !== null &&
+    return obs.empty || isNonSourceObservedFluid(target, obs, options.fluidLabels) ||
+      isObservedFluidOccupyingNonFluidTarget(target, obs, options.fluidLabels) || (obs.actual !== null &&
       !matchesSolidBlueprintCell(target, obs.actual, options.equivalentMaterials, options.subgradeMaterials) &&
       canTransformInPlace(options.inPlaceTransformations, obs.actual, target.expect));
   });
@@ -3254,7 +3346,11 @@ export function auditBlueprintIntegrity(
     if (!obs || !observedSolidKeys.has(key) || (obs.actual !== null && options.toleratedEmptyLabels?.has(obs.actual)) ||
       isCellSealed(target, observedSolidKeys)) return [];
     const headroom = verticalHeadroomKeys.has(key);
-    if (!headroom && record.progress?.completionBaseline !== undefined && prior?.[key] === "misplaced") return [];
+    const toleratedPriorClearance =
+      record.progress?.completionBaseline !== undefined &&
+      (record.status === "completed" || record.progress.completionBaseline.toleratedOccupiedEmptyCount > 0) &&
+      prior?.[key] === "misplaced";
+    if (!headroom && toleratedPriorClearance) return [];
     if (headroom) obstructedVerticalHeadroomCount++;
     if (stepHeadroomKeys.has(key)) obstructedStepHeadroomCount++;
     const actual = obs.actual ?? "unknown";
@@ -3272,18 +3368,15 @@ export function auditBlueprintIntegrity(
   if (!degraded) return result;
 
   const reconciliation = reconcileBlueprint(record, {}, readBlueprintObservations({}, observed.values()), record, options, true);
-  const materials = [...missingCounts].map(([label, count]) => `${label} x${count}`).join(", ");
-  const structural = `Observed structural damage: ${breachedSolidCount}/${baselineSolidCount} intact solid cells breached`;
-  const obstructionMaterials = [...obstructionCounts].map(([label, count]) => `${label} x${count}`).join(", ");
-  const clearance = `${obstructedEmptyCount} required empty cell(s) blocked (${obstructionMaterials})`;
-  let reason = solidDegraded ? `${structural} (${(integrityRatio * 100).toFixed(1)}% intact; missing ${materials})`
-    : `Observed clearance obstruction: ${clearance}`;
-  if (solidDegraded && clearanceDegraded) {
-    reason = `${structural} (missing ${materials}); ${clearance}`;
-    // Keep both counts visible when long material lists exceed the status reason budget.
-    if (reason.length > 300) reason = `${structural} (missing ${materials.slice(0, 150)}); ${clearance}`;
-  }
-  const statusReason = reason.slice(0, 300);
+  const statusReason = formatIntegrityStatusReason({
+    baselineSolidCount,
+    breachedSolidCount,
+    missingCounts,
+    obstructedEmptyCount,
+    obstructionCounts,
+    solidDegraded,
+    clearanceDegraded,
+  });
   const completionBaseline = record.progress?.completionBaseline ?? {
     completedAt: record.updatedAt,
     intactSolidKeys: baseline.map(({ x, y, z }) => cellKey(x, y, z)).sort(),
@@ -3296,7 +3389,7 @@ export function auditBlueprintIntegrity(
   return {
     ...result,
     progress: {
-      ...reconciliationProgress(record, reconciliation, (options.clock ?? Date.now)()),
+      ...reconciliationProgress(record, reconciliation, (options.clock ?? Date.now)(), options.equivalentPlaceWithByTarget),
       status: "in_progress",
       statusReason,
       completionBaseline,
@@ -3831,7 +3924,10 @@ export function createBlueprintTools(
       ? auditBlueprintIntegrity(record, [...reconciliation.geometry.observedMap.values()], { ...observationRules, clock }).progress
       : undefined;
     if (damage === undefined) {
-      return { progress: reconciliationProgress(record, reconciliation, clock()), canComplete: reconciliation.data.canComplete };
+      return {
+        progress: reconciliationProgress(record, reconciliation, clock(), equivalentPlaceWithByTarget),
+        canComplete: reconciliation.data.canComplete,
+      };
     }
     const { observedMap, observedSolidKeys } = reconciliation.geometry;
     const { canComplete } = evaluateCompletionReadiness(
@@ -3902,7 +3998,9 @@ export function createBlueprintTools(
       ? reconcileBlueprint(record, args, readBlueprintObservations(args, autoObserved), record, observationRules)
       : undefined;
 
-    const progress = reconciliation === undefined ? undefined : reconciliationProgress(record, reconciliation, clock());
+    const progress = reconciliation === undefined
+      ? undefined
+      : reconciliationProgress(record, reconciliation, clock(), equivalentPlaceWithByTarget);
     const saved = progress === undefined ? record : withBlueprintProgress(record, progress);
     await options.store.save(progress !== undefined && options.store.saveProgress !== undefined ? record : saved);
     if (progress !== undefined && options.store.saveProgress !== undefined) {
@@ -3931,12 +4029,20 @@ export function createBlueprintTools(
   const resolveEffectivePoseArgs = async (
     rawArgs: Record<string, unknown>,
   ): Promise<Record<string, unknown>> => {
-    if (
-      rawArgs.actorPosition !== undefined ||
-      rawArgs.actorEyePosition !== undefined ||
-      options.resolveActorPose === undefined
-    ) {
+    if (rawArgs.actorPosition !== undefined || options.resolveActorPose === undefined) {
       return rawArgs;
+    }
+    if (rawArgs.actorEyePosition !== undefined) {
+      const eye = readFinitePoint(rawArgs.actorEyePosition, "actorEyePosition");
+      const pose = await options.resolveActorPose();
+      const actorPosition =
+        pose !== undefined && (pose.actorEyePosition === undefined || pointDistance(eye, pose.actorEyePosition) <= 2.5)
+          ? pose.actorPosition
+          : { x: eye.x, y: Math.round((eye.y - 1.62) * 100) / 100, z: eye.z };
+      return {
+        ...rawArgs,
+        actorPosition,
+      };
     }
     const pose = await options.resolveActorPose();
     if (pose === undefined) return rawArgs;
@@ -3997,7 +4103,7 @@ export function createBlueprintTools(
             BLUEPRINT_TOOL_NAMES.plan,
             {
               operation: "list",
-              blueprints: all.map(summarizeBlueprint),
+              blueprints: all.map((entry) => summarizeBlueprint(entry, acceptedPlaceableMaterials)),
             },
             maxResponseBytes,
             { operation: "list", blueprintCount: all.length }
@@ -4029,7 +4135,7 @@ export function createBlueprintTools(
             {
               operation: "get",
               blueprint: {
-                ...summarizeBlueprint(record),
+                ...summarizeBlueprint(record, acceptedPlaceableMaterials),
                 ...(record.progress === undefined ? {} : { progress }),
                 ...(inlineCells
                   ? { cells: record.cells }
@@ -4849,15 +4955,17 @@ export function createBlueprintTools(
             return verticalHeadroomKeys.has(key) || reason?.startsWith("Observed clearance obstruction:") === true ||
               reason?.includes("required empty cell(s) blocked") === true;
           };
-          const phaseWithBreach = (progress: SpatialBlueprintProgress | undefined) => {
-            if (progress?.status !== "in_progress" || progress.completionBaseline === undefined) return undefined;
+          const phaseHasBreach = (phase: SpatialConstructionPhase, progress: SpatialBlueprintProgress | undefined) => {
+            if (progress?.status !== "in_progress" || progress.completionBaseline === undefined) return false;
             const intactKeys = new Set(progress.completionBaseline.intactSolidKeys);
-            return phases.find((phase) => phase.cells.some(({ x, y, z }) => {
+            return phase.cells.some(({ x, y, z }) => {
               const key = cellKey(x, y, z);
               return (sliceY === undefined || y === sliceY) &&
                 ((intactKeys.has(key) && isBaselineBreach(progress, key)) || isClearanceBreach(progress, key));
-            }));
+            });
           };
+          const phaseWithBreach = (progress: SpatialBlueprintProgress | undefined) =>
+            phases.find((phase) => phaseHasBreach(phase, progress));
           let activePhase =
             requestedPhaseId !== undefined
               ? phases.find((p) => p.phaseId === requestedPhaseId)
@@ -4960,9 +5068,13 @@ export function createBlueprintTools(
           };
 
           const isDeferredBlocked = (evaluation: Awaited<ReturnType<typeof evaluatePhase>>) => {
-            if (evaluation.reachableNowCount > 0 || evaluation.repairScope) return false;
-            const { total, matched, missing, misplaced, unobserved } = evaluation.reconciliation.data.counts;
+            if (evaluation.reachableNowCount > 0) return false;
             const sealedCount = evaluation.sealedClearCount + evaluation.sealedMissingCount;
+            if (evaluation.repairScope) {
+              const remaining = evaluation.observedBreachCount;
+              return evaluation.candidateVantages.length === 0 && remaining > 0 && remaining === sealedCount;
+            }
+            const { total, matched, missing, misplaced, unobserved } = evaluation.reconciliation.data.counts;
             const remaining = missing + misplaced;
             const sealedOrUnobserved = evaluation.candidateVantages.length === 0 &&
               missing === evaluation.sealedMissingCount && misplaced === evaluation.sealedClearCount &&
@@ -5001,37 +5113,72 @@ export function createBlueprintTools(
           let canComplete = served.canComplete;
           const unobservedOnly = counts.unobserved > 0 && counts.missing === 0 && counts.misplaced === 0;
           const deferredBlocked = isDeferredBlocked(served);
-          if (requestedPhaseId === undefined && sliceY === undefined && phases.length > 1 &&
-              activePhase !== undefined && !served.repairScope && (unobservedOnly || deferredBlocked)) {
-            // Fresh observations can reveal actionable work outside the phase selected from the saved checkpoint.
-            const preferred = unobservedOnly && (resumePhase?.status === "pending" || resumePhase?.status === "in_progress")
-              ? phases.find((phase) => phase.phaseId === resumePhase.phaseId) : undefined;
-            const candidates = deferredBlocked ? phases.slice(phases.indexOf(activePhase) + 1) : [];
-            if (preferred !== undefined) candidates.unshift(preferred);
-            const deferred = new Map([[activePhase.phaseId, !unobservedOnly]]);
-            for (const candidate of new Set(candidates)) {
-              if (candidate !== preferred) {
-                const completed = new Set(progress.phases?.filter((phase) => phase.status === "completed").map((phase) => phase.phaseId));
-                if (completed.has(candidate.phaseId) ||
-                  candidate.dependsOn?.some((dependency) => !completed.has(dependency) && !deferred.has(dependency))) continue;
+          const actorFloorY = served.reconciliation.geometry.actorPosition === undefined
+            ? undefined
+            : Math.floor(served.reconciliation.geometry.actorPosition.y);
+          const remoteElevationRepair =
+            served.repairScope &&
+            served.reachableNowCount === 0 &&
+            served.stepReachableVantage === undefined &&
+            actorFloorY !== undefined &&
+            served.candidateVantages.length > 0 &&
+            served.candidateVantages.every((vantage) => Math.abs(vantage.y - actorFloorY) >= 4);
+          if (requestedPhaseId === undefined && sliceY === undefined && phases.length > 1 && activePhase !== undefined) {
+            if (served.repairScope && actorFloorY !== undefined && (deferredBlocked || remoteElevationRepair)) {
+              const candidates = phases
+                .slice(phases.indexOf(activePhase) + 1)
+                .filter((phase) => phaseHasBreach(phase, progress));
+              const deferred = new Map([[activePhase.phaseId, true]]);
+              for (const candidate of candidates) {
+                if (cumulative !== undefined && cumulative.observedMap === served.reconciliation.geometry.observedMap) {
+                  cumulative = { observedMap: new Map(cumulative.observedMap), solidKeys: new Set(cumulative.solidKeys) };
+                }
+                const evaluated = await evaluatePhase(cellsForPhase(candidate), { ...record, progress });
+                progress = evaluated.progress;
+                canComplete = evaluated.canComplete;
+                if (isDeferredBlocked(evaluated)) {
+                  deferred.set(candidate.phaseId, true);
+                } else if (
+                  evaluated.batch.length > 0 ||
+                  (deferredBlocked && evaluated.observedBreachCount > 0)
+                ) {
+                  activePhase = candidate;
+                  served = evaluated;
+                  deferredBlockedPhases = [...deferred.keys()];
+                  break;
+                }
               }
+            } else if (!served.repairScope && (unobservedOnly || deferredBlocked)) {
+              // Fresh observations can reveal actionable work outside the phase selected from the saved checkpoint.
+              const preferred = unobservedOnly && (resumePhase?.status === "pending" || resumePhase?.status === "in_progress")
+                ? phases.find((phase) => phase.phaseId === resumePhase.phaseId) : undefined;
+              const candidates = deferredBlocked ? phases.slice(phases.indexOf(activePhase) + 1) : [];
+              if (preferred !== undefined) candidates.unshift(preferred);
+              const deferred = new Map([[activePhase.phaseId, !unobservedOnly]]);
+              for (const candidate of new Set(candidates)) {
+                if (candidate !== preferred) {
+                  const completed = new Set(progress.phases?.filter((phase) => phase.status === "completed").map((phase) => phase.phaseId));
+                  if (completed.has(candidate.phaseId) ||
+                    candidate.dependsOn?.some((dependency) => !completed.has(dependency) && !deferred.has(dependency))) continue;
+                }
 
-              // The originally served window remains the binding evidence if every later phase is blocked.
-              if (cumulative !== undefined && cumulative.observedMap === served.reconciliation.geometry.observedMap) {
-                cumulative = { observedMap: new Map(cumulative.observedMap), solidKeys: new Set(cumulative.solidKeys) };
-              }
-              const evaluated = await evaluatePhase(cellsForPhase(candidate), { ...record, progress });
-              progress = evaluated.progress;
-              canComplete = evaluated.canComplete;
-              const { missing, misplaced } = evaluated.reconciliation.data.counts;
-              if (isDeferredBlocked(evaluated)) {
-                deferred.set(candidate.phaseId, missing + misplaced > 0);
-              } else if (evaluated.batch.length > 0 || missing > 0 || misplaced > 0) {
-                activePhase = candidate;
-                served = evaluated;
-                deferredUnobservedPhases = [...deferred].flatMap(([phaseId, blocked]) => blocked ? [] : [phaseId]);
-                deferredBlockedPhases = [...deferred].flatMap(([phaseId, blocked]) => blocked ? [phaseId] : []);
-                break;
+                // The originally served window remains the binding evidence if every later phase is blocked.
+                if (cumulative !== undefined && cumulative.observedMap === served.reconciliation.geometry.observedMap) {
+                  cumulative = { observedMap: new Map(cumulative.observedMap), solidKeys: new Set(cumulative.solidKeys) };
+                }
+                const evaluated = await evaluatePhase(cellsForPhase(candidate), { ...record, progress });
+                progress = evaluated.progress;
+                canComplete = evaluated.canComplete;
+                const { missing, misplaced } = evaluated.reconciliation.data.counts;
+                if (isDeferredBlocked(evaluated)) {
+                  deferred.set(candidate.phaseId, missing + misplaced > 0);
+                } else if (evaluated.batch.length > 0 || missing > 0 || misplaced > 0) {
+                  activePhase = candidate;
+                  served = evaluated;
+                  deferredUnobservedPhases = [...deferred].flatMap(([phaseId, blocked]) => blocked ? [] : [phaseId]);
+                  deferredBlockedPhases = [...deferred].flatMap(([phaseId, blocked]) => blocked ? [phaseId] : []);
+                  break;
+                }
               }
             }
           }
@@ -5205,7 +5352,7 @@ export function createBlueprintTools(
               : undefined;
             if (reconciliation !== undefined) {
               const { geometry, completion: { canComplete, counts, limits, matchedKeys, intactSubstitutedKeys, repair } } = reconciliation;
-              const progress = reconciliationProgress(existing, reconciliation, lifecycle.updatedAt);
+              const progress = reconciliationProgress(existing, reconciliation, lifecycle.updatedAt, equivalentPlaceWithByTarget);
               if (!canComplete) {
                 const reopened = existing.status === "completed";
                 await persistProgress(existing, {
@@ -5257,7 +5404,7 @@ export function createBlueprintTools(
               };
               const { intactSolidKeys, ...baselineSummary } = completionBaseline;
               const summary = {
-                operation, blueprint: summarizeBlueprint(completed),
+                operation, blueprint: summarizeBlueprint(completed, acceptedPlaceableMaterials),
                 completionBaseline: { ...baselineSummary, intactSolidCount: intactSolidKeys.length },
               };
               const { counts: reconciledCounts, complete, missing, misplaced, unobserved } = reconciliation.data;
@@ -5305,7 +5452,7 @@ export function createBlueprintTools(
             BLUEPRINT_TOOL_NAMES.plan,
             {
               operation,
-              blueprint: summarizeBlueprint(saved),
+              blueprint: summarizeBlueprint(saved, acceptedPlaceableMaterials),
               ...(operation === "resume" && reconciliation === undefined ? {
                 materialProgress: lastMaterialProgress(updated, equivalentPlaceWithByTarget),
                 lastReconciledAt: updated.progress?.lastReconciledAt,
@@ -5396,7 +5543,7 @@ export function createBlueprintTools(
             {
               operation: "define",
               blueprint: {
-                ...summarizeBlueprint(saved),
+                ...summarizeBlueprint(saved, acceptedPlaceableMaterials),
                 ...(args.shape !== undefined ? { cells: record.cells } : {}),
               },
               reconciliation,
@@ -5541,7 +5688,8 @@ export function aggregatePlacedBlueprintMaterials(
  */
 export function formatActiveBlueprintsTail(
   records: readonly SpatialBlueprintRecord[],
-  summarizedBlueprintIds?: ReadonlySet<string>
+  summarizedBlueprintIds?: ReadonlySet<string>,
+  acceptedSubgradeMaterials?: readonly string[],
 ): string | undefined {
   const visible = records.filter((record) => {
     const status = record.status ?? "planned";
@@ -5656,6 +5804,13 @@ export function formatActiveBlueprintsTail(
       `${record.blueprintId} "${record.title}"${statusBadge} [(${record.bounds.min.x},${record.bounds.min.y},${record.bounds.min.z})..(${record.bounds.max.x},${record.bounds.max.y},${record.bounds.max.z}), ${record.solidCount} solid, ${record.emptyCount} empty${progressBadge}]${occlusionNote}:`
     );
     const materialProgress = record.progress?.materialProgress;
+    const subgradeCount = acceptedSubgradeMaterials !== undefined && acceptedSubgradeMaterials.length > 0
+      ? record.cells.filter(({ role }) => role === "subgrade").length
+      : 0;
+    const subgradeNote = subgradeCount > 0
+      ? `subgrade (${subgradeCount} cells) accepts: ${acceptedSubgradeMaterials!.slice(0, 4).join("/")}`
+      : undefined;
+    let emittedMaterials = false;
     if (materialProgress !== undefined) {
       const materials = Object.keys(materialProgress).sort();
       const shown = materials.slice(0, 6).map((material) => {
@@ -5663,7 +5818,13 @@ export function formatActiveBlueprintsTail(
         return `${material} ${matched}/${total} placed (${remaining} remaining)`;
       });
       if (shown.length < materials.length) shown.push(`+${materials.length - shown.length} more`);
-      if (shown.length > 0) lines.push(`  materials: ${shown.join(", ")}`);
+      if (shown.length > 0) {
+        lines.push(`  materials: ${shown.join(", ")}${subgradeNote === undefined ? "" : ` | ${subgradeNote}`}`);
+        emittedMaterials = true;
+      }
+    }
+    if (!emittedMaterials && subgradeNote !== undefined) {
+      lines.push(`  ${subgradeNote}`);
     }
     if (record.route !== undefined && record.route.phases.length > 0) {
       const chain = record.route.phases
