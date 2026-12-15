@@ -1288,6 +1288,111 @@ describe("SessionService", () => {
     assert.equal(read.mock.calls.filter(call => call.arguments[0].subjectKind === "object").length, 0);
   });
 
+  it("suppresses stale and same-timestamp carryover positions across space transitions while accepting genuine destination poses", async (t) => {
+    const cases = [
+      {
+        label: "same-timestamp carryover at identical coordinates is suppressed until a newer observation",
+        transitionPos: "(-131,72,111)",
+        transitionPosAt: 2000,
+        transitionSpaceAt: 2000,
+        expectedAtTransition: undefined,
+        followUpPos: "(-131,72,111)",
+        followUpPosAt: 2500,
+        expectedAfterFollowUp: [-131, 72, 111] as const,
+      },
+      {
+        label: "older-timestamp carryover position is suppressed until a newer destination pose arrives",
+        transitionPos: undefined,
+        transitionPosAt: undefined,
+        transitionSpaceAt: 2000,
+        expectedAtTransition: undefined,
+        followUpPos: "(-11,34,28)",
+        followUpPosAt: 2100,
+        expectedAfterFollowUp: [-11, 34, 28] as const,
+      },
+      {
+        label: "same-timestamp transition with distinct destination coordinates is accepted immediately",
+        transitionPos: "(-11,34,28)",
+        transitionPosAt: 2000,
+        transitionSpaceAt: 2000,
+        expectedAtTransition: [-11, 34, 28] as const,
+        followUpPos: "(-10,34,28)",
+        followUpPosAt: 2500,
+        expectedAfterFollowUp: [-10, 34, 28] as const,
+      },
+    ] as const;
+
+    for (const row of cases) {
+      await t.test(row.label, async () => {
+        const memory = createInMemoryWorldStore({ providerId: "world:memory" });
+        const world = { worldId: "cross-space", generation: "one", adapterId: "sensor" };
+        const session = { sessionKey: "cross-space-session", world: { ...world, worldKey: "cross-space" } };
+        const scope = { type: "agent", agentId: session.sessionKey } as const;
+        const provider = createWorldModelProvider({ store: memory, trustedSourceIds: ["sensor"] });
+        const self = { kind: "object", objectId: "self", worldId: world.worldId } as const;
+        const baseObs = {
+          kind: "assertion", world, origin: "observed", recordedAt: 1000,
+          source: { kind: "direct_observation", sourceId: "sensor", recordedAt: 1000 }, evidenceRefs: [],
+        } as const;
+        const ledger = createSessionWorldLedger(
+          { openWorldProvider: () => provider },
+          session,
+          { adapterId: world.adapterId, stateSnapshot: { selfSubject: { kind: "object", id: "self" } } },
+          undefined,
+          () => 2000,
+        );
+        try {
+          const initialBatch = {
+            world,
+            observations: [
+              { ...baseObs, observationId: "init-space", subject: self, property: { namespace: "sensor", name: "dimension" },
+                value: { type: "string" as const, value: "space_a" }, observedAt: 1000 },
+              { ...baseObs, observationId: "init-pos", subject: self, property: { namespace: "sensor", name: "position" },
+                value: { type: "string" as const, value: "(-131,72,111)" }, observedAt: 1000 },
+            ],
+          };
+          const initRes = await provider.ingest(initialBatch, { scope });
+          await ledger.observe(initialBatch, initRes);
+          await ledger.refresh();
+          assert.equal(ledger.runtimeFacts().currentSpace, "space_a", row.label);
+          assert.deepEqual(ledger.runtimeFacts().currentPosition, [-131, 72, 111], row.label);
+
+          const transitionBatch = {
+            world,
+            observations: [
+              { ...baseObs, observationId: "next-space", subject: self, property: { namespace: "sensor", name: "dimension" },
+                value: { type: "string" as const, value: "space_b" }, observedAt: row.transitionSpaceAt, recordedAt: row.transitionSpaceAt },
+              ...(row.transitionPos === undefined ? [] : [{
+                ...baseObs, observationId: "next-pos", subject: self, property: { namespace: "sensor", name: "position" },
+                value: { type: "string" as const, value: row.transitionPos }, observedAt: row.transitionPosAt!, recordedAt: row.transitionPosAt!,
+              }]),
+            ],
+          };
+          const transRes = await provider.ingest(transitionBatch, { scope });
+          await ledger.observe(transitionBatch, transRes);
+          await ledger.refresh();
+          assert.equal(ledger.runtimeFacts().currentSpace, "space_b", row.label);
+          assert.deepEqual(ledger.runtimeFacts().currentPosition, row.expectedAtTransition, row.label);
+
+          const followUpBatch = {
+            world,
+            observations: [{
+              ...baseObs, observationId: "follow-pos", subject: self, property: { namespace: "sensor", name: "position" },
+              value: { type: "string" as const, value: row.followUpPos }, observedAt: row.followUpPosAt, recordedAt: row.followUpPosAt,
+            }],
+          };
+          const followRes = await provider.ingest(followUpBatch, { scope });
+          await ledger.observe(followUpBatch, followRes);
+          await ledger.refresh();
+          assert.deepEqual(ledger.runtimeFacts().currentPosition, row.expectedAfterFollowUp, row.label);
+        } finally {
+          await ledger.close();
+          await memory.close?.();
+        }
+      });
+    }
+  });
+
   it("reuses the ledger worker with fresh WAL snapshots and retires it on idle, failure and close", async (t) => {
     const fx = await fixture();
     t.after(() => fx.cleanup());

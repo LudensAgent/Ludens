@@ -2035,8 +2035,10 @@ export function createSpatialResourceProvider(
       const effectiveQueryText =
         coordinateQuery === undefined ? trimmedRequestQuery : coordinateQuery.query;
       let recallSummary: string | undefined;
+      let recallMatched = false;
       const runBroadRecall = async (
         resolved: { readonly label: string; readonly predicate: SpatialRecallPredicate } | null,
+        reportEmpty: boolean,
       ): Promise<void> => {
         if (resolved === null) return;
         checkCancellation(call);
@@ -2060,11 +2062,14 @@ export function createSpatialResourceProvider(
           if (recallResult.completion === "unsupported") return;
           if (recallResult.diagnostics.truncated) factsTruncated = true;
           if (recallResult.recalledRegions !== undefined && recallResult.recalledRegions.length > 0) {
+            recallMatched = true;
             recallSummary = summarizeRecalledRegions(
               recallResult.recalledRegions,
               resolved.label,
               queryReference,
             );
+          } else if (reportEmpty) {
+            recallSummary = `Recalled spatial regions for "${resolved.label}": none in observed spatial memory (0 matching regions).`;
           }
         } catch (error) {
           checkCancellation(call);
@@ -2091,7 +2096,7 @@ export function createSpatialResourceProvider(
           ? resolveConceptRecall(effectiveQueryText, scope.spaceId, recallVocabulary, queryReference)
           : null;
       if (conceptRecall !== null) {
-        await runBroadRecall(conceptRecall);
+        await runBroadRecall(conceptRecall, true);
       }
 
       if (
@@ -2346,11 +2351,11 @@ export function createSpatialResourceProvider(
         }
 
         if (recallSummary === undefined && conceptRecall === null && !matchedQueryAnchors && effectiveQueryText !== undefined) {
-          await runBroadRecall(resolveTagFallbackRecall(effectiveQueryText, queryReference));
+          await runBroadRecall(resolveTagFallbackRecall(effectiveQueryText, queryReference), false);
         }
 
         const entryContent = entry.content;
-        const prioritizedRecall = recallSummary !== undefined;
+        const prioritizedRecall = recallMatched;
         const prioritizeLeads = prioritizedRecall || matchedQueryAnchors;
         const anchorPrefixLength = () => [entryContent, recallSummary, ...beforeAnchors, anchorSummary]
           .filter(section => section !== undefined).join("\n").length;
@@ -2409,7 +2414,7 @@ export function createSpatialResourceProvider(
         }
       } else if (entry !== undefined) {
         if (recallSummary === undefined && conceptRecall === null && effectiveQueryText !== undefined) {
-          await runBroadRecall(resolveTagFallbackRecall(effectiveQueryText, queryReference));
+          await runBroadRecall(resolveTagFallbackRecall(effectiveQueryText, queryReference), false);
         }
         if (recallSummary !== undefined) {
           const combined = `${entry.content}\n${recallSummary}`;

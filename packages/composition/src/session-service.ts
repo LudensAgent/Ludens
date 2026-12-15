@@ -1330,6 +1330,11 @@ function openSessionWorldLedger(
   const partition = worldPartitionFor(world, scope);
   let cached = empty();
   let spaceTransitionAt: number | undefined;
+  let spaceTransitionCarryoverPosition: readonly [number, number, number] | undefined;
+  let lastPositionForSpace: {
+    readonly space: string;
+    readonly position: readonly [number, number, number];
+  } | undefined;
   let offlineSinceMs: number | undefined;
   let loaded = false;
   let refreshAt = -Infinity;
@@ -1350,30 +1355,52 @@ function openSessionWorldLedger(
     offlineSinceMs = boundary;
     cached = empty();
     spaceTransitionAt = undefined;
+    spaceTransitionCarryoverPosition = undefined;
+    lastPositionForSpace = undefined;
     loaded = false;
     refreshAt = -Infinity;
     generation += 1;
   };
   const spaceVerifiedAtOf = (projection: Pick<WorldLedgerProjection, "selfSpace" | "selfSpaceVerifiedAt" | "worldSpace">) =>
     projection.selfSpace !== undefined ? projection.selfSpaceVerifiedAt : projection.worldSpace?.verifiedAt;
+  const sameCarryoverPosition = (
+    a: readonly [number, number, number] | undefined,
+    b: readonly [number, number, number] | undefined,
+  ): boolean =>
+    a !== undefined &&
+    b !== undefined &&
+    Math.abs(a[0] - b[0]) < 1e-3 &&
+    Math.abs(a[1] - b[1]) < 1e-3 &&
+    Math.abs(a[2] - b[2]) < 1e-3;
   const sanitizeCrossSpacePosition = (
     prevSpaceRaw: string | undefined,
+    prevPosition: readonly [number, number, number] | undefined,
     projection: WorldLedgerProjection,
   ): WorldLedgerProjection => {
     const prevSpace = prevSpaceRaw?.trim().toLowerCase();
     const nextSpace = projection.snapshot.currentSpace?.trim().toLowerCase();
     if (prevSpace !== undefined && nextSpace !== undefined && prevSpace !== nextSpace) {
       spaceTransitionAt = spaceVerifiedAtOf(projection) ?? clock();
+      spaceTransitionCarryoverPosition =
+        prevPosition ?? (lastPositionForSpace?.space === prevSpace ? lastPositionForSpace.position : undefined);
     }
-    if (
-      spaceTransitionAt !== undefined &&
-      projection.snapshot.currentPosition !== undefined &&
-      (projection.positionVerifiedAt === undefined || projection.positionVerifiedAt < spaceTransitionAt)
-    ) {
-      return {
-        ...projection,
-        snapshot: { ...projection.snapshot, currentPosition: undefined },
-      };
+    if (spaceTransitionAt !== undefined && projection.snapshot.currentPosition !== undefined) {
+      const posAt = projection.positionVerifiedAt;
+      const staleTimestamp = posAt === undefined || posAt < spaceTransitionAt;
+      const sameTimestampCarryover =
+        posAt === spaceTransitionAt &&
+        sameCarryoverPosition(projection.snapshot.currentPosition, spaceTransitionCarryoverPosition);
+      if (staleTimestamp || sameTimestampCarryover) {
+        return {
+          ...projection,
+          snapshot: { ...projection.snapshot, currentPosition: undefined },
+        };
+      }
+      spaceTransitionAt = undefined;
+      spaceTransitionCarryoverPosition = undefined;
+    }
+    if (nextSpace !== undefined && projection.snapshot.currentPosition !== undefined) {
+      lastPositionForSpace = { space: nextSpace, position: projection.snapshot.currentPosition };
     }
     return projection;
   };
@@ -1495,7 +1522,7 @@ function openSessionWorldLedger(
       };
     }
     const currentSpace = selfSpace ?? worldSpace?.space;
-    return sanitizeCrossSpacePosition(base.snapshot.currentSpace, {
+    return sanitizeCrossSpacePosition(base.snapshot.currentSpace, base.snapshot.currentPosition, {
       ...base,
       selfSpace,
       selfSpaceVerifiedAt,
@@ -1518,8 +1545,9 @@ function openSessionWorldLedger(
       // Merge point observations accepted during the scan before publishing the
       // snapshot. Room transitions and inventory changes cannot be rolled back.
       const prevSpace = cached.snapshot.currentSpace;
+      const prevPosition = cached.snapshot.currentPosition;
       const merged = updates.size === 0 ? result : applyPoints(result, updates.values(), boundary);
-      cached = sanitizeCrossSpacePosition(prevSpace, merged);
+      cached = sanitizeCrossSpacePosition(prevSpace, prevPosition, merged);
       loaded = true;
       observeSpace(cached.snapshot.currentSpace);
     }).finally(() => {
@@ -1601,7 +1629,7 @@ function openSessionWorldLedger(
       if (revision !== observationRevision || boundary !== offlineSinceMs || signal.aborted) return;
       const { currentPosition, currentSpace, worldLedger: { storageComplete: _, ...carried } } = fresh.snapshot;
       const { partialCarriedCounts: _counts, partialCarriedDurability: _wear, ...prior } = cached.snapshot.worldLedger;
-      cached = sanitizeCrossSpacePosition(cached.snapshot.currentSpace, {
+      cached = sanitizeCrossSpacePosition(cached.snapshot.currentSpace, cached.snapshot.currentPosition, {
         ...cached,
         selfSpace: fresh.selfSpace,
         selfSpaceVerifiedAt: fresh.selfSpaceVerifiedAt,
