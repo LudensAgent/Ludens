@@ -903,4 +903,42 @@ test("broad spatial recall surfaces coarse remembered regions ahead of local sli
       assert.equal(observedMaxPartitions, 4096, `${row.label}: broad recall should use summary partition cap`);
     });
   }
+
+  for (const row of [
+    {
+      label: "declared concept recall with zero matching regions reports factual absence",
+      query: "crystal_vein_missing",
+      vocabularyExtra: [
+        {
+          concept: "rare_biome",
+          aliases: ["crystal_vein_missing", "absent_region"],
+          predicate: { includeTags: ["biome:absent_region"], minTagCount: 1 },
+        },
+      ] as readonly SpatialRecallConcept[],
+      expectEmptyRecallLine: true,
+    },
+    {
+      label: "unmatched non-concept tag fallback with zero hits omits empty recall header",
+      query: "nonexistent_tag_xyz",
+      vocabularyExtra: [] as readonly SpatialRecallConcept[],
+      expectEmptyRecallLine: false,
+    },
+  ] as const) {
+    await t.test(row.label, async () => {
+      const providerForCase = createSpatialResourceProvider({
+        provider: createSpatialCognitionProvider({ facts }),
+        facts,
+        scope,
+        resourceScope: { type: "world", worldId: scope.worldId },
+        target: { kind: "metric-window", bounds: { kind: "bounds-3d", frameRef, min: [70, 64, 50], max: [100, 80, 80] } },
+        limits: SPATIAL_DEFAULT_LIMITS,
+        recallVocabulary: [...vocabulary, ...row.vocabularyExtra],
+        maxContentChars: 900,
+      });
+      const res = await providerForCase.query({ query: row.query }, service.createCallContext());
+      const content = res.entries[0]?.content ?? "";
+      const expectedLine = `Recalled spatial regions for "${row.query}": none in observed spatial memory (0 matching regions).`;
+      assert.equal(content.includes(expectedLine), row.expectEmptyRecallLine, `${row.label}:\n${content}`);
+    });
+  }
 });

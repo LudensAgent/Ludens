@@ -3312,6 +3312,89 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
     assert.equal(legacyEnvelope?.bearings[0]?.maxRadiusM, 208);
   });
 
+  it("self-heals isolated cross-space origin outliers while preserving legitimate connected or sparse origins", () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly spaces: Record<string, string[]>;
+      readonly spaceOrigins?: Record<string, readonly [number, number, number]>;
+      readonly visitedPositions?: Record<string, ReadonlyArray<readonly [number, number, number]>>;
+      readonly observePosition: readonly [number, number, number];
+      readonly expectedOrigin: readonly [number, number, number];
+      readonly expectedSectorCount: number;
+      readonly expectPrunedSector?: string;
+    }> = [
+      {
+        label: "polluted cross-space lone origin sector heals to earliest connected cluster sector",
+        spaces: {
+          the_nether: ["-9,9,6", "-1,4,1", "-1,4,2", "0,4,0", "-2,4,1", "-1,4,-5"],
+        },
+        spaceOrigins: { the_nether: [-131, 72, 111] },
+        visitedPositions: { the_nether: [[-107, 38, -197]] },
+        observePosition: [-8, 36, 24],
+        expectedOrigin: [-8, 36, 24],
+        expectedSectorCount: 5,
+        expectPrunedSector: "-9,9,6",
+      },
+      {
+        label: "polluted lone origin prefers exact visited position inside replacement sector and prunes outlier positions",
+        spaces: {
+          the_nether: ["-9,9,6", "-1,4,1", "-1,4,2", "0,4,0"],
+        },
+        spaceOrigins: { the_nether: [-131, 72, 111] },
+        visitedPositions: { the_nether: [[-131, 72, 111], [-11, 34, 28], [-10, 34, 40]] },
+        observePosition: [-10, 34, 40],
+        expectedOrigin: [-11, 34, 28],
+        expectedSectorCount: 3,
+        expectPrunedSector: "-9,9,6",
+      },
+      {
+        label: "connected origin with adjacent neighbor is preserved even with a distant teleported cluster",
+        spaces: {
+          the_nether: ["0,4,0", "1,4,0", "12,4,0", "13,4,0"],
+        },
+        spaceOrigins: { the_nether: [4, 34, 4] },
+        observePosition: [4, 34, 4],
+        expectedOrigin: [4, 34, 4],
+        expectedSectorCount: 4,
+      },
+      {
+        label: "sparse isolated jump sectors without a connected cluster keep original origin",
+        spaces: {
+          the_nether: ["0,4,0", "5,4,0", "-4,4,0"],
+        },
+        spaceOrigins: { the_nether: [2, 34, 2] },
+        observePosition: [2, 34, 2],
+        expectedOrigin: [2, 34, 2],
+        expectedSectorCount: 3,
+      },
+    ];
+
+    const stage = workspace({ workspaceId: "heal-stage", goalKind: "exploration" });
+    for (const row of cases) {
+      const parsed = parseExplorationLedgerFile({
+        formatVersion: 1,
+        updatedAt: 5_000,
+        spaces: row.spaces,
+        ...(row.spaceOrigins ? { spaceOrigins: row.spaceOrigins } : {}),
+        ...(row.visitedPositions ? { visitedPositions: row.visitedPositions } : {}),
+      });
+      const tracker = createGoalProgressTracker({ sessionKey: `heal-${row.label}`, ...parsed });
+      tracker.observeWorld({ workspace: stage, currentSpace: "the_nether", currentPosition: row.observePosition, at: 6_000 });
+      const envelope = tracker.runtimeFacts(6_000)?.spaceFrontierEnvelope;
+      const exported = tracker.exportExplorationLedger(6_000);
+      assert.deepEqual(exported.spaceOrigins?.the_nether, row.expectedOrigin, row.label);
+      assert.deepEqual(envelope?.origin, row.expectedOrigin, row.label);
+      assert.equal(exported.spaces.the_nether?.length, row.expectedSectorCount, row.label);
+      if (row.expectPrunedSector !== undefined) {
+        assert.ok(!exported.spaces.the_nether?.includes(row.expectPrunedSector), `${row.label}: expected ${row.expectPrunedSector} pruned`);
+        assert.ok(
+          !(exported.visitedPositions?.the_nether ?? []).some(p => p[0] === -131 && p[2] === 111),
+          `${row.label}: expected outlier visitedPosition pruned`,
+        );
+      }
+    }
+  });
+
   it("interpolates intermediate 16m horizontal sectors for walked steps while rejecting high-speed teleports and offline gaps", () => {
     const cases: ReadonlyArray<{
       readonly label: string;

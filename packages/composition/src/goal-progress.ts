@@ -1062,6 +1062,116 @@ type DiscontinuityKind = "offline" | "space_return";
 
 const FRONTIER_OCTANTS = ["-Z", "+X/-Z", "+X", "+X/+Z", "+Z", "-X/+Z", "-X", "-X/-Z"] as const;
 const MIN_FRONTIER_OCTANT_RADIUS_M = 16;
+const ORIGIN_OUTLIER_MIN_HORIZONTAL_SECTORS = 3;
+const ORIGIN_OUTLIER_NEIGHBOR_CHEBYSHEV = 2;
+
+function parseHorizontalSector(key: string): readonly [number, number] | undefined {
+  const comma = key.indexOf(",");
+  if (comma <= 0) return undefined;
+  const sx = Number(key.slice(0, comma));
+  const sz = Number(key.slice(comma + 1));
+  return Number.isFinite(sx) && Number.isFinite(sz) ? [sx, sz] : undefined;
+}
+
+/**
+ * Self-heals a space whose recorded origin sits in a lone isolated horizontal
+ * sector (zero other visited horizontal sectors within Chebyshev distance 2)
+ * while the remaining sectors contain a connected explored cluster — the exact
+ * signature of a single-sample cross-space coordinate leak during transition.
+ */
+function healIsolatedSpaceOrigin(
+  origin: Position | undefined,
+  visitedSectors: Set<string> | undefined,
+  horizontalSectors: Set<string> | undefined,
+  visitedPositions: Map<string, Position> | undefined,
+): Position | undefined {
+  if (
+    origin === undefined ||
+    horizontalSectors === undefined ||
+    horizontalSectors.size < ORIGIN_OUTLIER_MIN_HORIZONTAL_SECTORS
+  ) {
+    return undefined;
+  }
+  const oxs = Math.floor(origin[0] / 16);
+  const ozs = Math.floor(origin[2] / 16);
+  const originHorizKey = `${oxs},${ozs}`;
+  const others: Array<{ readonly key: string; readonly sx: number; readonly sz: number }> = [];
+  for (const key of horizontalSectors) {
+    if (key === originHorizKey) continue;
+    const coords = parseHorizontalSector(key);
+    if (coords === undefined) continue;
+    if (Math.max(Math.abs(coords[0] - oxs), Math.abs(coords[1] - ozs)) <= ORIGIN_OUTLIER_NEIGHBOR_CHEBYSHEV) {
+      return undefined;
+    }
+    others.push({ key, sx: coords[0], sz: coords[1] });
+  }
+  if (others.length < 2) return undefined;
+  const otherKeys = new Set(others.map(entry => entry.key));
+  const clusteredKeys = new Set<string>();
+  for (const { key, sx, sz } of others) {
+    let hasNeighbor = false;
+    for (let dx = -ORIGIN_OUTLIER_NEIGHBOR_CHEBYSHEV; dx <= ORIGIN_OUTLIER_NEIGHBOR_CHEBYSHEV && !hasNeighbor; dx += 1) {
+      for (let dz = -ORIGIN_OUTLIER_NEIGHBOR_CHEBYSHEV; dz <= ORIGIN_OUTLIER_NEIGHBOR_CHEBYSHEV; dz += 1) {
+        if (dx === 0 && dz === 0) continue;
+        if (otherKeys.has(`${sx + dx},${sz + dz}`)) {
+          hasNeighbor = true;
+          break;
+        }
+      }
+    }
+    if (hasNeighbor) clusteredKeys.add(key);
+  }
+  if (clusteredKeys.size === 0) return undefined;
+  let replacementSector: string | undefined;
+  let replacementHorizKey: string | undefined;
+  if (visitedSectors !== undefined) {
+    for (const sector of visitedSectors) {
+      const horizKey = horizontalSectorFromKey(sector);
+      if (clusteredKeys.has(horizKey)) {
+        replacementSector = sector;
+        replacementHorizKey = horizKey;
+        break;
+      }
+    }
+  }
+  let replacementOrigin: Position | undefined;
+  if (replacementHorizKey !== undefined && visitedPositions !== undefined) {
+    for (const pos of visitedPositions.values()) {
+      if (`${Math.floor(pos[0] / 16)},${Math.floor(pos[2] / 16)}` === replacementHorizKey) {
+        replacementOrigin = [Math.floor(pos[0]), Math.floor(pos[1]), Math.floor(pos[2])];
+        break;
+      }
+    }
+  }
+  if (replacementOrigin === undefined && replacementSector !== undefined) {
+    replacementOrigin = parseSectorCenter(replacementSector);
+  }
+  if (replacementOrigin === undefined && visitedPositions !== undefined) {
+    for (const pos of visitedPositions.values()) {
+      if (clusteredKeys.has(`${Math.floor(pos[0] / 16)},${Math.floor(pos[2] / 16)}`)) {
+        replacementOrigin = [Math.floor(pos[0]), Math.floor(pos[1]), Math.floor(pos[2])];
+        break;
+      }
+    }
+  }
+  if (replacementOrigin === undefined) return undefined;
+  horizontalSectors.delete(originHorizKey);
+  if (visitedSectors !== undefined) {
+    for (const sector of [...visitedSectors]) {
+      if (horizontalSectorFromKey(sector) === originHorizKey) {
+        visitedSectors.delete(sector);
+      }
+    }
+  }
+  if (visitedPositions !== undefined) {
+    for (const [key, pos] of [...visitedPositions]) {
+      if (`${Math.floor(pos[0] / 16)},${Math.floor(pos[2] / 16)}` === originHorizKey) {
+        visitedPositions.delete(key);
+      }
+    }
+  }
+  return replacementOrigin;
+}
 
 function parseSectorCenter(sector: string): Position | undefined {
   const parts = sector.split(",");
@@ -1867,6 +1977,22 @@ export function createGoalProgressTracker(
     if (fallback !== undefined) {
       setBoundedRecent(spaceOriginBySpace, spaceKey, fallback, MAX_TRACKED_SPACES);
     }
+  }
+  const reconcileIsolatedSpaceOrigin = (spaceKey: string): void => {
+    const healed = healIsolatedSpaceOrigin(
+      spaceOriginBySpace.get(spaceKey),
+      visitedSectorsBySpace.get(spaceKey),
+      visitedHorizontalSectorsBySpace.get(spaceKey),
+      recentVisitedPositionsBySpace.get(spaceKey),
+    );
+    if (healed !== undefined) {
+      setBoundedRecent(spaceOriginBySpace, spaceKey, healed, MAX_TRACKED_SPACES);
+      visitedDirty = true;
+      stageStateDirty = true;
+    }
+  };
+  for (const spaceKey of [...spaceOriginBySpace.keys()]) {
+    reconcileIsolatedSpaceOrigin(spaceKey);
   }
   for (const [space, entry] of Object.entries(options.initialSpaceStagnation ?? {})) {
     const key = space.trim().toLowerCase();
@@ -3153,6 +3279,7 @@ export function createGoalProgressTracker(
       let spaceFrontierStagnation: WorkspaceRuntimeFacts["spaceFrontierStagnation"];
       let spaceFrontierEnvelope: WorkspaceRuntimeFacts["spaceFrontierEnvelope"];
       if (activeSpaceKey) {
+        reconcileIsolatedSpaceOrigin(activeSpaceKey);
         const prior = spaceStagnation.get(activeSpaceKey);
         const current = visitWorkspaceId !== null && effectiveHorizon !== "project" ? routesBySpace.get(activeSpaceKey) : undefined;
         const knownRoute = current && qualifiesKnownRoute(current) ? current : undefined;
