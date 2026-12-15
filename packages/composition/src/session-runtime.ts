@@ -630,8 +630,9 @@ const MAX_TRACKED_EXECUTIONS = 64;
 const MAX_RECENT_SUBSTANTIVE_RUNS = 3;
 const RUN_HANDOFF_NOTE_CHARS = 140;
 const RUN_HANDOFF_SIGNAL_CHARS = 550;
-// The execution tool renders the first 500 characters of the snapshot summary.
-const TRIAL_SUMMARY_CHARS = 500;
+// Keep terminal summary enrichment inside the execution tool (2000) and
+// notice bridge (2000, minus headline and result hint) inline budgets.
+const TERMINAL_SUMMARY_CHARS = 1_600;
 
 function skillRefIdentityKey(ref: SkillRef): string {
   return `${ref.namespace}/${ref.skillId}@${ref.version}#${ref.contentHash}`;
@@ -3262,10 +3263,10 @@ export async function createSessionRuntime(
       if (typeof distance === "number" && Number.isFinite(distance) && distance >= 0.5 && !/\btravelled(?:Distance)?\s*=/i.test(detail)) {
         parts.push(`travelled=${Math.round(distance)}m`);
       }
-      if (!parts.length && !hints.length && summary.length <= TRIAL_SUMMARY_CHARS) return summary;
+      if (!parts.length && !hints.length && summary.length <= TERMINAL_SUMMARY_CHARS) return summary;
       // Keep a bracketed measurement suffix intact when replay adds a trial hint.
       const prior = /\s*\[((?:elapsed|travelled(?:Distance)?)\s*=[^\]\r\n]+)\]$/i.exec(detail);
-      if (prior && [prior[1], ...parts].join(", ").length + 3 + (hints.at(-1)?.length ?? 0) <= TRIAL_SUMMARY_CHARS) {
+      if (prior && [prior[1], ...parts].join(", ").length + 3 + (hints.at(-1)?.length ?? 0) <= TERMINAL_SUMMARY_CHARS) {
         parts.unshift(prior[1]);
         detail = detail.slice(0, prior.index);
       }
@@ -3276,22 +3277,22 @@ export async function createSessionRuntime(
         });
       const terminalSuffix = () => {
         const telemetry = parts.length ? `[${parts.join(", ")}]` : "";
-        const hint = hints.find(text => text.length + (telemetry ? telemetry.length + 1 : 0) <= TRIAL_SUMMARY_CHARS);
+        const hint = hints.find(text => text.length + (telemetry ? telemetry.length + 1 : 0) <= TERMINAL_SUMMARY_CHARS);
         return [telemetry, hint].filter(Boolean).join(" ");
       };
       let suffix = terminalSuffix();
-      let available = TRIAL_SUMMARY_CHARS - suffix.length - Number(Boolean(suffix));
+      let available = TERMINAL_SUMMARY_CHARS - suffix.length - Number(Boolean(suffix));
       if (detail.length <= available) return [detail, suffix].filter(Boolean).join(" ");
 
       // Reserve clipped tokens from right to left as each one shortens the detail budget.
       for (const { start, token } of existing.sort((a, b) => b.start - a.start)) {
         if (start + token.length <= available - 1) break;
         const telemetryLength = [token, ...parts].join(", ").length + 2;
-        if (telemetryLength + (hints.length ? hints.at(-1)!.length + 1 : 0) > TRIAL_SUMMARY_CHARS) continue;
+        if (telemetryLength + (hints.length ? hints.at(-1)!.length + 1 : 0) > TERMINAL_SUMMARY_CHARS) continue;
         parts.unshift(token);
         detail = detail.slice(0, start);
         suffix = terminalSuffix();
-        available = TRIAL_SUMMARY_CHARS - suffix.length - 1;
+        available = TERMINAL_SUMMARY_CHARS - suffix.length - 1;
       }
       const prefix = available > 0 ? `${detail.slice(0, available - 1).trimEnd()}…` : "";
       return [prefix, suffix].filter(Boolean).join(" ");
