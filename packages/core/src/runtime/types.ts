@@ -239,6 +239,9 @@ export interface MindRuntimeContextStateWorkspaceOptions {
    * strategic-boundary escalation to `deliberate` is not bypassed in-turn.
    */
   deferSameRunStageCreate?: import("@ludensagent/core/context-state/workspace-tools.ts").WorkspaceToolsOptions["deferSameRunStageCreate"];
+  hasPendingStageBoundary?: import("@ludensagent/core/context-state/workspace-tools.ts").WorkspaceToolsOptions["hasPendingStageBoundary"];
+  deferFastUnfinishedStageClose?: import("@ludensagent/core/context-state/workspace-tools.ts").WorkspaceToolsOptions["deferFastUnfinishedStageClose"];
+  onFastStageBoundaryDeferred?: import("@ludensagent/core/context-state/workspace-tools.ts").WorkspaceToolsOptions["onFastStageBoundaryDeferred"];
 }
 
 /**

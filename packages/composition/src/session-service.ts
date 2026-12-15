@@ -794,11 +794,17 @@ function isStrategicPlanningTrigger(trigger: MindTrigger | undefined): boolean {
     case "execution_failed":
       return true;
     case "game_event":
-      return trigger.event === "execution_completed";
+      return (
+        trigger.event === "execution_completed" ||
+        trigger.event === "execution_failed" ||
+        trigger.event === "execution_important_event" ||
+        trigger.event === "ludens.learning.opportunity"
+      );
     case "scheduled":
       return (
         (trigger.reason === "idle_heartbeat" ||
-          trigger.reason === "continuation_result") &&
+          trigger.reason === "continuation_result" ||
+          trigger.reason === "agent_wakeup") &&
         trigger.mode === undefined
       );
     default:
@@ -3046,7 +3052,7 @@ export function createSessionService(
       const readWorkspaceRuntimeFacts = () => {
         const now = clock();
         const offline = offlineIntervalsRef.current;
-        return { ...goalProgress.runtimeFacts(now, offline, pausedIntervalsRef.current), ...worldLedger.runtimeFacts(latestOfflineBoundary(offline)),
+        return { now, ...goalProgress.runtimeFacts(now, offline, pausedIntervalsRef.current), ...worldLedger.runtimeFacts(latestOfflineBoundary(offline)),
           ...(facts.resourceMetrics && { resourceMetrics: facts.resourceMetrics }),
           ...(affectController && { affectSummary: affectController.readOverviewSummary(now, offline, pausedIntervalsRef.current) }),
           ...(isMacroRetrospectiveRunActive() && { isMacroRetrospective: true }) };
@@ -3297,6 +3303,17 @@ export function createSessionService(
               ? {}
               : { resourceMetrics: facts.resourceMetrics }),
             deferSameRunStageCreate: () => hazardTracker.isSafeForReview(clock()),
+            hasPendingStageBoundary: () =>
+              stageReviewEscalation.pending ||
+              (handle?.hasPendingClosedStageBoundary?.() ?? false),
+            deferFastUnfinishedStageClose: () => hazardTracker.isSafeForReview(clock()),
+            onFastStageBoundaryDeferred: (_context, kind, workspaceId) => {
+              if (kind === "close") {
+                stageReviewEscalation.pending = true;
+              } else {
+                handle?.armClosedStageBoundary?.(workspaceId ?? "stage-boundary");
+              }
+            },
           },
           // Bound large tool results into projected artifacts. Without this
           // option the runtime leaves every result inline, and one orientation
@@ -3445,6 +3462,7 @@ export function createSessionService(
                   return "runtime escalation: pending stage review";
                 }
                 if (handle?.consumeClosedStageBoundary?.() !== undefined) {
+                  goalProgress.consumePlanningEscalation();
                   return "runtime escalation: stage boundary planning";
                 }
                 return undefined;

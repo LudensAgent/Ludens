@@ -635,3 +635,241 @@ test("same-Run stage create after closing a stage in fast mode is deferred so ne
     }
   }
 });
+
+test("fast mode defers unfinished stage close and cross-Run stage create until deliberate planning", async () => {
+  type CloseCase = {
+    readonly label: string;
+    readonly mode: "fast" | "deliberate";
+    readonly deferPolicy: boolean;
+    readonly closeVia: "close" | "update";
+    readonly checklist: readonly string[];
+    readonly checklistOps?: readonly Record<string, unknown>[];
+    readonly revisionReason?: string;
+    readonly switchKind?: string;
+    readonly expectStatus: "completed" | "failed";
+    readonly expectDeferredHook: boolean;
+  };
+  const closeCases: readonly CloseCase[] = [
+    {
+      label: "fast mode defers close when checklist still has active/pending items",
+      mode: "fast",
+      deferPolicy: true,
+      closeVia: "close",
+      checklist: ["Step 1", "Step 2"],
+      expectStatus: "failed",
+      expectDeferredHook: true,
+    },
+    {
+      label: "fast mode defers update lifecycle:closed when checklist is unfinished",
+      mode: "fast",
+      deferPolicy: true,
+      closeVia: "update",
+      checklist: ["Step 1"],
+      expectStatus: "failed",
+      expectDeferredHook: true,
+    },
+    {
+      label: "fast mode defers close when checklistOps drops open item instead of completing it",
+      mode: "fast",
+      deferPolicy: true,
+      closeVia: "close",
+      checklist: ["Step 1"],
+      checklistOps: [{ op: "drop", id: "chk_1", note: "Skip" }],
+      revisionReason: "Dropping step",
+      expectStatus: "failed",
+      expectDeferredHook: true,
+    },
+    {
+      label: "fast mode defers close when checklistOps marks item blocked",
+      mode: "fast",
+      deferPolicy: true,
+      closeVia: "close",
+      checklist: ["Step 1"],
+      checklistOps: [{ op: "mark_blocked", id: "chk_1", note: "Blocked" }],
+      expectStatus: "failed",
+      expectDeferredHook: true,
+    },
+    {
+      label: "fast mode allows close when checklistOps marks all items done",
+      mode: "fast",
+      deferPolicy: true,
+      closeVia: "close",
+      checklist: ["Step 1"],
+      checklistOps: [{ op: "mark_done", id: "chk_1", evidence: "Verified" }],
+      expectStatus: "completed",
+      expectDeferredHook: false,
+    },
+    {
+      label: "fast mode allows close when stage has no checklist",
+      mode: "fast",
+      deferPolicy: true,
+      closeVia: "close",
+      checklist: [],
+      expectStatus: "completed",
+      expectDeferredHook: false,
+    },
+    {
+      label: "deliberate mode allows closing unfinished stage directly",
+      mode: "deliberate",
+      deferPolicy: true,
+      closeVia: "close",
+      checklist: ["Step 1", "Step 2"],
+      expectStatus: "completed",
+      expectDeferredHook: false,
+    },
+    {
+      label: "emergency (deferPolicy=false) allows fast close of unfinished stage",
+      mode: "fast",
+      deferPolicy: false,
+      closeVia: "close",
+      checklist: ["Step 1"],
+      expectStatus: "completed",
+      expectDeferredHook: false,
+    },
+    {
+      label: "survival_urgent switchKind allows fast close of unfinished stage",
+      mode: "fast",
+      deferPolicy: true,
+      closeVia: "close",
+      checklist: ["Step 1"],
+      switchKind: "survival_urgent",
+      expectStatus: "completed",
+      expectDeferredHook: false,
+    },
+  ];
+
+  for (const c of closeCases) {
+    const { store, limits } = createTestStore();
+    const deferred: Array<{ kind: "close" | "create"; workspaceId?: string }> = [];
+    let currentMode: "fast" | "deliberate" = c.mode;
+    const [tool] = createWorkspaceTools({
+      store,
+      limits,
+      currentFacts: () => ({ reasoningMode: currentMode }),
+      deferSameRunStageCreate: () => c.deferPolicy,
+      deferFastUnfinishedStageClose: () => c.deferPolicy,
+      onFastStageBoundaryDeferred: (_ctx, kind, workspaceId) => {
+        deferred.push({ kind, workspaceId });
+      },
+    });
+    const stage = await store.create({
+      sessionId: SESSION,
+      horizon: "stage",
+      checklist: [...c.checklist],
+    });
+    const closeArgs =
+      c.closeVia === "close"
+        ? {
+            operation: "close",
+            workspaceId: stage.workspaceId,
+            expectedRevision: stage.revision,
+            summary: "Closing",
+            ...(c.checklistOps === undefined ? {} : { checklistOps: c.checklistOps }),
+            ...(c.revisionReason === undefined ? {} : { revisionReason: c.revisionReason }),
+            ...(c.switchKind === undefined ? {} : { switchKind: c.switchKind }),
+          }
+        : {
+            operation: "update",
+            workspaceId: stage.workspaceId,
+            expectedRevision: stage.revision,
+            lifecycle: "closed",
+            ...(c.checklistOps === undefined ? {} : { checklistOps: c.checklistOps }),
+            ...(c.revisionReason === undefined ? {} : { revisionReason: c.revisionReason }),
+            ...(c.switchKind === undefined ? {} : { switchKind: c.switchKind }),
+          };
+    const res = await tool.handler(closeArgs, {
+      ...testContext(),
+      sessionId: SESSION,
+      runId: "run_1",
+      toolCallId: "close_call",
+    });
+    assert.equal(res.status, c.expectStatus, `${c.label}: status (${res.content})`);
+    assert.equal(deferred.length, c.expectDeferredHook ? 1 : 0, `${c.label}: deferred hook count`);
+    if (c.expectStatus === "failed") {
+      assert.equal(deferred[0]?.kind, "close", `${c.label}: deferred kind`);
+      assert.equal(deferred[0]?.workspaceId, stage.workspaceId, `${c.label}: deferred workspaceId`);
+      assert.equal((await store.get(SESSION, stage.workspaceId))?.lifecycle, "open", `${c.label}: remains open`);
+      // Retry within same fast Run stays blocked; a later fast Run avoids deadlock if deliberate is suppressed.
+      const sameRunRetry = await tool.handler(closeArgs, {
+        ...testContext(),
+        sessionId: SESSION,
+        runId: "run_1",
+        toolCallId: "close_retry_same_run",
+      });
+      assert.equal(sameRunRetry.status, "failed", `${c.label}: same-run retry remains deferred`);
+      const nextFastRun = await tool.handler(closeArgs, {
+        ...testContext(),
+        sessionId: SESSION,
+        runId: "run_2",
+        toolCallId: "close_next_fast_run",
+      });
+      assert.equal(nextFastRun.status, "completed", `${c.label}: later fast Run avoids deadlock`);
+    }
+  }
+
+  // Cross-Run fast stage create is blocked while hasPendingStageBoundary is true,
+  // or when no active stage exists under an open project, and clears once deliberate runs.
+  const { store, limits } = createTestStore();
+  let mode: "fast" | "deliberate" = "fast";
+  let pendingBoundary = true;
+  const deferredKinds: string[] = [];
+  const [tool] = createWorkspaceTools({
+    store,
+    limits,
+    currentFacts: () => ({ reasoningMode: mode }),
+    deferSameRunStageCreate: () => true,
+    hasPendingStageBoundary: () => pendingBoundary,
+    onFastStageBoundaryDeferred: (_ctx, kind) => {
+      deferredKinds.push(kind);
+    },
+  });
+  const project = await store.create({
+    sessionId: SESSION,
+    horizon: "project",
+    goal: "Long-term objective",
+    select: false,
+  });
+
+  // Case A: pending boundary blocks cross-Run fast create on run_2.
+  const blockedPending = await tool.handler(
+    { operation: "create", horizon: "stage", parentWorkspaceId: project.workspaceId, goal: "Rushed stage" },
+    { ...testContext(), sessionId: SESSION, runId: "run_2", toolCallId: "c1" },
+  );
+  assert.equal(blockedPending.status, "failed", "pending boundary blocks cross-Run fast create");
+  assert.deepEqual(deferredKinds, ["create"]);
+
+  // Deliberate resets deferral state and succeeds cleanly.
+  mode = "deliberate";
+  pendingBoundary = false;
+  const delibCreate = await tool.handler(
+    { operation: "create", horizon: "stage", parentWorkspaceId: project.workspaceId, goal: "Deliberate stage" },
+    { ...testContext(), sessionId: SESSION, runId: "run_3", toolCallId: "c2" },
+  );
+  assert.equal(delibCreate.status, "completed", "deliberate create succeeds");
+  const created = JSON.parse(delibCreate.content) as { workspaceId: string; revision: number };
+  await store.setLifecycle({
+    sessionId: SESSION,
+    workspaceId: created.workspaceId,
+    expectedRevision: created.revision,
+    operationId: "close-delib",
+    lifecycle: "closed",
+  });
+
+  // Case B: no active stage + open project + pendingBoundary=false still defers ONCE in fast mode.
+  mode = "fast";
+  pendingBoundary = false;
+  const blockedNoStage = await tool.handler(
+    { operation: "create", horizon: "stage", parentWorkspaceId: project.workspaceId, goal: "Stale agenda stage" },
+    { ...testContext(), sessionId: SESSION, runId: "run_4", toolCallId: "c3" },
+  );
+  assert.equal(blockedNoStage.status, "failed", "fast create with no active stage under open project defers once");
+  assert.match(blockedNoStage.content, /deliberate/i);
+  assert.deepEqual(deferredKinds, ["create", "create"]);
+
+  // Anti-deadlock: if deliberate cannot run on run_5, run_5 can proceed.
+  const fallbackFast = await tool.handler(
+    { operation: "create", horizon: "stage", parentWorkspaceId: project.workspaceId, goal: "Fallback stage" },
+    { ...testContext(), sessionId: SESSION, runId: "run_5", toolCallId: "c4" },
+  );
+  assert.equal(fallbackFast.status, "completed", "subsequent fast run after prior deferral avoids deadlock");
+});

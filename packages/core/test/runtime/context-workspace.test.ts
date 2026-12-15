@@ -631,6 +631,27 @@ test("rejects invalid workspace configuration", async (t) => {
         workspace: { deferSameRunStageCreate: true },
       },
     },
+    {
+      label: "workspace hasPendingStageBoundary must be a function",
+      contextState: {
+        enabled: true,
+        workspace: { hasPendingStageBoundary: true },
+      },
+    },
+    {
+      label: "workspace deferFastUnfinishedStageClose must be a function",
+      contextState: {
+        enabled: true,
+        workspace: { deferFastUnfinishedStageClose: true },
+      },
+    },
+    {
+      label: "workspace onFastStageBoundaryDeferred must be a function",
+      contextState: {
+        enabled: true,
+        workspace: { onFastStageBoundaryDeferred: true },
+      },
+    },
   ];
   for (const item of cases) {
     assert.throws(

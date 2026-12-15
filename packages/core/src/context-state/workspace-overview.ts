@@ -301,6 +301,8 @@ export interface WorkspaceRuntimeFacts {
   readonly openAgendas?: readonly AgendaItemSummary[];
   readonly maxOpenAgendas?: number;
   readonly openAgendaCount?: number;
+  /** Current wall-clock timestamp (ms) used to format factual ages (e.g. stale open agendas). */
+  readonly now?: number;
   /** Observed carried quantities from the adapter's inventory field. */
   readonly assetCounts?: ReadonlyMap<string, number>;
   /** Lower bounds from a partial inventory. Omitted stacks do not establish absence. */
@@ -1009,7 +1011,8 @@ function continuityBody(
   limits: WorkingContextLimits,
   runtimeFacts?: WorkspaceRuntimeFacts,
   compactContinuity = false,
-  compactAgenda = compactContinuity
+  compactAgenda = compactContinuity,
+  includeAgendaAge = false
 ) {
   const suspended: string[] = [];
   const agenda: string[] = [];
@@ -1052,10 +1055,15 @@ function continuityBody(
       agenda.push(`Next-stage agenda: ${occupancy} open (query context__agenda when choosing the next stage).`);
     } else {
       agenda.push(`Next-stage agenda (open ${occupancy}):`);
+      const now = includeAgendaAge ? runtimeFacts.now : undefined;
       for (const item of [...agendas].sort((a, b) => Number(b.horizon === "soon") - Number(a.horizon === "soon")).slice(0, 6)) {
         const text = truncateOverviewText(item.text.replace(/\s+/g, " "), 100);
         const note = item.note ? ` (note: ${truncateOverviewText(item.note.replace(/\s+/g, " "), 60)})` : "";
-        agenda.push(`- ${item.id} [${item.kind}, ${item.horizon}]: ${text}${note}`);
+        const ageMs = now !== undefined && item.updatedAt !== undefined ? now - item.updatedAt : undefined;
+        const ageTag = ageMs !== undefined && ageMs >= 15 * 60_000
+          ? `, age ${ageMs >= 24 * 60 * 60_000 ? `${Math.floor(ageMs / (24 * 60 * 60_000))}d` : ageMs >= 60 * 60_000 ? `${Math.floor(ageMs / (60 * 60_000))}h` : `${Math.floor(ageMs / 60_000)}m`}`
+          : "";
+        agenda.push(`- ${item.id} [${item.kind}, ${item.horizon}${ageTag}]: ${text}${note}`);
       }
     }
   }
@@ -2367,7 +2375,11 @@ function workingContextLines(
   // Split layout anchors the agenda (without its live-bound compaction) in the cached body; suspended
   // stages keep their existing placement so the cached body does not depend on the live run counter.
   const continuity = continuityBody(
-    limits, runtimeFacts, compactContinuity, layout === "split" ? false : compactContinuity
+    limits,
+    runtimeFacts,
+    compactContinuity,
+    layout === "split" ? false : compactContinuity,
+    runtimeFacts?.isMacroRetrospective === true
   );
   const routeContinuity = (line: string, isAgenda: boolean) => {
     if (layout === "split" && isAgenda) body(line);
@@ -2727,7 +2739,7 @@ export function mergeNoActiveWorkspaceFocus(
   const header = parent &&
     renderProjectHeader(parent, runtimeFacts, false, Math.min(MAX_STRATEGIC_PROJECT_HEADER_CHARS, limits.maxOverviewChars), true);
   const remaining = Math.max(0, limits.maxOverviewChars - (header ? header.budgetChars + 1 : 0));
-  const continuityLines = hasContinuity ? continuityBody(limits, runtimeFacts) : undefined;
+  const continuityLines = hasContinuity ? continuityBody(limits, runtimeFacts, false, false, true) : undefined;
   const continuity = continuityLines &&
     [...continuityLines.suspended, ...continuityLines.agenda].join("\n").slice(0, remaining);
   const body = [header?.bodyText, continuity].filter(Boolean).join("\n");

@@ -61,7 +61,31 @@ export function defaultModeForTrigger(
         source: "event",
       };
     case "game_event":
-      // The adapter's EventHandling suggestion is the fact source here.
+      if (trigger.event === "execution_completed") {
+        return {
+          mode: defaults.execution_completed,
+          reason: "trigger default: execution completed",
+          source: "event",
+        };
+      }
+      if (trigger.event === "execution_failed") {
+        return {
+          mode: defaults.execution_failed,
+          reason: "trigger default: execution failed",
+          source: "event",
+        };
+      }
+      if (
+        trigger.event === "execution_important_event" ||
+        trigger.event === "ludens.learning.opportunity"
+      ) {
+        return {
+          mode: defaults.execution_completed,
+          reason: `trigger default: ${trigger.event}`,
+          source: "event",
+        };
+      }
+      // Adapter-owned game events use the adapter's EventHandling suggestion.
       return undefined;
     case "scheduled":
       if (trigger.reason === "macro_retrospective") {
