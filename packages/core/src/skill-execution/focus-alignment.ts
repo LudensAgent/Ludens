@@ -61,28 +61,42 @@ export function createFocusAlignmentTracker(
       const detourActive = options?.detourActive === true;
       const isAligned = (ref: string | undefined): boolean =>
         ref === activeChecklistItemId || (detourActive && ref === "detour");
+      const isExplicitUnaligned = (ref: string | undefined): boolean =>
+        ref !== undefined && !isAligned(ref);
       const total = refs.length;
-      const unaligned = refs.filter((ref) => !isAligned(ref));
-      const alignedCount = total - unaligned.length;
-      let lastAlignedIndex = -1;
+      const explicitUnaligned = refs.filter(isExplicitUnaligned);
+      if (explicitUnaligned.length === 0) {
+        return undefined;
+      }
+      const omittedCount = refs.filter((ref) => ref === undefined).length;
+      const annotatedCount = total - omittedCount;
+      const alignedCount = annotatedCount - explicitUnaligned.length;
+      let trailingUnalignedStreak = 0;
       for (let i = total - 1; i >= 0; i -= 1) {
-        if (isAligned(refs[i])) {
-          lastAlignedIndex = i;
+        if (!isExplicitUnaligned(refs[i])) {
           break;
         }
+        trailingUnalignedStreak += 1;
       }
-      const trailingUnalignedStreak = total - 1 - lastAlignedIndex;
-      if (trailingUnalignedStreak < streakThreshold && unaligned.length <= alignedCount) {
+      const majorityThreshold = Math.min(streakThreshold, minSamples);
+      const hasUnalignedStreak = trailingUnalignedStreak >= streakThreshold;
+      const hasUnalignedMajority =
+        explicitUnaligned.length >= majorityThreshold &&
+        explicitUnaligned.length > alignedCount;
+      if (!hasUnalignedStreak && !hasUnalignedMajority) {
         return undefined;
       }
 
-      const detourCount = unaligned.filter((ref) => ref === "detour").length;
-      const survivalCount = unaligned.filter((ref) => ref === "survival").length;
-      const omittedCount = unaligned.filter((ref) => ref === undefined).length;
-      const otherRefCount = unaligned.length - detourCount - survivalCount - omittedCount;
+      const detourCount = explicitUnaligned.filter((ref) => ref === "detour").length;
+      const survivalCount = explicitUnaligned.filter((ref) => ref === "survival").length;
+      const otherRefCount = explicitUnaligned.length - detourCount - survivalCount;
       const focusLabel = detourActive
         ? `${activeChecklistItemId} (active detour)`
         : activeChecklistItemId;
+      const requestScope =
+        omittedCount > 0
+          ? `${total} skill requests (${annotatedCount} annotated, ${omittedCount} omitted)`
+          : `${total} skill requests`;
       const detourNote =
         detourCount > 0
           ? " No active workspace detour is declared (setDetour marks intentional bounded side-trips as aligned)."
@@ -93,8 +107,8 @@ export function createFocusAlignmentTracker(
         source: "runtime",
         createdAt,
         summary:
-          `Focus alignment facts for active item ${focusLabel} over the last ${total} skill requests. ` +
-          `${alignedCount}/${total} aligned, ${unaligned.length}/${total} other ` +
+          `Focus alignment facts for active item ${focusLabel} over the last ${requestScope}. ` +
+          `${alignedCount}/${annotatedCount} aligned, ${explicitUnaligned.length}/${annotatedCount} other ` +
           `(detour=${detourCount}, survival=${survivalCount}, other ref=${otherRefCount}, ` +
           `omitted=${omittedCount}, trailing unaligned streak=${trailingUnalignedStreak}).` +
           detourNote,

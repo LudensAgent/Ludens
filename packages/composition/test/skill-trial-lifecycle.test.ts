@@ -930,6 +930,48 @@ it("keeps Idle wait fact visible across failed probes, look actions, and interle
         await handle.runtime.run({ trigger: { type: "user_input", content: "cancel-with-zero" } });
         await handle.runtime.run({ trigger: { type: "user_input", content: "inspect-after-zero-cancel" } });
         assert.doesNotMatch(lastTail(), /Idle wait fact:/, lastTail());
+
+        // 6. Four interleaved short wakeups (each 30s, total 120s < 180s, separated by completed moves)
+        // surface cumulative recentIdleWait in the tool response, keep Idle wait fact visible, and escalate agent_wakeup.
+        now += 16 * 60_000;
+        const readLastWakeupPayload = async (): Promise<Record<string, unknown>> => {
+          const transcript = await input.stores.sessionStorage.read((stores) =>
+            stores.transcript.read(handle.sessionId)
+          );
+          const msg = transcript
+            .filter(({ message }) => message.metadata?.toolName === "session__schedule_wakeup")
+            .at(-1)?.message;
+          assert.ok(msg?.content, "missing schedule_wakeup tool result");
+          return JSON.parse(msg.content) as Record<string, unknown>;
+        };
+        for (let i = 1; i <= 4; i += 1) {
+          nextCall = {
+            id: `w-short-${i}`,
+            name: "session__schedule_wakeup",
+            arguments: { afterSeconds: 30, mode: "fast", note: `short interleaved ${i}` },
+          };
+          await handle.runtime.run({ trigger: { type: "user_input", content: `short-wait-${i}` } });
+          const payload = await readLastWakeupPayload();
+          if (i === 1) {
+            assert.equal(payload.recentIdleWait, undefined, "1st wakeup omits recentIdleWait");
+          } else {
+            assert.deepEqual(payload.recentIdleWait, {
+              windowMinutes: 15,
+              wakeups: i,
+              totalScheduledSeconds: i * 30,
+              consecutiveWakeups: 1,
+            });
+          }
+          now += 30_000;
+          await handle.runtime.run({ trigger: { type: "scheduled", reason: "agent_wakeup", mode: "fast" } });
+          assert.equal(currentMode, i < 4 ? "fast" : "deliberate", `wakeup #${i} mode`);
+          // Interleave a completed non-read-only move after each short wait to reset consecutiveIdleWakeups.
+          nextCall = { id: `act-short-${i}`, name: "skill__execute", arguments: { skill: move.skillId, inputs: { target: "east" } } };
+          await handle.runtime.run({ trigger: { type: "user_input", content: `interleave-move-${i}` } });
+        }
+        await handle.runtime.run({ trigger: { type: "user_input", content: "check-interleaved-short-rolling" } });
+        assert.match(lastTail(), /Idle wait fact: ~2m total scheduled wait across 4 wakeups in the last 15m/, lastTail());
+        assert.match(lastTail(), /Review current state/, lastTail());
       } finally {
         await handle.close();
       }
