@@ -4211,6 +4211,8 @@ describe("createSessionRuntime", () => {
     ["long execution ID", "start", "completed", "compact"],
     ["execution ID exceeds hint budget", "start", "completed", "reference"],
     ["base", "start", "completed", "none"],
+    ["base", "rich summary", "completed", "none"],
+    ["base", "rich notice", "completed", "none"],
     ["base", "long travelled", "completed", "none"],
     ["base", "long measured", "completed", "none"],
     ["base", "subsecond", "completed", "none"],
@@ -4235,10 +4237,10 @@ describe("createSessionRuntime", () => {
       await withRuntime(async (input) => {
         const { registry } = input.stores;
         const base = await registerMoveStep(input.stores);
-        const skillId = root === "long display name" ? "trial_step".repeat(36) : "grid.trial_step";
-        // JSON escaping makes these valid execution IDs exceed the hint budget.
-        const executionIdOverride = root === "long execution ID" ? `exec_${'"'.repeat(195)}`
-          : root === "execution ID exceeds hint budget" ? `exec_${'"'.repeat(240)}` : undefined;
+        const skillId = root === "long display name" ? "trial_step".repeat(150) : "grid.trial_step";
+        // JSON escaping makes these valid execution IDs (<= 256 chars) exceed the hint budget.
+        const executionIdOverride = root === "long execution ID" ? `exec_${"\u0001".repeat(250)}`
+          : root === "execution ID exceeds hint budget" ? "\u0001".repeat(256) : undefined;
         const context = {
           actorId: "agent", source: "test", readableNamespaces: [base.namespace],
           permissions: [
@@ -4299,9 +4301,11 @@ describe("createSessionRuntime", () => {
         const measured = root === "candidate" && (delivery === "start" || delivery === "notice" || delivery === "short wait" ||
           delivery === "measured replay" || delivery === "negative output") && status !== "unknown";
         const alreadyMeasured = root === "base" && delivery === "start";
-        const summary = delivery === "measured replay" ? `${"Observed step. ".repeat(60)}[elapsed=13s, travelled=26m]`
-          : delivery === "long travelled" ? `${"Observed step. ".repeat(60)}travelled=12m)`
-          : delivery === "long measured" ? `${"Observed step. ".repeat(60)}elapsed=5s, travelled=12m.`
+        const richSummary = `spatial.query (coverage the_nether): ${"gap_sector ".repeat(100)}MAP_TAIL_MARKER`;
+        const summary = delivery === "measured replay" ? `${"Observed step. ".repeat(130)}[elapsed=13s, travelled=26m]`
+          : delivery === "long travelled" ? `${"Observed step. ".repeat(130)}travelled=12m)`
+          : delivery === "long measured" ? `${"Observed step. ".repeat(130)}elapsed=5s, travelled=12m.`
+          : delivery === "rich summary" || delivery === "rich notice" ? richSummary
           : alreadyMeasured ? `${evidence} [elapsed=8s, travelledDistance=14m]`
           : expectedHint === "exact" && delivery !== "short wait" ? "Observed step. ".repeat(132) : evidence;
         const events = new EventEmitter<{ lifecycle: [SkillExecutionLifecycleEvent]; wakeup: [] }>();
@@ -4358,7 +4362,7 @@ describe("createSessionRuntime", () => {
                   const alreadyHinted = [evidence, ...Object.values(hintsFor(executionId))].join(" ");
                   return { kind: "accepted", executionId, status, summary: alreadyHinted };
                 }
-                if (delivery === "notice" || delivery === "short wait") {
+                if (delivery === "notice" || delivery === "rich notice" || delivery === "short wait") {
                   materialRefForStatus = materialRef;
                   return { kind: "accepted", executionId, status: "running", summary: "Trial started." };
                 }
@@ -4394,11 +4398,11 @@ describe("createSessionRuntime", () => {
           const readTranscript = () => input.stores.sessionStorage.read((stores) => stores.transcript.read(handle.sessionId));
           const reply = (await readTranscript()).find(({ message }) => message.metadata?.toolName === call.name)?.message;
           let content = reply?.content ?? "";
-          const toolStatus = delivery === "notice" ? "running" : status === "unknown" ? "failed" : status;
+          const toolStatus = delivery === "notice" || delivery === "rich notice" ? "running" : status === "unknown" ? "failed" : status;
           assert.equal(reply?.metadata?.toolResultStatus, toolStatus, content);
           const executionId = reply?.metadata?.externalExecutionId;
           assert.ok(typeof executionId === "string", content);
-          if (delivery === "notice") {
+          if (delivery === "notice" || delivery === "rich notice") {
             assert.doesNotMatch(content, /promote_after_trial/);
             assert.doesNotMatch(content, /elapsed=|travelled=/);
             if (measured) await measure(materialRefForStatus!, executionId);
@@ -4429,6 +4433,10 @@ describe("createSessionRuntime", () => {
             const report = await input.stores.l4.readResult({ executionId, sessionId: handle.sessionId });
             assert.equal(report.status, "completed");
             assert.match(report.content, /"summary":\s*"moved east"/);
+          } else if (delivery === "rich summary" || delivery === "rich notice") {
+            const summaryBody = content.split(" | payload=")[0] ?? content;
+            assert.ok(summaryBody.includes("MAP_TAIL_MARKER"), `expected rich summary intact (>500 chars), got: ${summaryBody}`);
+            assert.ok(!summaryBody.includes("…"), `unexpected 500-char truncation ellipsis in: ${summaryBody}`);
           } else {
             assert.ok(content.includes(status === "unknown" ? "state is unknown" : evidence), content);
           }
@@ -4439,7 +4447,7 @@ describe("createSessionRuntime", () => {
           }
           if (delivery === "long travelled" || delivery === "long measured") {
             const detail = content.slice(content.indexOf(evidence)).split(" Read full report")[0];
-            assert.ok(detail.length <= 500, detail);
+            assert.ok(detail.length <= 1_600, detail);
             assert.match(detail, /\btravelled=12m\b/);
             assert.match(detail, delivery === "long travelled" ? /\belapsed=13s\b/ : /\belapsed=5s\b/);
           }
@@ -4459,10 +4467,10 @@ describe("createSessionRuntime", () => {
           } else {
             const hints = hintsFor(executionId);
             const hint = hints[expectedHint];
-            if (expectedHint !== "exact") assert.ok(hints.exact.length > 500);
-            if (expectedHint === "compact" || expectedHint === "reference") assert.ok(hints.call.length > 500);
-            if (expectedHint === "reference") assert.ok(hints.compact.length > 500);
-            assert.ok(hint.length <= 500);
+            if (expectedHint !== "exact") assert.ok(hints.exact.length > 1_600);
+            if (expectedHint === "compact" || expectedHint === "reference") assert.ok(hints.call.length > 1_600);
+            if (expectedHint === "reference") assert.ok(hints.compact.length > 1_600);
+            assert.ok(hint.length <= 1_600);
             assert.ok(content.includes(hint), content);
             assert.equal(content.match(/promote_after_trial/g)?.length, 1, content);
             assert.match(content, /Read full report with skill__result/);
