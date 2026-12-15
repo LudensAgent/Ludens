@@ -506,6 +506,14 @@ export interface SessionService {
       readonly text: string;
       readonly note?: string;
     }>;
+    readonly durableDepletions?: ReadonlyArray<{
+      readonly resource: string;
+      readonly depletedCount: number;
+      readonly replacedCount: number;
+      readonly unitMaxDurability?: number;
+      readonly itemCount?: number;
+      readonly onlineMinutes: number;
+    }>;
   }>;
   /** Current adapter connection facts for the Driver's heartbeat signal. */
   adapterHealth(sessionKey: string): AdapterHealth | null;
@@ -5354,11 +5362,26 @@ export function createSessionService(
           : orders.filter(
               (order) => order.expiresAt > at && order.triggerCount < order.maxTriggers
             ).length;
-      const exploredEnvelope = session.goalProgress.runtimeFacts(
+      const runtimeFacts = session.goalProgress.runtimeFacts(
         at,
         session.offlineIntervals.current,
         session.pausedIntervals.current,
-      )?.spaceFrontierEnvelope;
+      );
+      const exploredEnvelope = runtimeFacts?.spaceFrontierEnvelope;
+      const rawDurable = runtimeFacts?.durableDepletionFacts ?? [];
+      const durableDepletions = [
+        ...rawDurable.filter((entry) => entry.itemCount === undefined).slice(0, 4),
+        ...rawDurable.filter((entry) => entry.itemCount !== undefined).slice(0, 1),
+      ].map((entry) => ({
+        resource: entry.resource,
+        depletedCount: entry.depletedCount,
+        replacedCount: entry.replacedCount,
+        ...(entry.unitMaxDurability !== undefined && {
+          unitMaxDurability: entry.unitMaxDurability,
+        }),
+        ...(entry.itemCount !== undefined && { itemCount: entry.itemCount }),
+        onlineMinutes: Math.round(entry.onlineWindowMs / 60_000),
+      }));
       const parentProjectSummary =
         parentProject && parentProject.lifecycle === "open"
           ? {
@@ -5374,6 +5397,7 @@ export function createSessionService(
         ...(openLearningOpportunities.length > 0 && { openLearningOpportunities }),
         ...(activeReflexCount !== undefined && { activeReflexCount }),
         ...(exploredEnvelope !== undefined && { exploredEnvelope }),
+        ...(durableDepletions.length > 0 && { durableDepletions }),
         ...(parentProjectSummary !== undefined && { parentProject: parentProjectSummary }),
         ...(stageCurrentMethod !== undefined && { stageCurrentMethod }),
         ...(stageConstraints !== undefined && { stageConstraints }),

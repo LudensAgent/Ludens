@@ -843,6 +843,14 @@ export function createSessionDriver(
                 setbacks: ledger.projectSinceLastMilestone.setbacks,
                 stagesInterruptedBySetback:
                   ledger.projectSinceLastMilestone.stagesInterruptedBySetback,
+                ...(ledger.projectSinceLastMilestone.closedStages !== undefined && {
+                  closedStages: ledger.projectSinceLastMilestone.closedStages,
+                }),
+                ...(ledger.projectSinceLastMilestone.reworkOnlineMs !== undefined && {
+                  reworkMinutes: Math.round(
+                    ledger.projectSinceLastMilestone.reworkOnlineMs / 60_000
+                  ),
+                }),
               };
         let droppedAgendaAlternatives:
           | ReadonlyArray<{
@@ -925,6 +933,16 @@ export function createSessionDriver(
               readonly note?: string;
             }>
           | undefined;
+        let durableDepletions:
+          | ReadonlyArray<{
+              readonly resource: string;
+              readonly depletedCount: number;
+              readonly replacedCount: number;
+              readonly unitMaxDurability?: number;
+              readonly itemCount?: number;
+              readonly onlineMinutes: number;
+            }>
+          | undefined;
         if (options.service.retrospectiveContext !== undefined) {
           try {
             const ctx = await options.service.retrospectiveContext(sessionKey, now);
@@ -932,6 +950,7 @@ export function createSessionDriver(
             openLearningOpportunities = ctx.openLearningOpportunities;
             activeReflexCount = ctx.activeReflexCount;
             exploredEnvelope = ctx.exploredEnvelope;
+            durableDepletions = ctx.durableDepletions;
             stageCurrentMethod = ctx.stageCurrentMethod;
             stageConstraints = ctx.stageConstraints;
             projectConstraints = ctx.projectConstraints;
@@ -1008,6 +1027,9 @@ export function createSessionDriver(
                 bearings: exploredEnvelope.bearings.slice(0, 6),
               },
             }),
+            ...(durableDepletions !== undefined && durableDepletions.length > 0 && {
+              durableDepletions,
+            }),
             ...(droppedAgendaAlternatives !== undefined && droppedAgendaAlternatives.length > 0 && {
               droppedAgendaAlternatives,
             }),
@@ -1022,7 +1044,7 @@ export function createSessionDriver(
             ...(projectAnchors !== undefined && { projectAnchors }),
             ...(projectFindings !== undefined && { projectFindings }),
             ...(openAgendaItems !== undefined && openAgendaItems.length > 0 && { openAgendaItems }),
-            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure, recentStages, and reaffirmsWithoutMilestone vs milestone progress (and stageBudgetOverrunRatio, projectSinceLastMilestone, setbacksBySpace, recentSetbacks, exploredEnvelope, droppedAgendaAlternatives, openLearningOpportunities, stageCurrentMethod, stageConstraints, projectConstraints, projectAnchors, projectFindings, or openAgendaItems when present). Weigh cumulative multi-stage rework and setbacksBySpace against isolated recent tool friction (1-2 failed tries) so you do not discard a viable alternative after two tries and revert to a path that has already accumulated hours of rework or dozens of setbacks. When reworkAndUpkeepMinutes dominates totalOnlineMinutes or setbacksBySpace shows repeated losses before even reaching the target region/space, brief setDetour patches or unexecuted fallback items inside the stalled stage rarely break the loop — consider suspending or closing the stalled stage and opening a dedicated bounded prerequisite stage (with verifiable checklist items for missing protection, supplies, or safe access/respawn infrastructure) before resuming the main stage. Before updating context__workspace or calling reaffirmApproach:true, you may make read-only queries (resource__query for knowledge/spatial, cognitive__analyze) to verify game-mechanic, environment, or resource constraints and compare upfront capability/infrastructure investments against recurring per-stage losses. When stages overrun expectedStages or a search/trip repeatedly completes with empty or zero yield in the same searched area, record a scoped negative finding (searched region/condition and what was absent, without generalizing a small sample to rare/sparse targets globally) via addFindings or memory__record, update currentMethod to an unsearched area or alternative method, and explicitly check whether the blocked sub-goal is truly a hard prerequisite for downstream milestones (or can be reordered/split) and whether exploredEnvelope reach matches the target's spatial scale (or calls for multi-leg checkpointed frontier progression rather than short single-leg round-trips). Explicitly audit persisted state: check whether recorded inferred findings or checklist tactics confused a coincidental background condition or small local/occluded scan with the direct failure mechanism or regional absence, update or clear stale/disproven stageCurrentMethod (context__workspace), retire legacy or overly broad stageConstraints/projectConstraints (removeConstraintIds), disproven or wrong-location projectAnchors (removeAnchorIds), outdated projectFindings (removeFindingIds), superseded or wrong-dimension openAgendaItems (context__agenda drop/done), and any disproven [memory] entries (memory__retire or memory__record supersedes using the doc_... handle in Refs:). Record new hazards or preconditions as factual addFindings rather than self-imposed capability bans. On stage close with promoteToParent:true you can also pass removeAnchorIds/removeFindingIds/removeConstraintIds to clean parent project state atomically. If you have been repeating a multi-step procedure or reactive maneuver across stages, you may also use skill__author to distill it into a reusable multi-step derived Skill or use reflex__design to mount an event-triggered standing response; creating a Skill or reflex is optional. After recording your workspace/agenda/memory cleanup and decision, stop calling tools and reply with a brief text summary to end this review turn so action tools resume immediately on the next turn." +
+            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure, recentStages, and reaffirmsWithoutMilestone vs milestone progress (and stageBudgetOverrunRatio, projectSinceLastMilestone, durableDepletions, setbacksBySpace, recentSetbacks, exploredEnvelope, droppedAgendaAlternatives, openLearningOpportunities, stageCurrentMethod, stageConstraints, projectConstraints, projectAnchors, projectFindings, or openAgendaItems when present). Weigh cumulative multi-stage rework and setbacksBySpace against isolated recent tool friction (1-2 failed tries) so you do not discard a viable alternative after two tries and revert to a path that has already accumulated hours of rework or dozens of setbacks. When durableDepletions shows repeated replacement of the same equipment or tool tier, or when reworkAndUpkeepMinutes / projectSinceLastMilestone.reworkMinutes dominates online time or setbacksBySpace shows repeated losses before reaching the target region/space, compare ongoing low-tier repair/replacement cost against a bounded upfront tier, capability, or infrastructure upgrade (verifying mechanics and requirements via resource__query(source:\"knowledge\")). Brief setDetour patches or unexecuted fallback items inside a stalled stage rarely break the loop — consider suspending the stalled stage, adding an explicit prerequisite milestone via milestoneOps on the parent project, and opening a dedicated bounded prerequisite stage linked via parentMilestoneId (with verifiable checklist items for missing protection, tier upgrades, supplies, or safe access/respawn infrastructure) before resuming the main stage so prerequisite investment is tracked as milestone progress rather than rework. Before updating context__workspace or calling reaffirmApproach:true, you may make read-only queries (resource__query for knowledge/spatial, cognitive__analyze) to verify game-mechanic, environment, or resource constraints and compare upfront capability/infrastructure investments against recurring per-stage losses. When stages overrun expectedStages or a search/trip repeatedly completes with empty or zero yield in the same searched area, record a scoped negative finding (searched region/condition and what was absent, without generalizing a small sample to rare/sparse targets globally) via addFindings or memory__record, update currentMethod to an unsearched area or alternative method, and explicitly check whether the blocked sub-goal is truly a hard prerequisite for downstream milestones (or can be reordered/split) and whether exploredEnvelope reach matches the target's spatial scale (or calls for multi-leg checkpointed frontier progression rather than short single-leg round-trips). Explicitly audit persisted state: check whether recorded inferred findings or checklist tactics confused a coincidental background condition or small local/occluded scan with the direct failure mechanism or regional absence, update or clear stale/disproven stageCurrentMethod (context__workspace), retire legacy or overly broad stageConstraints/projectConstraints (removeConstraintIds), disproven or wrong-location projectAnchors (removeAnchorIds), outdated projectFindings (removeFindingIds), superseded or wrong-dimension openAgendaItems (context__agenda drop/done), and any disproven [memory] entries (memory__retire or memory__record supersedes using the doc_... handle in Refs:). Record new hazards or preconditions as factual addFindings rather than self-imposed capability bans. On stage close with promoteToParent:true you can also pass removeAnchorIds/removeFindingIds/removeConstraintIds to clean parent project state atomically. If you have been repeating a multi-step procedure or reactive maneuver across stages, you may also use skill__author to distill it into a reusable multi-step derived Skill or use reflex__design to mount an event-triggered standing response; creating a Skill or reflex is optional. After recording your workspace/agenda/memory cleanup and decision, stop calling tools and reply with a brief text summary to end this review turn so action tools resume immediately on the next turn." +
               (isStandaloneScope
                 ? " Note: no parent horizon:\"project\" workspace is currently open (reaffirmApproach applies only to a project workspace); update your active stage workspace or open a project workspace if you choose."
                 : ""),

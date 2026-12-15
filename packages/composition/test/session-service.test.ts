@@ -9675,4 +9675,76 @@ describe("Unified non-urgent completion escalation", () => {
     const activeStage = await store.getActive(port.sessionId);
     assert.equal(activeStage?.goal, "Planned stage in deliberate");
   });
+
+  it("retrospectiveContext exposes bounded durableDepletions (up to 4 individual items plus 1 prefix-family rollup)", async (t) => {
+    const fx = await fixture();
+    t.after(() => fx.cleanup());
+    await fx.profiles.create({
+      profileId: "alpha",
+      displayName: "Alpha",
+      persona: "I am careful.",
+      models: {
+        provider: { providerId: "fake" },
+        fast: "fast-model",
+        deliberate: "deliberate-model",
+      },
+      memoryScope: "per_world",
+    });
+    await fx.service.createSession(spec());
+    const sessionDir = join(fx.dataDir, "sessions", "session-1");
+    await mkdir(sessionDir, { recursive: true });
+    const HOUR = 3_600_000;
+    fx.now.value = 10 * HOUR;
+    const now = fx.now.value;
+    const makeChanges = (depletions: number, unitMaxDurability?: number) => {
+      const changes: Array<{ from: number; at: number; delta: number; unitMaxDurability?: number }> = [];
+      for (let i = 0; i < depletions; i++) {
+        const from = now - (depletions - i) * 600_000;
+        const at = from + 300_000;
+        changes.push({ from, at, delta: -1, ...(unitMaxDurability !== undefined && { unitMaxDurability }) });
+        changes.push({ from: at, at: at + 60_000, delta: 1 });
+      }
+      return changes;
+    };
+    await writeFile(
+      join(sessionDir, "visited-sectors.json"),
+      JSON.stringify({
+        formatVersion: 1,
+        updatedAt: now,
+        spaces: {},
+        durableDepletions: [
+          { resource: "tier1_alpha", changes: makeChanges(5, 250) },
+          { resource: "tier1_beta", changes: makeChanges(4, 240) },
+          { resource: "tier1_gamma", changes: makeChanges(3, 180) },
+          { resource: "tier1_delta", changes: makeChanges(2, 160) },
+          { resource: "tier1_epsilon", changes: makeChanges(2, 120) },
+        ],
+      }),
+      "utf8",
+    );
+
+    fx.now.value = now + HOUR;
+    await fx.service.start("session-1");
+    const ctx = await fx.service.retrospectiveContext?.("session-1", fx.now.value);
+    assert.ok(ctx?.durableDepletions, "retrospectiveContext must include durableDepletions");
+    assert.equal(ctx.durableDepletions.length, 5, "4 individual entries + 1 family rollup");
+    const individuals = ctx.durableDepletions.filter((entry) => entry.itemCount === undefined);
+    const families = ctx.durableDepletions.filter((entry) => entry.itemCount !== undefined);
+    assert.deepEqual(
+      individuals.map((entry) => [entry.resource, entry.depletedCount, entry.replacedCount, entry.unitMaxDurability]),
+      [
+        ["tier1_alpha", 5, 5, 250],
+        ["tier1_beta", 4, 4, 240],
+        ["tier1_gamma", 3, 3, 180],
+        ["tier1_delta", 2, 2, 160],
+      ],
+      "caps individual durable depletions at top 4"
+    );
+    assert.deepEqual(
+      families.map((entry) => [entry.resource, entry.depletedCount, entry.replacedCount, entry.itemCount]),
+      [["tier1_*", 16, 16, 5]],
+      "includes prefix-family rollup across all 5 tracked family items"
+    );
+    assert.ok(ctx.durableDepletions.every((entry) => entry.onlineMinutes > 0));
+  });
 });

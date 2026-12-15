@@ -4036,3 +4036,111 @@ test("project anchors stay out of active stages, deprioritize foreign spaces, an
   assert.doesNotMatch(netherAnchorFocus, /anc_17 \[~\d+m/,
     `unscoped anchor must not fabricate a nether distance in a multi-space pool: ${netherAnchorFocus}`);
 });
+
+test("renders cross-approach projectSinceLastMilestone continuity even at zero closed stages and surfaces long-window durable depletion in retrospective focus", () => {
+  const parentProject = workspaceOf({ workspaceId: "ws_proj", horizon: "project", goal: "Long goal" });
+  const stage = workspaceOf({ horizon: "stage", parentWorkspaceId: "ws_proj", goalKind: "exploration" });
+  const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 4_000 };
+
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly fact: ApproachExpenditureLedgerFact;
+    readonly expectedSnippets: readonly string[];
+  }> = [
+    {
+      label: "brand-new approach with 0 closed stages preserves cross-approach cumulative totals",
+      fact: {
+        projectWorkspaceId: "ws_proj",
+        approachId: "app_18",
+        closedStagesWithoutMilestone: 0,
+        stagesSinceLastRetrospective: 0,
+        totalOnlineMs: 120_000,
+        reworkAndUpkeepOnlineMs: 0,
+        totalMovementOnlineMs: 0,
+        totalKnownCommuteM: 0,
+        detourCount: 0,
+        setbackCount: 0,
+        byGoalKind: {},
+        topLosses: [],
+        projectSinceLastMilestone: {
+          onlineMs: 7_200_000,
+          approachSwitches: 4,
+          setbacks: 9,
+          stagesInterruptedBySetback: 5,
+          closedStages: 14,
+          reworkOnlineMs: 3_300_000,
+        },
+      },
+      expectedSnippets: [
+        "- Approach ledger (app_18): 0 closed stages in current approach; since last milestone:",
+        "~120min online",
+        "14 closed stages",
+        "~55min rework/upkeep",
+        "4 approach switches",
+        "9 setbacks",
+      ],
+    },
+    {
+      label: "active approach with closed stages appends cross-approach totals before top losses",
+      fact: {
+        projectWorkspaceId: "ws_proj",
+        approachId: "app_3",
+        closedStagesWithoutMilestone: 2,
+        stagesSinceLastRetrospective: 2,
+        totalOnlineMs: 600_000,
+        reworkAndUpkeepOnlineMs: 180_000,
+        totalMovementOnlineMs: 0,
+        totalKnownCommuteM: 0,
+        detourCount: 0,
+        setbackCount: 1,
+        byGoalKind: {},
+        topLosses: [{ resource: "tool", kind: "durability", totalConsumed: 80, meanPerStage: 40 }],
+        projectSinceLastMilestone: {
+          onlineMs: 3_600_000,
+          approachSwitches: 2,
+          setbacks: 5,
+          stagesInterruptedBySetback: 3,
+          closedStages: 8,
+          reworkOnlineMs: 1_200_000,
+        },
+      },
+      expectedSnippets: [
+        "2 closed stages without milestone progress",
+        "; since last milestone: ~60min online, 8 closed stages, ~20min rework/upkeep, 2 approach switches, 5 setbacks",
+        ", losses: tool -80 dur",
+      ],
+    },
+  ];
+
+  for (const tc of cases) {
+    const view = renderWorkingContextSplit(stage, limits, {
+      parentProject,
+      approachLedgerFact: tc.fact,
+    });
+    const line = view.activeFocus.split("\n").find((row) => row.startsWith("- Approach ledger"));
+    assert.ok(line, `${tc.label}: missing Approach ledger line`);
+    for (const snippet of tc.expectedSnippets) {
+      assert.ok(line.includes(snippet), `${tc.label}: expected "${snippet}" in "${line}"`);
+    }
+    assert.doesNotMatch(line, /\b(?:should|must|recommend|craft|upgrade|instead)\b/i, tc.label);
+  }
+
+  // Long-lived (>=10min) durable depletion stays cached in body on normal turns but surfaces directly
+  // in activeFocus on macro_retrospective turns.
+  const longDepletion = [{ resource: "gear", depletedCount: 6, replacedCount: 6, unitMaxDurability: 200, onlineWindowMs: 3_600_000 }];
+  const gatherStage = workspaceOf({ horizon: "stage", parentWorkspaceId: "ws_proj", goalKind: "gathering" });
+  const normalSplit = renderWorkingContextSplit(gatherStage, limits, {
+    parentProject,
+    durableDepletionFacts: longDepletion,
+  });
+  assert.match(normalSplit.body ?? "", /Durable depletion fact: gear depleted 6x/);
+  assert.doesNotMatch(normalSplit.activeFocus, /Durable depletion fact:/);
+
+  const retroSplit = renderWorkingContextSplit(gatherStage, limits, {
+    parentProject,
+    durableDepletionFacts: longDepletion,
+    isMacroRetrospective: true,
+  });
+  assert.match(retroSplit.activeFocus, /Durable depletion fact: gear depleted 6x \(replaced 6x, unit capacity 200 dur\) over ~60min online\./);
+  assert.doesNotMatch(retroSplit.body ?? "", /Durable depletion fact:/);
+});

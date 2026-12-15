@@ -257,6 +257,8 @@ export interface ApproachExpenditureLedgerFact {
     readonly approachSwitches: number;
     readonly setbacks: number;
     readonly stagesInterruptedBySetback: number;
+    readonly closedStages?: number;
+    readonly reworkOnlineMs?: number;
   };
   /** Times the Agent reaffirmed the current approach within this scope without advancing a parent milestone. */
   readonly reaffirmsWithoutMilestone?: number;
@@ -673,9 +675,35 @@ function projectApproachLedgerLine(
   fact?: ApproachExpenditureLedgerFact,
   expanded = false
 ) {
-  if (fact?.projectWorkspaceId !== projectWorkspaceId || fact.closedStagesWithoutMilestone < 1) return undefined;
+  if (fact?.projectWorkspaceId !== projectWorkspaceId) return undefined;
+  const projectSince = fact.projectSinceLastMilestone;
+  if (fact.closedStagesWithoutMilestone < 1 && projectSince === undefined) return undefined;
   const { closedStagesWithoutMilestone: stages, topLosses } = fact;
   const duration = (ms: number) => ms === 0 ? "0min" : approximateDuration(ms / 1000);
+  const milestoneSuffix = projectSince === undefined
+    ? ""
+    : `; since last milestone: ${[
+        `${duration(projectSince.onlineMs)} online`,
+        ...(projectSince.closedStages !== undefined && projectSince.closedStages > 0
+          ? [`${projectSince.closedStages} closed ${projectSince.closedStages === 1 ? "stage" : "stages"}`]
+          : []),
+        ...(projectSince.reworkOnlineMs !== undefined && projectSince.reworkOnlineMs > 0
+          ? [`${duration(projectSince.reworkOnlineMs)} rework/upkeep`]
+          : []),
+        ...(projectSince.approachSwitches > 0
+          ? [`${projectSince.approachSwitches} approach ${projectSince.approachSwitches === 1 ? "switch" : "switches"}`]
+          : []),
+        ...(projectSince.setbacks > 0
+          ? [`${projectSince.setbacks} ${projectSince.setbacks === 1 ? "setback" : "setbacks"}`]
+          : []),
+      ].join(", ")}`;
+  const id = fact.approachId === undefined ? "" : ` (${clipProjectText(fact.approachId.replace(/\s+/g, " "), 24)})`;
+  if (stages < 1) {
+    return clipProjectText(
+      `- Approach ledger${id}: 0 closed stages in current approach${milestoneSuffix}`,
+      expanded ? MAX_EXPANDED_APPROACH_LEDGER_CHARS : MAX_APPROACH_LEDGER_CHARS
+    );
+  }
   const budgetSuffix = expanded && fact.expectedStages !== undefined && stages > fact.expectedStages
     ? ` (est <=${fact.expectedStages})`
     : "";
@@ -689,17 +717,18 @@ function projectApproachLedgerLine(
   if ((fact.reaffirmsWithoutMilestone ?? 0) > 0) {
     details.push(`${fact.reaffirmsWithoutMilestone} ${fact.reaffirmsWithoutMilestone === 1 ? "reaffirm" : "reaffirms"}`);
   }
-  if (topLosses.length) {
-    const unitOf = (kind: "count" | "durability" | "metric", unit?: string) =>
-      kind === "durability" ? "dur" : kind === "metric" ? unit ?? "metric" : "units";
-    const losses = topLosses.slice(0, expanded ? 4 : 3).map(({ resource, kind, unit, totalConsumed, verifiedStageRunway }) => {
-      const runway = verifiedStageRunway === undefined ? "" : ` (rw ${verifiedStageRunway}stg)`;
-      return `${clipProjectText(resource.replace(/\s+/g, " "), 24)} -${totalConsumed} ${unitOf(kind, unit)}${runway}`;
-    });
-    details.push(`losses: ${losses.join(", ")}`);
-  }
-  const id = fact.approachId === undefined ? "" : ` (${clipProjectText(fact.approachId.replace(/\s+/g, " "), 24)})`;
-  return clipProjectText(`- Approach ledger${id}: ${details.join(", ")}`,
+  const lossSegment = topLosses.length
+    ? (() => {
+        const unitOf = (kind: "count" | "durability" | "metric", unit?: string) =>
+          kind === "durability" ? "dur" : kind === "metric" ? unit ?? "metric" : "units";
+        const losses = topLosses.slice(0, expanded ? 4 : 3).map(({ resource, kind, unit, totalConsumed, verifiedStageRunway }) => {
+          const runway = verifiedStageRunway === undefined ? "" : ` (rw ${verifiedStageRunway}stg)`;
+          return `${clipProjectText(resource.replace(/\s+/g, " "), 24)} -${totalConsumed} ${unitOf(kind, unit)}${runway}`;
+        });
+        return `, losses: ${losses.join(", ")}`;
+      })()
+    : "";
+  return clipProjectText(`- Approach ledger${id}: ${details.join(", ")}${milestoneSuffix}${lossSegment}`,
     expanded ? MAX_EXPANDED_APPROACH_LEDGER_CHARS : MAX_APPROACH_LEDGER_CHARS);
 }
 
@@ -1806,7 +1835,7 @@ function workingContextLines(
       const depletion = renderDurableDepletion(
         runtimeFacts?.durableDepletionFacts,
         runtimeFacts?.assetCounts ?? runtimeFacts?.reportedAssetCounts,
-        layout === "split",
+        layout === "split" && !isRetrospective,
       );
       if (depletion) {
         if (depletion.cacheable) body(depletion.text);
