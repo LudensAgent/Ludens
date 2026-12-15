@@ -1519,3 +1519,109 @@ test("externalStageProgress relieves construction stall/boredom without fabricat
     }
   }
 });
+
+test("counts abandoned and switched stages toward milestone stall while exempting intentional suspensions", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "affect-abandon-churn-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = createWorkingContextStore({ persistence: createInMemoryWorkingContextPersistence() });
+  const project = await store.create({
+    sessionId: "s",
+    horizon: "project",
+    milestones: ["Advance primary objective"],
+  });
+  const baseStage = await store.create({
+    sessionId: "s",
+    horizon: "stage",
+    parentWorkspaceId: project.workspaceId,
+    checklist: ["Step 1", "Step 2"],
+  });
+
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly transition: "abandoned" | "switched" | "suspended";
+    readonly expectedCountAfter3: number;
+    readonly expectDampenedFrustrationRelief: boolean;
+  }> = [
+    {
+      label: "abandoned unfinished stages accumulate milestone stall count and dampen churn relief",
+      transition: "abandoned",
+      expectedCountAfter3: 3,
+      expectDampenedFrustrationRelief: true,
+    },
+    {
+      label: "switched unfinished stages accumulate milestone stall count and dampen churn relief",
+      transition: "switched",
+      expectedCountAfter3: 3,
+      expectDampenedFrustrationRelief: true,
+    },
+    {
+      label: "suspended stages stay exempt from milestone stall count and churn dampening",
+      transition: "suspended",
+      expectedCountAfter3: 0,
+      expectDampenedFrustrationRelief: false,
+    },
+  ];
+
+  for (const tc of cases) {
+    const controller = new AffectSessionController({
+      sessionDir: join(dir, tc.transition),
+      sessionKey: "s",
+      clock: () => 0,
+      config: { enabled: true },
+    });
+    const baseInput = {
+      hasToolCalls: true,
+      isWaiting: false,
+      at: 0,
+      offlineIntervals: [],
+      pausedIntervals: [],
+      openAgendas: [],
+      suspendedStages: [],
+      parentProject: project,
+    };
+    if (tc.transition === "switched") {
+      await controller.recordRun({ ...baseInput, workspace: { ...baseStage, workspaceId: "ws_switch_0" } });
+      for (let i = 1; i <= 3; i++) {
+        if (i === 3) {
+          await controller.setVector({ energy: 0.8, frustration: 0.4, boredom: 0.3 });
+        }
+        await controller.recordRun({
+          ...baseInput,
+          workspace: { ...baseStage, workspaceId: `ws_switch_${i}` },
+          previousWorkspace: { ...baseStage, workspaceId: `ws_switch_${i - 1}` },
+        });
+      }
+    } else {
+      for (let i = 1; i <= 3; i++) {
+        const active = { ...baseStage, workspaceId: `ws_${tc.transition}_${i}` };
+        await controller.recordRun({ ...baseInput, workspace: active });
+        if (i === 3) {
+          await controller.setVector({ energy: 0.8, frustration: 0.4, boredom: 0.3 });
+        }
+        if (tc.transition === "abandoned") {
+          await controller.recordRun({
+            ...baseInput,
+            workspace: null,
+            previousWorkspace: { ...active, lifecycle: "closed" },
+          });
+        } else {
+          await controller.recordRun({
+            ...baseInput,
+            workspace: { ...active, lifecycle: "suspended" },
+          });
+        }
+      }
+    }
+    const state = controller.readCognitionState(0, [], []);
+    assert.equal(state.stagesCompletedSinceMilestoneProgress, tc.expectedCountAfter3, tc.label);
+    if (tc.expectDampenedFrustrationRelief) {
+      // prematureAbandon multiplies frustration by 0.90 (0.4 -> 0.36) and leaves boredom at 0.3.
+      assert.ok(Math.abs(state.vector.frustration - 0.36) < 1e-6, `${tc.label}: frustration=${state.vector.frustration}`);
+      assert.ok(Math.abs(state.vector.boredom - 0.3) < 1e-6, `${tc.label}: boredom=${state.vector.boredom}`);
+    } else {
+      // Routine suspension applies normal 0.65 frustration relief (0.4 -> 0.26) and -0.05 boredom (0.25).
+      assert.ok(Math.abs(state.vector.frustration - 0.26) < 1e-6, `${tc.label}: frustration=${state.vector.frustration}`);
+      assert.ok(Math.abs(state.vector.boredom - 0.25) < 1e-6, `${tc.label}: boredom=${state.vector.boredom}`);
+    }
+  }
+});

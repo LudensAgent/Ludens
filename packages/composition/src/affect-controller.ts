@@ -585,8 +585,8 @@ export class AffectSessionController {
           endedAt: at,
         },
       ].slice(-12);
+      const countStage = previous.horizon !== "project" && withoutMilestoneProgress;
       if (outcome === "completed") {
-        const countStage = previous.horizon !== "project" && withoutMilestoneProgress;
         const priorClosures = this.stagesCompletedSinceMilestoneProgress;
         const microStageChurn = countStage && priorClosures >= 2 &&
           (previous.stageOnlineMs < 180_000 || previous.stageRuns <= 2);
@@ -597,9 +597,15 @@ export class AffectSessionController {
       } else {
         const fromStruggle = previousStalled || this.vector.energy < 0.45 || this.vector.frustration >= 0.5;
         const unfinishedSwitches = input.recentUnfinishedSwitches ?? 0;
+        // Count abandoned or switched non-project stages toward milestone stall tracking,
+        // while keeping intentional suspend-for-prerequisite stages exempt.
+        const countsAsUnfinishedChurn = countStage && outcome !== "suspended";
+        const milestoneChurnAbandon =
+          countsAsUnfinishedChurn && this.stagesCompletedSinceMilestoneProgress >= 2;
         const prematureAbandon =
           !fromStruggle &&
           (unfinishedSwitches >= 2 ||
+            milestoneChurnAbandon ||
             (unfinishedSwitches >= 1 &&
               previous.checklistDone === 0 &&
               previous.stageOnlineMs < 15 * 60_000));
@@ -608,6 +614,7 @@ export class AffectSessionController {
           ...(fromStruggle ? { fromStruggle: true } : {}),
           ...(prematureAbandon ? { prematureAbandon: true } : {}),
         });
+        if (countsAsUnfinishedChurn) this.stagesCompletedSinceMilestoneProgress += 1;
       }
       this.stage = undefined;
       this.executions = [];

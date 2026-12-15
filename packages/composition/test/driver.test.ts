@@ -459,6 +459,8 @@ function queueRetrospective(
       readonly approachSwitches: number;
       readonly setbacks: number;
       readonly stagesInterruptedBySetback: number;
+      readonly closedStages?: number;
+      readonly reworkOnlineMs?: number;
     };
   } = {}
 ) {
@@ -836,6 +838,10 @@ describe("Session Driver", () => {
         openAgendaItems: [
           { id: "ag_10", kind: "goal", horizon: "soon", text: "Return via old gate", note: "Wrong dim coords" },
         ],
+        durableDepletions: [
+          { resource: "tier1_tool", depletedCount: 7, replacedCount: 7, unitMaxDurability: 250, onlineMinutes: 180 },
+          { resource: "tier1_*", depletedCount: 16, replacedCount: 16, itemCount: 4, onlineMinutes: 180 },
+        ],
       }),
     });
     const key = "session-1";
@@ -847,6 +853,8 @@ describe("Session Driver", () => {
         approachSwitches: 3,
         setbacks: 12,
         stagesInterruptedBySetback: 4,
+        closedStages: 15,
+        reworkOnlineMs: 2_100_000,
       },
     });
     t.after(() => driver.stop(key));
@@ -865,6 +873,7 @@ describe("Session Driver", () => {
         readonly projectSinceLastMilestone?: unknown;
       };
       readonly exploredEnvelope?: unknown;
+      readonly durableDepletions?: unknown;
       readonly droppedAgendaAlternatives?: unknown;
       readonly openLearningOpportunities?: unknown;
       readonly activeReflexCount?: number;
@@ -885,11 +894,17 @@ describe("Session Driver", () => {
       maxRadiusM: 197,
       bearings: [{ octant: "-Z", maxRadiusM: 197, furthestPosition: [31, 68, -197] }],
     });
+    assert.deepEqual(parsed.durableDepletions, [
+      { resource: "tier1_tool", depletedCount: 7, replacedCount: 7, unitMaxDurability: 250, onlineMinutes: 180 },
+      { resource: "tier1_*", depletedCount: 16, replacedCount: 16, itemCount: 4, onlineMinutes: 180 },
+    ]);
     assert.deepEqual(parsed.approachLedger.projectSinceLastMilestone, {
       onlineMinutes: 60,
       approachSwitches: 3,
       setbacks: 12,
       stagesInterruptedBySetback: 4,
+      closedStages: 15,
+      reworkMinutes: 35,
     });
     assert.deepEqual(parsed.droppedAgendaAlternatives, [
       { id: "ag_4", text: "Craft wool from spider string", note: "Fallback if no sheep" },
@@ -935,6 +950,8 @@ describe("Session Driver", () => {
     assert.match(parsed.note ?? "", /Explicitly audit persisted state:.*stageCurrentMethod.*removeConstraintIds.*removeAnchorIds.*removeFindingIds.*memory__retire/);
     assert.match(parsed.note ?? "", /empty or zero yield.*scoped negative finding/);
     assert.match(parsed.note ?? "", /dedicated bounded prerequisite stage/);
+    assert.match(parsed.note ?? "", /durableDepletions.*upfront tier, capability, or infrastructure upgrade/);
+    assert.match(parsed.note ?? "", /milestoneOps.*parentMilestoneId/);
     assert.match(parsed.note ?? "", /setbacksBySpace.*isolated recent tool friction/);
   });
 
