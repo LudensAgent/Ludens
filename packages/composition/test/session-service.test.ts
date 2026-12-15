@@ -6102,6 +6102,333 @@ describe("SessionService", () => {
     });
   });
 
+  it("coordinates active standing orders with skill__execute, skill__queue_next, replaceActive, and settles preempted L4 executions before launch", async () => {
+    const skill = GRIDWORLD_BASE_SKILLS.find(
+      (entry) => entry.skillId === "grid.move_step"
+    );
+    assert.ok(skill);
+    const definition = withContentHash(gridworldBaseDefinitionFor(skill.skillId));
+    const skillRef = {
+      namespace: definition.namespace,
+      skillId: definition.skillId,
+      version: definition.version,
+      contentHash: definition.contentHash,
+    };
+
+    const toolResults: Array<{ readonly toolCallId: string; readonly content: string }> = [];
+    const seenUserContexts: string[] = [];
+    const responses: ModelResponse[] = [
+      // Run 1: try skill__execute without replaceActive + skill__queue_next while standing order is running
+      {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "exec-busy",
+            name: "skill__execute",
+            arguments: { skill: skillRef, inputs: { target: "north" } },
+          },
+          {
+            id: "queue-while-standing",
+            name: "skill__queue_next",
+            arguments: { skill: skillRef, inputs: { target: "south" } },
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      stopResponse(),
+      // Run 2: replace active standing order atomically with replaceActive: true -> cancels + runs
+      {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "exec-replace-standing",
+            name: "skill__execute",
+            arguments: { skill: skillRef, inputs: { target: "east" }, replaceActive: true },
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      stopResponse(),
+    ];
+
+    await fixture({
+      modelFor: () =>
+        ({
+          id: "fake",
+          async generate(request: ModelRequest): Promise<ModelResponse> {
+            seenUserContexts.push(
+              request.messages
+                .filter((msg) => msg.role === "user")
+                .map((msg) => (typeof msg.content === "string" ? msg.content : ""))
+                .join("\n"),
+            );
+            for (const msg of request.messages) {
+              if (msg.role === "tool" && typeof msg.toolCallId === "string") {
+                if (!toolResults.some((entry) => entry.toolCallId === msg.toolCallId)) {
+                  toolResults.push({
+                    toolCallId: msg.toolCallId,
+                    content: typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content),
+                  });
+                }
+              }
+            }
+            return responses.shift() ?? stopResponse();
+          },
+        }) as ModelProvider,
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec({ driver: { reflexEnabled: true, shortActionWaitMs: 1_500 } }));
+        await fx.service.start("session-1");
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+
+        const reflexStore = (
+          await import("@ludensagent/composition/reflex")
+        ).createReflexStore({ dataDir: fx.dataDir });
+        await reflexStore.create(
+          "session-1",
+          {
+            id: "ord-hold",
+            eventType: "never_matches",
+            conditions: [],
+            skill: skillRef,
+            inputs: { target: "east" },
+            createdAt: fx.now.value,
+            expiresAt: fx.now.value + 60_000,
+            maxTriggers: 5,
+            cooldownSeconds: 0,
+            triggerCount: 0,
+          },
+          "agent_tool"
+        );
+
+        let activeAdapterCalls = 0;
+        let maxConcurrentAdapterCalls = 0;
+        let standingCancelledViaAdapter = false;
+        let standingStartedResolve!: () => void;
+        const standingStarted = new Promise<void>((resolve) => {
+          standingStartedResolve = resolve;
+        });
+
+        const origStart = fx.stores.l4.start.bind(fx.stores.l4);
+        fx.stores.l4.start = async (req) => {
+          const isHeldStanding = req.executionId === `standing_${port.sessionId}_ord-hold_1`;
+          const wrappedAdapter: typeof req.adapter = {
+            ...req.adapter,
+            async getBaseImplementation(identity) {
+              const impl = await req.adapter.getBaseImplementation(identity);
+              if (impl === null) return null;
+              return {
+                ...impl,
+                async invoke(opReq) {
+                  activeAdapterCalls += 1;
+                  maxConcurrentAdapterCalls = Math.max(maxConcurrentAdapterCalls, activeAdapterCalls);
+                  try {
+                    if (isHeldStanding) {
+                      standingStartedResolve();
+                      return await new Promise((resolve) => {
+                        const onAbort = () => {
+                          standingCancelledViaAdapter = true;
+                          // Simulate brief adapter teardown before returning cancelled.
+                          setTimeout(() => {
+                            resolve({
+                              operationId: opReq.operationId,
+                              status: "cancelled",
+                              summary: "standing order cancelled",
+                              observedAt: fx.now.value,
+                              evidence: [],
+                              consumedEffects: [],
+                              effectsKnown: true,
+                            });
+                          }, 25);
+                        };
+                        if (opReq.signal?.aborted) {
+                          onAbort();
+                        } else {
+                          opReq.signal?.addEventListener("abort", onAbort, { once: true });
+                        }
+                      });
+                    }
+                    return await impl.invoke(opReq);
+                  } finally {
+                    activeAdapterCalls -= 1;
+                  }
+                },
+              };
+            },
+          };
+          return origStart({ ...req, adapter: wrappedAdapter });
+        };
+
+        const executor = fx.service.standingOrderExecutor("session-1");
+        assert.ok(executor);
+        const startRes = await executor({
+          orderId: "ord-hold",
+          triggerIndex: 1,
+          skill: skillRef,
+          inputs: { target: "east" },
+        });
+        assert.equal(startRes.ok, true);
+        assert.equal(startRes.status, "running");
+        await standingStarted;
+
+        // Run 1 while standing order holds the single-actor slot: observe in-flight signal, busy guard, and queue_next staging.
+        const run1 = await port.runtime.run({
+          trigger: { type: "user_input", content: "try busy and queue while standing reflex runs" },
+        });
+        assert.equal(run1.status, "completed");
+        assert.match(
+          seenUserContexts[0] ?? "",
+          /Standing reflex execution standing_.*replaceActive: true/i,
+          "runtime observation must surface the running standing reflex",
+        );
+
+        // Run 2 replaces the standing order atomically with replaceActive: true.
+        const run2 = await port.runtime.run({
+          trigger: { type: "user_input", content: "replace running standing reflex" },
+        });
+        assert.equal(run2.status, "completed");
+
+        const busyResult = toolResults.find((entry) => entry.toolCallId === "exec-busy");
+        assert.ok(busyResult, "expected exec-busy tool result");
+        assert.match(busyResult.content, /standing reflex standing_/i);
+        assert.match(busyResult.content, /replaceActive: true/);
+
+        const queueResult = toolResults.find((entry) => entry.toolCallId === "queue-while-standing");
+        assert.ok(queueResult, "expected queue-while-standing tool result");
+        assert.match(queueResult.content, /staged|queued/i);
+
+        const replaceResult = toolResults.find((entry) => entry.toolCallId === "exec-replace-standing");
+        assert.ok(replaceResult, "expected exec-replace-standing tool result");
+        assert.equal(standingCancelledViaAdapter, true, "replaceActive must cancel the running standing order");
+        assert.match(replaceResult.content, /Replaced prior execution standing_.*\(cancelled\)/);
+        assert.match(replaceResult.content, /completed|running/i);
+        assert.equal(
+          maxConcurrentAdapterCalls,
+          1,
+          "replacement must never overlap the standing order on the adapter",
+        );
+
+        // Part 2: standing_order with interruptActive: true waits for cancelled L4 execution to settle before launching.
+        const orderTimeline: string[] = [];
+        await reflexStore.create(
+          "session-1",
+          {
+            id: "ord-preempt-settle",
+            eventType: "entity_entered",
+            conditions: [],
+            skill: skillRef,
+            inputs: { target: "north" },
+            interruptActive: true,
+            createdAt: fx.now.value,
+            expiresAt: fx.now.value + 60_000,
+            maxTriggers: 5,
+            cooldownSeconds: 0,
+            triggerCount: 0,
+          },
+          "agent_tool"
+        );
+
+        const origCancel = fx.stores.l4.cancel.bind(fx.stores.l4);
+        const origGetStatus = fx.stores.l4.getStatus.bind(fx.stores.l4);
+        const origSubscribe = fx.stores.l4.subscribe.bind(fx.stores.l4);
+        const subscribers = new Set<(event: { executionId: string; status: string }) => void>();
+        fx.stores.l4.subscribe = (listener) => {
+          subscribers.add(listener as (event: { executionId: string; status: string }) => void);
+          const unsub = origSubscribe(listener);
+          return () => {
+            subscribers.delete(listener as (event: { executionId: string; status: string }) => void);
+            unsub();
+          };
+        };
+
+        let syntheticRunning = true;
+        fx.stores.l4.getStatus = async (executionId) => {
+          if (executionId === "exec-slow-p6") {
+            return {
+              executionId,
+              status: syntheticRunning ? "running" : "cancelled",
+              summary: "slow p6",
+              updatedAt: fx.now.value,
+              resultRefs: [],
+              completeness: "complete",
+            };
+          }
+          return origGetStatus(executionId);
+        };
+        fx.stores.l4.cancel = async (executionId, req) => {
+          if (executionId === "exec-slow-p6") {
+            orderTimeline.push("cancel_requested");
+            setTimeout(() => {
+              syntheticRunning = false;
+              orderTimeline.push("p6_settled_cancelled");
+              for (const listener of subscribers) {
+                listener({ executionId, status: "cancelled" });
+              }
+            }, 40);
+            return { kind: "requested", executionId };
+          }
+          return origCancel(executionId, req);
+        };
+        const prevStart = fx.stores.l4.start.bind(fx.stores.l4);
+        fx.stores.l4.start = async (req) => {
+          if (req.executionId.includes("ord-preempt-settle")) {
+            orderTimeline.push("standing_started");
+          }
+          return prevStart(req);
+        };
+        const origSessionStatus = port.runtime.getSessionStatus.bind(port.runtime);
+        port.runtime.getSessionStatus = async (sessionId) => {
+          const base = await origSessionStatus(sessionId);
+          return syntheticRunning
+            ? { ...base, runningExecutionIds: ["exec-slow-p6"] }
+            : base;
+        };
+
+        // Trigger entity_entered via a move_step tool call (gridworld emits entity_entered when moving east).
+        responses.push(
+          {
+            finishReason: "tool_calls",
+            toolCalls: [
+              {
+                id: "trigger-preempt-settle",
+                name: "skill__execute",
+                arguments: { skill: skillRef, inputs: { target: "east" }, replaceActive: true },
+              },
+            ],
+            metadata: { providerId: "fake", model: "fast-model" },
+          },
+          stopResponse(),
+        );
+        // Temporarily clear syntheticRunning for the P6 trigger move, then arm it once the trigger fires.
+        syntheticRunning = false;
+        const origPublish = port.runtime.run.bind(port.runtime);
+        // Trigger directly by letting gridworld's entity_entered fire during the move while arming syntheticRunning on move start.
+        const prevStart2 = fx.stores.l4.start.bind(fx.stores.l4);
+        fx.stores.l4.start = async (req) => {
+          if (!req.executionId.includes("ord-preempt-settle")) {
+            syntheticRunning = true;
+          }
+          return prevStart2(req);
+        };
+        await origPublish({ trigger: { type: "user_input", content: "trigger preempt settle" } });
+
+        const deadline = Date.now() + 3_000;
+        while (!orderTimeline.includes("standing_started") && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.deepEqual(
+          orderTimeline,
+          ["cancel_requested", "p6_settled_cancelled", "standing_started"],
+          "standing order must wait for cancelled L4 execution to settle before launching",
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
   it("reports invalid phases for restore and close is idempotent", async () => {
     await fixture().then(async (fx) => {
       try {

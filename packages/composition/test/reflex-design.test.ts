@@ -1672,4 +1672,170 @@ describe("reflex__design IR compiler subagent", () => {
     );
     await unsubscribe();
   });
+
+  it("statically rejects a branched Sugar IR program whose else branch omits a requiredAnyOf field group and repairs cleanly", async () => {
+    await withTempDir(async (dataDir) => {
+      const store = createReflexStore({ dataDir });
+      const retreatSkill: ReflexDesignSkillContract = {
+        ref: {
+          namespace: "demo",
+          skillId: "move.retreat",
+          version: "1.0.2",
+          contentHash: TEST_HASH,
+        },
+        description: "Retreat horizontally away from a caller-supplied entity id or position.",
+        readOnly: false,
+        inputContract: makeContract("demo/move.retreat", {
+          type: "object",
+          fields: {
+            fromEntityId: { type: "string" },
+            fromPosition: {
+              type: "object",
+              fields: {
+                x: { type: "number" },
+                y: { type: "number" },
+                z: { type: "number" },
+              },
+              optional: [],
+            },
+            distance: { type: "number", minimum: 2, maximum: 24 },
+          },
+          optional: ["fromEntityId", "fromPosition", "distance"],
+          requiredAnyOf: [["fromEntityId", "fromPosition"]],
+        }),
+        outputContract: makeContract("demo/move.retreat", {
+          type: "object",
+          fields: {},
+        }),
+      };
+      const domainWithPosition: ReflexDesignDomainSpec = {
+        ...TEST_DOMAIN,
+        eventSchemas: [
+          ...TEST_DOMAIN.eventSchemas,
+          {
+            eventType: "player.health_changed",
+            description: "Player health changed.",
+            payloadSchema: {
+              type: "object",
+              fields: {
+                delta: { type: "number" },
+                sourceEntityId: { type: "string" },
+                sourcePosition: {
+                  type: "object",
+                  fields: {
+                    x: { type: "number" },
+                    y: { type: "number" },
+                    z: { type: "number" },
+                  },
+                  optional: [],
+                },
+              },
+              optional: ["sourceEntityId", "sourcePosition"],
+            },
+          },
+        ],
+      };
+
+      // Attempt 1 has an origin-less else branch (no fromEntityId and no fromPosition).
+      const invalidDraft = JSON.stringify({
+        status: "ok",
+        summary: "Retreat on damage.",
+        orders: [
+          {
+            eventType: "player.health_changed",
+            conditions: [{ field: "payload.delta", op: "lt", value: 0 }],
+            interruptActive: true,
+            note: "Retreat when damaged",
+            program: {
+              type: "if",
+              condition: { op: "exists", value: { $event: "payload.sourceEntityId" } },
+              then: {
+                type: "call",
+                id: "retreat_entity",
+                skill: "move.retreat",
+                inputs: {
+                  fromEntityId: { $event: "payload.sourceEntityId" },
+                  distance: 8,
+                },
+              },
+              else: {
+                type: "call",
+                id: "retreat_blind",
+                skill: "move.retreat",
+                inputs: {
+                  distance: 8,
+                },
+              },
+            },
+          },
+        ],
+      });
+
+      // Attempt 2 fixes the else branch to supply fromPosition.
+      const repairedDraft = JSON.stringify({
+        status: "ok",
+        summary: "Retreat on damage using sourceEntityId or sourcePosition.",
+        orders: [
+          {
+            eventType: "player.health_changed",
+            conditions: [{ field: "payload.delta", op: "lt", value: 0 }],
+            interruptActive: true,
+            note: "Retreat when damaged",
+            program: {
+              type: "if",
+              condition: { op: "exists", value: { $event: "payload.sourceEntityId" } },
+              then: {
+                type: "call",
+                id: "retreat_entity",
+                skill: "move.retreat",
+                inputs: {
+                  fromEntityId: { $event: "payload.sourceEntityId" },
+                  distance: 8,
+                },
+              },
+              else: {
+                type: "call",
+                id: "retreat_pos",
+                skill: "move.retreat",
+                inputs: {
+                  fromPosition: { $event: "payload.sourcePosition" },
+                  distance: 8,
+                },
+              },
+            },
+          },
+        ],
+      });
+
+      const captured: ModelRequest[] = [];
+      const completed: ReflexDesignJobRecord[] = [];
+      const subagent = createReflexDesignSubagent({
+        sessionKey: "sess-1",
+        store,
+        model: modelFromResponses([invalidDraft, repairedDraft], captured),
+        modelName: "test-model",
+        domain: domainWithPosition,
+        listSkillContracts: () => [...TEST_SKILLS, retreatSkill],
+        onJobCompleted: (job) => {
+          completed.push(job);
+        },
+      });
+      try {
+        const res = await subagent.tool.handler(
+          { intent: "Retreat 8 blocks on damage" },
+          toolContext("sess-1"),
+        );
+        assert.equal(res.status, "completed");
+        const job = await waitForCompletion(completed, 1);
+        assert.equal(job.status, "completed", `expected repair to succeed: ${job.errorMessage}`);
+        assert.equal(job.attempts, 2);
+        const retryMsg = String(captured[1]?.messages.at(-1)?.content ?? "");
+        assert.match(retryMsg, /must provide at least one of: fromEntityId, fromPosition/);
+        const mounted = await store.list("sess-1");
+        assert.equal(mounted.length, 1);
+      } finally {
+        subagent.dispose();
+      }
+    });
+  });
 });

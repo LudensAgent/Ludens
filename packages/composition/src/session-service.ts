@@ -960,7 +960,7 @@ interface LiveSession {
   readonly continuationTriggerListeners: Set<(sessionKey: string) => void>;
   readonly peerChatTriggerListeners: Set<(sessionKey: string) => void>;
   readonly peerChat: ReturnType<typeof createPeerChatCoordinator>;
-  readonly activeStandingExecutions: Map<string, number>;
+  readonly activeStandingExecutions: Map<string, ActiveStandingExecution>;
   readonly continuation: {
     inFlight: ContinuationInFlight | null;
   };
@@ -2045,31 +2045,113 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+interface ActiveStandingExecution {
+  readonly expiresAt: number;
+  readonly skillLabel: string;
+}
+
+const STANDING_PREEMPT_SETTLE_WAIT_MS = 1_500;
+
 function trackStandingExecution(
-  executions: Map<string, number>,
+  executions: Map<string, ActiveStandingExecution>,
   executionId: string,
+  skillLabel: string,
   now: number
 ): void {
-  executions.set(executionId, now + 600_000);
+  executions.set(executionId, { expiresAt: now + 600_000, skillLabel });
 }
 
 function releaseStandingExecution(
-  executions: Map<string, number>,
+  executions: Map<string, ActiveStandingExecution>,
   executionId: string
 ): void {
   executions.delete(executionId);
 }
 
-function standingExecutionInFlight(
-  executions: Map<string, number>,
+function pruneExpiredStandingExecutions(
+  executions: Map<string, ActiveStandingExecution>,
   now: number
-): boolean {
-  for (const [id, expiresAt] of executions) {
-    if (expiresAt <= now) {
+): void {
+  for (const [id, entry] of executions) {
+    if (entry.expiresAt <= now) {
       executions.delete(id);
     }
   }
+}
+
+function standingExecutionInFlight(
+  executions: Map<string, ActiveStandingExecution>,
+  now: number
+): boolean {
+  pruneExpiredStandingExecutions(executions, now);
   return executions.size > 0;
+}
+
+function activeStandingExecution(
+  executions: Map<string, ActiveStandingExecution>,
+  now: number
+): {
+  readonly executionId: string;
+  readonly skillLabel: string;
+  readonly kind: "standing_order";
+} | null {
+  pruneExpiredStandingExecutions(executions, now);
+  let latest: {
+    readonly executionId: string;
+    readonly skillLabel: string;
+    readonly kind: "standing_order";
+  } | null = null;
+  for (const [executionId, entry] of executions) {
+    latest = {
+      executionId,
+      skillLabel: entry.skillLabel,
+      kind: "standing_order",
+    };
+  }
+  return latest;
+}
+
+async function waitForL4ExecutionStop(
+  l4: Pick<DeploymentStores["l4"], "getStatus" | "subscribe">,
+  executionId: string,
+  timeoutMs: number
+): Promise<boolean> {
+  const isSettled = (status: string): boolean =>
+    status === "completed" ||
+    status === "failed" ||
+    status === "cancelled" ||
+    status === "unknown";
+  return await new Promise<boolean>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribe: (() => void) | undefined;
+    const done = (value: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      unsubscribe?.();
+      resolve(value);
+    };
+    unsubscribe = l4.subscribe((event) => {
+      if (event.executionId === executionId && isSettled(event.status)) {
+        done(true);
+      }
+    });
+    if (settled) {
+      unsubscribe();
+      return;
+    }
+    timer = setTimeout(() => done(false), timeoutMs);
+    timer.unref?.();
+    void l4
+      .getStatus(executionId)
+      .then((record) => {
+        if (record === null || isSettled(record.status)) {
+          done(true);
+        }
+      })
+      .catch(() => done(false));
+  });
 }
 
 function recordedAt(
@@ -2849,13 +2931,22 @@ export function createSessionService(
       const continuation: { inFlight: ContinuationInFlight | null } = {
         inFlight: null,
       };
+      const activeStandingExecutions = new Map<string, ActiveStandingExecution>();
+      const pendingStandingStarts = new Map<string, Promise<void>>();
+      const cancelledStandingStarts = new Set<string>();
+      const trackStanding = (executionId: string, skillLabel: string): void =>
+        trackStandingExecution(activeStandingExecutions, executionId, skillLabel, clock());
+      const releaseStanding = (executionId: string): void =>
+        releaseStandingExecution(activeStandingExecutions, executionId);
+      const standingInFlight = (): boolean =>
+        standingExecutionInFlight(activeStandingExecutions, clock());
       const notifyContinuation = (): void => {
         for (const listener of continuationTriggerListeners) {
           listener(record.sessionKey);
         }
       };
       const hasActiveExecution = async (): Promise<boolean> => {
-        if (continuation.inFlight !== null) {
+        if (continuation.inFlight !== null || standingInFlight()) {
           return true;
         }
         if (handle === undefined) {
@@ -3154,26 +3245,46 @@ export function createSessionService(
         gameVersionScheme: plan.plan.manifest.game.supportedVersions.scheme,
         shortActionWaitMs:
           spec.driver.shortActionWaitMs ?? DEFAULT_SHORT_ACTION_WAIT_MS,
-        getActiveContinuation: () =>
-          continuation.inFlight === null
-            ? null
-            : {
-                executionId: continuation.inFlight.executionId,
-                skillLabel: `${continuation.inFlight.skill.namespace}/${continuation.inFlight.skill.skillId}@${continuation.inFlight.skill.version}`,
-              },
+        getActiveContinuation: () => {
+          if (continuation.inFlight !== null) {
+            return {
+              executionId: continuation.inFlight.executionId,
+              skillLabel: `${continuation.inFlight.skill.namespace}/${continuation.inFlight.skill.skillId}@${continuation.inFlight.skill.version}`,
+              kind: "continuation" as const,
+            };
+          }
+          return activeStandingExecution(activeStandingExecutions, clock());
+        },
         shouldDeferNonUrgentWakeup: () =>
           macroRetrospectiveDeferrals.get(record.sessionKey)?.() ?? false,
         getActiveExecution,
         cancelActiveContinuation: async (executionId, reason) => {
-          if (continuation.inFlight?.executionId !== executionId) {
-            return false;
+          if (continuation.inFlight?.executionId === executionId) {
+            continuation.inFlight = null;
+            await options.stores.l4.cancel(executionId, {
+              requestId: `cancel:${executionId}:${clock()}`,
+              reason,
+            });
+            return true;
           }
-          continuation.inFlight = null;
-          await options.stores.l4.cancel(executionId, {
-            requestId: `cancel:${executionId}:${clock()}`,
-            reason,
-          });
-          return true;
+          if (activeStandingExecutions.has(executionId)) {
+            const pending = pendingStandingStarts.get(executionId);
+            if (pending !== undefined) {
+              cancelledStandingStarts.add(executionId);
+              await pending;
+              releaseStanding(executionId);
+              return true;
+            }
+            releaseStanding(executionId);
+            await options.stores.l4
+              .cancel(executionId, {
+                requestId: `cancel:${executionId}:${clock()}`,
+                reason,
+              })
+              .catch(() => undefined);
+            return true;
+          }
+          return false;
         },
         offlineSince: async () => {
           const current = await states.get(record.sessionKey);
@@ -3582,13 +3693,6 @@ export function createSessionService(
           });
         }
       }
-      const activeStandingExecutions = new Map<string, number>();
-      const trackStanding = (executionId: string): void =>
-        trackStandingExecution(activeStandingExecutions, executionId, clock());
-      const releaseStanding = (executionId: string): void =>
-        releaseStandingExecution(activeStandingExecutions, executionId);
-      const standingInFlight = (): boolean =>
-        standingExecutionInFlight(activeStandingExecutions, clock());
       const reportLearningError = (error: unknown): void => {
         options.onLearningError?.(record.sessionKey, error);
       };
@@ -3614,8 +3718,17 @@ export function createSessionService(
             ? {}
             : { observableEventTypes }),
           execute: async (order, triggerIndex, resolvedInputs, signal) => {
-            const pendingId = `pending:${order.id}:${triggerIndex}`;
-            trackStanding(pendingId);
+            const skillLabel = standingOrderSkillLabel(order);
+            const predictedId =
+              handle === undefined
+                ? `pending:${order.id}:${triggerIndex}`
+                : `standing_${handle.sessionId}_${order.id}_${triggerIndex}`;
+            let resolveStart!: () => void;
+            const startGate = new Promise<void>((resolve) => {
+              resolveStart = resolve;
+            });
+            pendingStandingStarts.set(predictedId, startGate);
+            trackStanding(predictedId, skillLabel);
             let result: StandingOrderExecutionResult;
             const cancelledIds: string[] = [];
             try {
@@ -3643,14 +3756,28 @@ export function createSessionService(
                       reason: "preempted_by_agent_standing_order",
                     })
                     .then(
-                      () => {
+                      async () => {
                         cancelledIds.push(executionId);
+                        await waitForL4ExecutionStop(
+                          options.stores.l4,
+                          executionId,
+                          STANDING_PREEMPT_SETTLE_WAIT_MS
+                        );
                       },
                       (error: unknown) => {
                         options.onReflexError?.(record.sessionKey, error);
                       },
                     );
                 }
+              }
+              if (cancelledStandingStarts.has(predictedId)) {
+                releaseStanding(predictedId);
+                return {
+                  kind: "rejected" as const,
+                  executionId: predictedId,
+                  code: "cancelled",
+                  reason: "cancelled by agent before start",
+                };
               }
               result = await executor({
                 orderId: order.id,
@@ -3672,15 +3799,51 @@ export function createSessionService(
                   ? { interruptActive: true }
                   : {}),
               });
+              if (cancelledStandingStarts.has(predictedId)) {
+                releaseStanding(predictedId);
+                if (
+                  result.ok &&
+                  result.status === "running" &&
+                  result.executionId !== undefined
+                ) {
+                  await options.stores.l4
+                    .cancel(result.executionId, {
+                      requestId: `cancel:${result.executionId}:${clock()}`,
+                      reason: "replaced by agent",
+                    })
+                    .catch(() => undefined);
+                  await waitForL4ExecutionStop(
+                    options.stores.l4,
+                    result.executionId,
+                    STANDING_PREEMPT_SETTLE_WAIT_MS,
+                  );
+                }
+                return {
+                  kind: "rejected" as const,
+                  executionId: result.executionId ?? predictedId,
+                  code: "cancelled",
+                  reason: "cancelled by agent during start",
+                };
+              }
+              if (
+                result.ok &&
+                result.status === "running" &&
+                result.executionId !== undefined
+              ) {
+                if (result.executionId !== predictedId) {
+                  releaseStanding(predictedId);
+                  trackStanding(result.executionId, skillLabel);
+                }
+              } else {
+                releaseStanding(predictedId);
+              }
+            } catch (error) {
+              releaseStanding(predictedId);
+              throw error;
             } finally {
-              releaseStanding(pendingId);
-            }
-            if (
-              result.ok &&
-              result.status === "running" &&
-              result.executionId !== undefined
-            ) {
-              trackStanding(result.executionId);
+              pendingStandingStarts.delete(predictedId);
+              cancelledStandingStarts.delete(predictedId);
+              resolveStart();
             }
             const preempted =
               result.ok &&
@@ -5668,17 +5831,22 @@ export function createSessionService(
           };
         }
         const executions = session.activeStandingExecutions;
-        const pendingId = `pending:${request.orderId}:${request.triggerIndex}`;
-        trackStandingExecution(executions, pendingId, clock());
+        const skillLabel = standingOrderSkillLabel(order);
+        const pendingId = `standing_${session.handle.sessionId}_${request.orderId}_${request.triggerIndex}`;
+        trackStandingExecution(executions, pendingId, skillLabel, clock());
         try {
           const result = await executor(request);
-          releaseStandingExecution(executions, pendingId);
           if (
             result.ok &&
             result.status === "running" &&
             result.executionId !== undefined
           ) {
-            trackStandingExecution(executions, result.executionId, clock());
+            if (result.executionId !== pendingId) {
+              releaseStandingExecution(executions, pendingId);
+              trackStandingExecution(executions, result.executionId, skillLabel, clock());
+            }
+          } else {
+            releaseStandingExecution(executions, pendingId);
           }
           return result;
         } catch (error) {
@@ -5823,7 +5991,9 @@ export function createSessionService(
             const scheduledWait = !hadTools && wakeup !== null && wakeup.at > now;
             const runtimeStatus = scheduledWait ? await session.handle.runtime.getSessionStatus(sid) : undefined;
             const hasActiveExecution = (runtimeStatus?.runningExecutionIds?.length ?? 0) > 0 ||
-              (runtimeStatus?.openExecutionIds?.length ?? 0) > 0 || session.continuation.inFlight !== null;
+              (runtimeStatus?.openExecutionIds?.length ?? 0) > 0 ||
+              session.continuation.inFlight !== null ||
+              standingExecutionInFlight(session.activeStandingExecutions, now);
             const progressSnap = session.goalProgress.snapshot(now, unobservedIntervals);
             const activeStageId =
               activeWorkspace?.lifecycle === "open" ? activeWorkspace.workspaceId : undefined;

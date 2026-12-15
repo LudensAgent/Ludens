@@ -133,6 +133,34 @@ const cases: readonly DescriptionCase[] = [
     schema: { type: "object", fields: {} },
     expected: ["Root type: object", "additional fields: rejected"],
   },
+  {
+    id: "object with requiredAnyOf group",
+    schema: {
+      type: "object",
+      fields: {
+        fromEntityId: { type: "string" },
+        fromPosition: {
+          type: "object",
+          fields: { x: { type: "number" }, y: { type: "number" }, z: { type: "number" } },
+        },
+        distance: { type: "number", minimum: 2, maximum: 24, unit: "block" },
+      },
+      optional: ["fromEntityId", "fromPosition", "distance"],
+      requiredAnyOf: [["fromEntityId", "fromPosition"]],
+    },
+    expected: [
+      "Root type: object",
+      "- fromEntityId: string (optional)",
+      "- fromPosition: object (optional)",
+      "  - x: number (required)",
+      "  - y: number (required)",
+      "  - z: number (required)",
+      "  additional fields: rejected",
+      "- distance: number (optional; unit block; range [2, 24])",
+      "require at least one of: fromEntityId | fromPosition",
+      "additional fields: rejected",
+    ],
+  },
 ];
 
 test("describeDataSchema renders the trusted contract structure", () => {
@@ -336,6 +364,24 @@ test("describeSignature renders a compact one-line contract summary", () => {
         },
       },
       expected: "lower: number [1,inf], upper: number [-inf,8]",
+    },
+    {
+      id: "object with requiredAnyOf group",
+      schema: {
+        type: "object",
+        fields: {
+          fromEntityId: { type: "string" },
+          fromPosition: {
+            type: "object",
+            fields: { x: { type: "number" }, y: { type: "number" }, z: { type: "number" } },
+          },
+          distance: { type: "number", minimum: 2, maximum: 24, unit: "block" },
+        },
+        optional: ["fromEntityId", "fromPosition", "distance"],
+        requiredAnyOf: [["fromEntityId", "fromPosition"]],
+      },
+      expected:
+        "fromEntityId?: string, fromPosition?: {x: number, y: number, z: number}, distance?: number block [2,24]; require one of (fromEntityId|fromPosition)",
     },
   ];
   for (const entry of signatureCases) {

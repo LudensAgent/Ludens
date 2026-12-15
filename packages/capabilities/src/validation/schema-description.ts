@@ -104,6 +104,9 @@ function describeObject(
     );
     describeNested(field, `${indent}${INDENT}`, lines);
   }
+  for (const group of schema.requiredAnyOf ?? []) {
+    lines.push(`${indent}require at least one of: ${group.join(" | ")}`);
+  }
   lines.push(`${indent}${additionalFieldsRule(schema)}`);
 }
 
@@ -224,7 +227,7 @@ export function describeSignature(schema: SkillDataSchema): string {
   if (schema.type !== "object") {
     return signatureType(schema, 0);
   }
-  return Object.entries(schema.fields)
+  const fields = Object.entries(schema.fields)
     .map(
       ([name, field]) =>
         `${name}${isOptionalField(schema, name) ? "?" : ""}: ${signatureType(
@@ -233,4 +236,11 @@ export function describeSignature(schema: SkillDataSchema): string {
         )}`,
     )
     .join(", ");
+  if (schema.requiredAnyOf === undefined || schema.requiredAnyOf.length === 0) {
+    return fields;
+  }
+  const groups = schema.requiredAnyOf
+    .map((group) => `(${group.join("|")})`)
+    .join(", ");
+  return `${fields}; require one of ${groups}`;
 }

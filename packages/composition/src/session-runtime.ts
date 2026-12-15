@@ -450,10 +450,11 @@ export interface CreateSessionRuntimeInput {
    * the immediate P6 handoff.
    */
   readonly shortActionWaitMs?: number;
-  /** Optional inspection/cancel hooks for an in-flight staged continuation. */
+  /** Optional inspection/cancel hooks for an in-flight staged continuation or standing reflex. */
   readonly getActiveContinuation?: () => {
     readonly executionId: string;
     readonly skillLabel: string;
+    readonly kind?: "continuation" | "standing_order";
   } | null;
   /**
    * Optional composition hook that keeps non-urgent event wakeups queued while
@@ -4144,14 +4145,20 @@ export async function createSessionRuntime(
                   createdAt: observation.observedAt,
                 })
               );
-        const inFlight = input.getActiveContinuation?.() ??
+        const activeContinuation = input.getActiveContinuation?.() ?? undefined;
+        const inFlight = activeContinuation ??
           (input.getActiveExecution === undefined ? undefined : runningSkill);
         if (inFlight !== undefined) {
+          const isStandingOrder = activeContinuation?.kind === "standing_order";
+          const prefix = isStandingOrder ? "Standing reflex execution" : "Execution";
+          const replaceHint = isStandingOrder
+            ? " Pass replaceActive: true to cancel and replace it immediately if needed."
+            : "";
           out.push({
             id: "session.in-flight-execution",
             kind: "observation",
             source: "execution",
-            summary: `Execution ${inFlight.executionId} (${inFlight.skillLabel}) is running. Mutating skill__execute and skill__sequence calls are busy until completion. Read-only Skills remain available. You can end the turn for automatic notification.${hasQueueNext ? " skill__queue_next can stage a follow-up." : ""}`,
+            summary: `${prefix} ${inFlight.executionId} (${inFlight.skillLabel}) is running. Mutating skill__execute and skill__sequence calls are busy until completion. Read-only Skills remain available. You can end the turn for automatic notification.${replaceHint}${hasQueueNext ? " skill__queue_next can stage a follow-up." : ""}`,
             createdAt: clock(),
           });
         }
