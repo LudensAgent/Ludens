@@ -2524,6 +2524,8 @@ export async function createSessionRuntime(
   const IDLE_WAKEUP_WINDOW_MS = 15 * 60_000;
   const IDLE_WAKEUP_ESCALATE_CONSECUTIVE = 2;
   const IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS = 180;
+  const IDLE_WAKEUP_ESCALATE_WINDOW_COUNT = 4;
+  const IDLE_WAKEUP_ESCALATE_WINDOW_COUNT_MIN_SECONDS = 90;
   let consecutiveIdleWakeups = 0;
   let idleWaitScheduledSeconds = 0;
   const idleWakeupHistory: Array<{
@@ -2539,23 +2541,38 @@ export async function createSessionRuntime(
   ): { readonly seconds: number; readonly count: number } => {
     const cutoff = now - IDLE_WAKEUP_WINDOW_MS;
     while (idleWakeupHistory.length > 0 && idleWakeupHistory[0]!.at < cutoff) {
-      idleWakeupHistory.shift();
+      const expired = idleWakeupHistory.shift()!;
+      if (expired.inStreak) {
+        consecutiveIdleWakeups = Math.max(0, consecutiveIdleWakeups - 1);
+        idleWaitScheduledSeconds = Math.max(
+          0,
+          idleWaitScheduledSeconds - expired.seconds
+        );
+      }
     }
     let seconds = 0;
+    let count = 0;
     for (const entry of idleWakeupHistory) {
+      if (entry.seconds <= 0) continue;
       seconds += entry.seconds;
+      count += 1;
     }
-    return { seconds, count: idleWakeupHistory.length };
+    return { seconds, count };
   };
+  const hasRollingIdleWaitThreshold = (
+    windowSeconds: number,
+    windowCount: number
+  ): boolean =>
+    (windowCount >= IDLE_WAKEUP_ESCALATE_CONSECUTIVE &&
+      windowSeconds >= IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS) ||
+    (windowCount >= IDLE_WAKEUP_ESCALATE_WINDOW_COUNT &&
+      windowSeconds >= IDLE_WAKEUP_ESCALATE_WINDOW_COUNT_MIN_SECONDS);
   const shouldEscalateIdleWakeup = (
     windowSeconds: number,
     windowCount: number
   ): boolean =>
-    (consecutiveIdleWakeups >= 1 &&
-      (consecutiveIdleWakeups >= IDLE_WAKEUP_ESCALATE_CONSECUTIVE ||
-        windowSeconds >= IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS)) ||
-    (windowCount >= IDLE_WAKEUP_ESCALATE_CONSECUTIVE &&
-      windowSeconds >= IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS);
+    consecutiveIdleWakeups >= IDLE_WAKEUP_ESCALATE_CONSECUTIVE ||
+    hasRollingIdleWaitThreshold(windowSeconds, windowCount);
   const resetIdleWaitStreak = (): void => {
     consecutiveIdleWakeups = 0;
     idleWaitScheduledSeconds = 0;
@@ -3976,6 +3993,39 @@ export async function createSessionRuntime(
                       inStreak: true,
                       fired: false,
                     });
+                    const { seconds: windowSeconds, count: windowCount } =
+                      readWindowIdleWait(now);
+                    if (
+                      windowCount >= 2 &&
+                      typeof res.content === "string" &&
+                      res.content.startsWith("{")
+                    ) {
+                      try {
+                        const parsed: unknown = JSON.parse(res.content);
+                        if (
+                          typeof parsed === "object" &&
+                          parsed !== null &&
+                          !Array.isArray(parsed)
+                        ) {
+                          return {
+                            ...res,
+                            content: JSON.stringify({
+                              ...(parsed as Record<string, unknown>),
+                              recentIdleWait: {
+                                windowMinutes: Math.round(
+                                  IDLE_WAKEUP_WINDOW_MS / 60_000
+                                ),
+                                wakeups: windowCount,
+                                totalScheduledSeconds: windowSeconds,
+                                consecutiveWakeups: consecutiveIdleWakeups,
+                              },
+                            }),
+                          };
+                        }
+                      } catch {
+                        // Preserve original wakeup tool response if non-JSON.
+                      }
+                    }
                   }
                 }
                 return res;
@@ -4391,8 +4441,9 @@ export async function createSessionRuntime(
             const wakeupNoun =
               consecutiveIdleWakeups === 1 ? "wakeup" : "wakeups";
             const windowNote =
-              windowSeconds > idleWaitScheduledSeconds
-                ? ` (~${Math.max(1, Math.round(windowSeconds / 60))}m total scheduled wait in the last 15m)`
+              windowSeconds > idleWaitScheduledSeconds ||
+              windowCount > consecutiveIdleWakeups
+                ? ` (~${Math.max(1, Math.round(windowSeconds / 60))}m total scheduled wait in the last 15m across ${windowCount} wakeups)`
                 : "";
             const escalatedReviewNote = shouldEscalateIdleWakeup(
               windowSeconds,
@@ -4407,10 +4458,7 @@ export async function createSessionRuntime(
               summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled ${wakeupNoun} (${durationText} scheduled)${windowNote} with no completed non-read-only skill execution in between. Continuing to wait, choosing bounded non-conflicting work (including via setDetour / focusRef:"detour"), or suspending the stage for another context__agenda item is your choice; background world timers also advance while you act.${escalatedReviewNote}`,
               createdAt: now,
             });
-          } else if (
-            windowCount >= IDLE_WAKEUP_ESCALATE_CONSECUTIVE &&
-            windowSeconds >= IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS
-          ) {
+          } else if (hasRollingIdleWaitThreshold(windowSeconds, windowCount)) {
             const windowMinutes = Math.max(1, Math.round(windowSeconds / 60));
             out.push({
               id: "session:idle-wait",
