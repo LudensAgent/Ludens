@@ -312,6 +312,8 @@ export interface SessionRuntimeHandle {
   consumeClosedStageBoundary?: () => string | undefined;
   /** Returns true while a closed-stage boundary is awaiting next-stage strategic planning. */
   hasPendingClosedStageBoundary?: () => boolean;
+  /** Arms a pending closed-stage boundary so the next non-emergency turn escalates to deliberate. */
+  armClosedStageBoundary?: (workspaceId: string) => void;
   /** Checks static inputs against the readable pinned contract and optional base adapter. */
   readonly validateSkillInputs?: SkillInputValidator;
   /** Validates a SkillRef and inputs against its pinned contract without dispatching. */
@@ -4954,6 +4956,15 @@ export async function createSessionRuntime(
           ...(workspaceOptions?.deferSameRunStageCreate === undefined
             ? {}
             : { deferSameRunStageCreate: workspaceOptions.deferSameRunStageCreate }),
+          ...(workspaceOptions?.hasPendingStageBoundary === undefined
+            ? {}
+            : { hasPendingStageBoundary: workspaceOptions.hasPendingStageBoundary }),
+          ...(workspaceOptions?.deferFastUnfinishedStageClose === undefined
+            ? {}
+            : { deferFastUnfinishedStageClose: workspaceOptions.deferFastUnfinishedStageClose }),
+          ...(workspaceOptions?.onFastStageBoundaryDeferred === undefined
+            ? {}
+            : { onFastStageBoundaryDeferred: workspaceOptions.onFastStageBoundaryDeferred }),
           store: observedWorkspaceStore,
           readRuntimeFacts,
           onPromoteToParent,
@@ -5663,6 +5674,9 @@ export async function createSessionRuntime(
       },
       hasPendingClosedStageBoundary: () =>
         pendingClosedStageBoundaryId !== undefined,
+      armClosedStageBoundary: (workspaceId: string) => {
+        pendingClosedStageBoundaryId = workspaceId;
+      },
       validateSkillInputs: (skill, inputs) =>
         validateSkillInputs(skill, inputs, "reflex").catch((error: unknown) => ({
           ok: false,

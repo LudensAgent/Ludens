@@ -4144,3 +4144,58 @@ test("renders cross-approach projectSinceLastMilestone continuity even at zero c
   assert.match(retroSplit.activeFocus, /Durable depletion fact: gear depleted 6x \(replaced 6x, unit capacity 200 dur\) over ~60min online\./);
   assert.doesNotMatch(retroSplit.body ?? "", /Durable depletion fact:/);
 });
+
+test("open agenda ages render during next-stage planning and macro_retrospective while keeping active-stage body cache-stable", () => {
+  const MIN = 60_000;
+  const HOUR = 60 * MIN;
+  const now = 100 * HOUR;
+  const parentProject = workspaceOf({ workspaceId: "ws_proj", horizon: "project", goal: "Complete expedition" });
+  const activeStage = workspaceOf({
+    workspaceId: "ws_stage",
+    horizon: "stage",
+    parentWorkspaceId: "ws_proj",
+    goal: "Scout route",
+    checklist: [{ id: "chk_1", text: "Check frontier", status: "active", updatedAt: now - 5 * MIN }],
+  });
+  const openAgendas = [
+    { id: "ag_fresh", kind: "goal" as const, horizon: "soon" as const, status: "open" as const, text: "Fresh item", attempts: 0, updatedAt: now - 10 * MIN },
+    { id: "ag_mins", kind: "goal" as const, horizon: "soon" as const, status: "open" as const, text: "Minutes old", attempts: 0, updatedAt: now - 45 * MIN },
+    { id: "ag_hours", kind: "idea" as const, horizon: "soon" as const, status: "open" as const, text: "Hours old", attempts: 0, updatedAt: now - 3 * HOUR },
+    { id: "ag_days", kind: "question" as const, horizon: "later" as const, status: "open" as const, text: "Days old", attempts: 0, updatedAt: now - 26 * HOUR },
+  ];
+
+  const gap = mergeNoActiveWorkspaceFocus(
+    { activeTaskIds: [] },
+    undefined,
+    { parentProject, openAgendas, openAgendaCount: 4, maxOpenAgendas: 12, now },
+  );
+  for (const [label, expected] of [
+    ["fresh (<15m) omits age", "- ag_fresh [goal, soon]: Fresh item"],
+    ["minutes bucket", "- ag_mins [goal, soon, age 45m]: Minutes old"],
+    ["hours bucket", "- ag_hours [idea, soon, age 3h]: Hours old"],
+    ["days bucket", "- ag_days [question, later, age 1d]: Days old"],
+  ] as const) {
+    assert.ok(gap.stateBody?.includes(expected), `${label}: expected "${expected}" in:\n${gap.stateBody}`);
+  }
+
+  // Normal active-stage cached body omits minute-ticking age for prompt-cache stability.
+  const activeSplit = renderWorkingContextSplit(activeStage, undefined, {
+    parentProject,
+    openAgendas,
+    openAgendaCount: 4,
+    maxOpenAgendas: 12,
+    now,
+  });
+  assert.doesNotMatch(activeSplit.body ?? "", /, age \d+[mhd]\]/, "active-stage cached body stays age-free");
+
+  // Macro retrospective surfaces ages so stale agenda items can be audited.
+  const retroSplit = renderWorkingContextSplit(activeStage, undefined, {
+    parentProject,
+    openAgendas,
+    openAgendaCount: 4,
+    maxOpenAgendas: 12,
+    now,
+    isMacroRetrospective: true,
+  });
+  assert.ok(retroSplit.body?.includes("- ag_hours [idea, soon, age 3h]: Hours old"));
+});

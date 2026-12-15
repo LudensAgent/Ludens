@@ -301,7 +301,7 @@ export function createAgendaStore(options: {
     list,
     async listOpen(limit) {
       const items = await list({ status: "open", ...(limit === undefined ? {} : { limit }) });
-      return items.map(({ createdAt, updatedAt, ...summary }) => summary);
+      return items.map(({ createdAt: _createdAt, ...summary }) => summary);
     },
     async get(id) {
       await pending;

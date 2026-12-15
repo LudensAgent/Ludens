@@ -433,6 +433,9 @@ interface ResolvedWorkspaceState extends WorkspaceLimitsConfig {
   onPromoteToParent?: WorkspaceToolsOptions["onPromoteToParent"];
   resourceMetrics?: WorkspaceToolsOptions["resourceMetrics"];
   deferSameRunStageCreate?: WorkspaceToolsOptions["deferSameRunStageCreate"];
+  hasPendingStageBoundary?: WorkspaceToolsOptions["hasPendingStageBoundary"];
+  deferFastUnfinishedStageClose?: WorkspaceToolsOptions["deferFastUnfinishedStageClose"];
+  onFastStageBoundaryDeferred?: WorkspaceToolsOptions["onFastStageBoundaryDeferred"];
 }
 
 interface ProjectionRuntimeConfig {
@@ -466,6 +469,9 @@ interface WorkspaceRuntimeConfig extends WorkspaceLimitsConfig {
   onPromoteToParent?: WorkspaceToolsOptions["onPromoteToParent"];
   resourceMetrics?: WorkspaceToolsOptions["resourceMetrics"];
   deferSameRunStageCreate?: WorkspaceToolsOptions["deferSameRunStageCreate"];
+  hasPendingStageBoundary?: WorkspaceToolsOptions["hasPendingStageBoundary"];
+  deferFastUnfinishedStageClose?: WorkspaceToolsOptions["deferFastUnfinishedStageClose"];
+  onFastStageBoundaryDeferred?: WorkspaceToolsOptions["onFastStageBoundaryDeferred"];
 }
 
 interface CompositionContext {
@@ -1067,6 +1073,33 @@ function resolveContextState(
         "contextState.workspace.deferSameRunStageCreate must be a function"
       );
     }
+    const hasPendingStageBoundary = value.workspace.hasPendingStageBoundary;
+    if (
+      hasPendingStageBoundary !== undefined &&
+      typeof hasPendingStageBoundary !== "function"
+    ) {
+      throw invalidConfiguration(
+        "contextState.workspace.hasPendingStageBoundary must be a function"
+      );
+    }
+    const deferFastUnfinishedStageClose = value.workspace.deferFastUnfinishedStageClose;
+    if (
+      deferFastUnfinishedStageClose !== undefined &&
+      typeof deferFastUnfinishedStageClose !== "function"
+    ) {
+      throw invalidConfiguration(
+        "contextState.workspace.deferFastUnfinishedStageClose must be a function"
+      );
+    }
+    const onFastStageBoundaryDeferred = value.workspace.onFastStageBoundaryDeferred;
+    if (
+      onFastStageBoundaryDeferred !== undefined &&
+      typeof onFastStageBoundaryDeferred !== "function"
+    ) {
+      throw invalidConfiguration(
+        "contextState.workspace.onFastStageBoundaryDeferred must be a function"
+      );
+    }
     const runtimeFactsProp = {
       ...(readRuntimeFacts === undefined
         ? {}
@@ -1098,6 +1131,30 @@ function resolveContextState(
             deferSameRunStageCreate:
               deferSameRunStageCreate as NonNullable<
                 ResolvedWorkspaceState["deferSameRunStageCreate"]
+              >,
+          }),
+      ...(hasPendingStageBoundary === undefined
+        ? {}
+        : {
+            hasPendingStageBoundary:
+              hasPendingStageBoundary as NonNullable<
+                ResolvedWorkspaceState["hasPendingStageBoundary"]
+              >,
+          }),
+      ...(deferFastUnfinishedStageClose === undefined
+        ? {}
+        : {
+            deferFastUnfinishedStageClose:
+              deferFastUnfinishedStageClose as NonNullable<
+                ResolvedWorkspaceState["deferFastUnfinishedStageClose"]
+              >,
+          }),
+      ...(onFastStageBoundaryDeferred === undefined
+        ? {}
+        : {
+            onFastStageBoundaryDeferred:
+              onFastStageBoundaryDeferred as NonNullable<
+                ResolvedWorkspaceState["onFastStageBoundaryDeferred"]
               >,
           }),
     };
@@ -2073,6 +2130,15 @@ async function createSessionComposition(
         ...(context.workspace.deferSameRunStageCreate === undefined
           ? {}
           : { deferSameRunStageCreate: context.workspace.deferSameRunStageCreate }),
+        ...(context.workspace.hasPendingStageBoundary === undefined
+          ? {}
+          : { hasPendingStageBoundary: context.workspace.hasPendingStageBoundary }),
+        ...(context.workspace.deferFastUnfinishedStageClose === undefined
+          ? {}
+          : { deferFastUnfinishedStageClose: context.workspace.deferFastUnfinishedStageClose }),
+        ...(context.workspace.onFastStageBoundaryDeferred === undefined
+          ? {}
+          : { onFastStageBoundaryDeferred: context.workspace.onFastStageBoundaryDeferred }),
       })) {
         tools.register(tool);
       }
@@ -4301,6 +4367,24 @@ export function createMindRuntimeInst(
             : {
                 deferSameRunStageCreate:
                   resolvedContextState.workspace.deferSameRunStageCreate,
+              }),
+          ...(resolvedContextState.workspace.hasPendingStageBoundary === undefined
+            ? {}
+            : {
+                hasPendingStageBoundary:
+                  resolvedContextState.workspace.hasPendingStageBoundary,
+              }),
+          ...(resolvedContextState.workspace.deferFastUnfinishedStageClose === undefined
+            ? {}
+            : {
+                deferFastUnfinishedStageClose:
+                  resolvedContextState.workspace.deferFastUnfinishedStageClose,
+              }),
+          ...(resolvedContextState.workspace.onFastStageBoundaryDeferred === undefined
+            ? {}
+            : {
+                onFastStageBoundaryDeferred:
+                  resolvedContextState.workspace.onFastStageBoundaryDeferred,
               }),
         };
 

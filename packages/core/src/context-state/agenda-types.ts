@@ -14,6 +14,7 @@ export interface AgendaItemSummary {
   note?: string;
   workspaceId?: string;
   attempts: number;
+  updatedAt?: number;
 }
 
 export interface AgendaItem extends AgendaItemSummary {

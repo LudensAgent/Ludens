@@ -76,6 +76,30 @@ describe("mode defaults", () => {
       trigger: { type: "game_event", event: "x", payload: {} },
     },
     {
+      label: "game event execution_completed uses execution_completed default",
+      trigger: { type: "game_event", event: "execution_completed", payload: {} },
+      mode: "fast",
+      source: "event",
+    },
+    {
+      label: "game event execution_failed uses execution_failed default",
+      trigger: { type: "game_event", event: "execution_failed", payload: {} },
+      mode: "fast",
+      source: "event",
+    },
+    {
+      label: "game event execution_important_event uses execution_completed default",
+      trigger: { type: "game_event", event: "execution_important_event", payload: {} },
+      mode: "fast",
+      source: "event",
+    },
+    {
+      label: "game event ludens.learning.opportunity uses execution_completed default",
+      trigger: { type: "game_event", event: "ludens.learning.opportunity", payload: {} },
+      mode: "fast",
+      source: "event",
+    },
+    {
       label: "agent wakeup without mode",
       trigger: { type: "scheduled", reason: "agent_wakeup" },
       mode: "fast",

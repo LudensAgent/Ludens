@@ -9314,6 +9314,46 @@ describe("Unified non-urgent completion escalation", () => {
         expectedConsumed: 1,
       },
       {
+        name: "game_event execution_failed escalates when not emergency",
+        trigger: { type: "game_event" as const, event: "execution_failed", payload: {} },
+        suggestedMode: "fast" as const,
+        emergency: false,
+        budgetPressure: false,
+        boundaryReason: "runtime escalation: stage boundary planning",
+        expectedMode: "deliberate" as const,
+        expectedConsumed: 1,
+      },
+      {
+        name: "game_event execution_important_event escalates when not emergency",
+        trigger: { type: "game_event" as const, event: "execution_important_event", payload: {} },
+        suggestedMode: "fast" as const,
+        emergency: false,
+        budgetPressure: false,
+        boundaryReason: "runtime escalation: stage boundary planning",
+        expectedMode: "deliberate" as const,
+        expectedConsumed: 1,
+      },
+      {
+        name: "game_event ludens.learning.opportunity escalates when not emergency",
+        trigger: { type: "game_event" as const, event: "ludens.learning.opportunity", payload: {} },
+        suggestedMode: "fast" as const,
+        emergency: false,
+        budgetPressure: false,
+        boundaryReason: "runtime escalation: stage boundary planning",
+        expectedMode: "deliberate" as const,
+        expectedConsumed: 1,
+      },
+      {
+        name: "scheduled agent_wakeup escalates when not emergency",
+        trigger: { type: "scheduled" as const, reason: "agent_wakeup" },
+        suggestedMode: "fast" as const,
+        emergency: false,
+        budgetPressure: false,
+        boundaryReason: "runtime escalation: stage boundary planning",
+        expectedMode: "deliberate" as const,
+        expectedConsumed: 1,
+      },
+      {
         name: "pre_plan does not consume strategic boundary escalation",
         trigger: { type: "scheduled" as const, reason: "pre_plan" },
         suggestedMode: "fast" as const,
@@ -9746,5 +9786,152 @@ describe("Unified non-urgent completion escalation", () => {
       "includes prefix-family rollup across all 5 tracked family items"
     );
     assert.ok(ctx.durableDepletions.every((entry) => entry.onlineMinutes > 0));
+  });
+
+  it("defers fast unfinished stage abandonment and fast no-stage creation to deliberate across game_event triggers", async (t) => {
+    const modelsSeen: string[] = [];
+    let toolBatches: Array<Array<{ id: string; name: string; arguments: Record<string, unknown> }>> = [];
+    const fx = await fixture({
+      modelFor: () => ({
+        id: "strategic-isolation-model",
+        async generate(request: ModelRequest) {
+          modelsSeen.push(request.model);
+          const nextBatch = toolBatches.shift();
+          if (nextBatch !== undefined && nextBatch.length > 0) {
+            return {
+              finishReason: "tool_calls" as const,
+              toolCalls: nextBatch,
+              metadata: { providerId: "fake", model: request.model },
+            };
+          }
+          return stopResponse();
+        },
+      }),
+    });
+    t.after(() => fx.cleanup());
+    await fx.profiles.create({
+      profileId: "alpha",
+      displayName: "Alpha",
+      persona: "I am careful.",
+      models: {
+        provider: { providerId: "fake" },
+        fast: "fast-model",
+        deliberate: "deliberate-model",
+      },
+      memoryScope: "per_world",
+    });
+    await fx.service.createSession(
+      spec({
+        driver: {
+          idleHeartbeatSeconds: 10,
+          modeDefaults: { first_run: "fast", idle_heartbeat: "fast" },
+        },
+      }),
+    );
+    await fx.service.start("session-1");
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+
+    const store = createWorkingContextStore({
+      persistence: createFileWorkingContextPersistence({
+        dataDir: join(fx.dataDir, "sessions", "session-1", "workspace"),
+      }),
+    });
+    const project = await store.create({
+      sessionId: port.sessionId,
+      horizon: "project",
+      goal: "Complete expedition",
+      select: false,
+    });
+    const stage = await store.create({
+      sessionId: port.sessionId,
+      horizon: "stage",
+      parentWorkspaceId: project.workspaceId,
+      goal: "Survey frontier",
+      checklist: ["Map north sector", "Verify target biome"],
+    });
+
+    // 1. Attempting to close an unfinished stage in fast mode is deferred and arms deliberate review.
+    toolBatches = [
+      [
+        {
+          id: "fast-abandon",
+          name: "context__workspace",
+          arguments: {
+            operation: "close",
+            workspaceId: stage.workspaceId,
+            summary: "Giving up early",
+          },
+        },
+      ],
+    ];
+    await port.runtime.run({ trigger: { type: "scheduled", reason: "idle_heartbeat" } });
+    assert.deepEqual(modelsSeen, ["fast-model", "fast-model"]);
+    assert.equal((await store.get(port.sessionId, stage.workspaceId))?.lifecycle, "open", "unfinished stage must stay open after fast close attempt");
+
+    // 2. Next turn triggered by game_event: execution_failed escalates to deliberate and allows closing.
+    modelsSeen.length = 0;
+    toolBatches = [
+      [
+        {
+          id: "delib-close",
+          name: "context__workspace",
+          arguments: {
+            operation: "close",
+            workspaceId: stage.workspaceId,
+            summary: "Closed after deliberate audit",
+          },
+        },
+      ],
+    ];
+    await port.runtime.run({ trigger: { type: "game_event", event: "execution_failed", payload: {} } });
+    assert.deepEqual(modelsSeen, ["deliberate-model", "deliberate-model"]);
+    assert.equal((await store.get(port.sessionId, stage.workspaceId))?.lifecycle, "closed");
+
+    // 3. Deliberate turn runs without creating a stage (consumes closed-stage boundary), leaving no active stage.
+    modelsSeen.length = 0;
+    toolBatches = [];
+    await port.runtime.run({ trigger: { type: "scheduled", reason: "idle_heartbeat" } });
+    assert.deepEqual(modelsSeen, ["deliberate-model"]);
+
+    // 4. Later fast turn attempting to create a stage under the open project defers once and re-arms deliberate.
+    modelsSeen.length = 0;
+    toolBatches = [
+      [
+        {
+          id: "fast-stale-create",
+          name: "context__workspace",
+          arguments: {
+            operation: "create",
+            horizon: "stage",
+            parentWorkspaceId: project.workspaceId,
+            goal: "Stale agenda stage",
+          },
+        },
+      ],
+    ];
+    await port.runtime.run({ trigger: { type: "game_event", event: "execution_completed", payload: {} } });
+    assert.deepEqual(modelsSeen, ["fast-model", "fast-model"]);
+    assert.equal(await store.getActive(port.sessionId), null, "fast no-stage create must be deferred");
+
+    // 5. Next game_event: execution_failed turn escalates to deliberate and creates the next stage cleanly.
+    modelsSeen.length = 0;
+    toolBatches = [
+      [
+        {
+          id: "delib-create",
+          name: "context__workspace",
+          arguments: {
+            operation: "create",
+            horizon: "stage",
+            parentWorkspaceId: project.workspaceId,
+            goal: "Deliberately verified stage",
+          },
+        },
+      ],
+    ];
+    await port.runtime.run({ trigger: { type: "game_event", event: "execution_failed", payload: {} } });
+    assert.deepEqual(modelsSeen, ["deliberate-model", "deliberate-model"]);
+    assert.equal((await store.getActive(port.sessionId))?.goal, "Deliberately verified stage");
   });
 });

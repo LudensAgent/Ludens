@@ -57,10 +57,76 @@ export interface WorkspaceToolsOptions {
    * strategic-boundary escalation to `deliberate` is not bypassed in-turn.
    */
   readonly deferSameRunStageCreate?: (context: ToolCallContext) => boolean;
+  /**
+   * Optional composition predicate returning true while a closed-stage or
+   * stage-review deliberate planning boundary is still pending across Runs.
+   */
+  readonly hasPendingStageBoundary?: (context: ToolCallContext) => boolean;
+  /**
+   * Optional composition predicate returning true when abandoning an unfinished
+   * stage inside a `fast` Run should defer to a `deliberate` review turn.
+   */
+  readonly deferFastUnfinishedStageClose?: (context: ToolCallContext) => boolean;
+  /**
+   * Optional composition hook invoked when a `fast`-mode stage close or create
+   * is deferred so the next non-emergency turn escalates to `deliberate`.
+   */
+  readonly onFastStageBoundaryDeferred?: (
+    context: ToolCallContext,
+    kind: "close" | "create",
+    workspaceId?: string
+  ) => void;
 }
 
 const STAGE_BOUNDARY_DEFER_MESSAGE =
   "Stage closed in fast mode. End this turn without creating the next stage so the next turn automatically opens in deliberate mode with the project ledger for next-stage planning.";
+
+const STAGE_PLANNING_DEFER_MESSAGE =
+  "No active stage is open in fast mode. End this turn without creating the next stage so the next turn automatically opens in deliberate mode with the project ledger and current live state for next-stage planning.";
+
+const FAST_UNFINISHED_STAGE_CLOSE_DEFER_MESSAGE =
+  "This stage still has unfinished checklist items in fast mode. End this turn without closing so the next turn automatically opens in deliberate mode with the full project ledger to decide whether to continue, adjust the method, suspend, or close.";
+
+function isStageUnfinishedAfterClose(
+  previous: WorkingContext | null,
+  checklistOps: readonly WorkingContextChecklistOp[] | undefined
+): boolean {
+  if (
+    previous === null ||
+    previous.horizon !== "stage" ||
+    previous.lifecycle !== "open" ||
+    previous.checklist === undefined ||
+    previous.checklist.length === 0
+  ) {
+    return false;
+  }
+  const statuses = new Map(previous.checklist.map((item) => [item.id, item.status]));
+  let addedPending = 0;
+  let droppedOpen = 0;
+  for (const op of checklistOps ?? []) {
+    if (op.op === "add") {
+      addedPending += 1;
+      continue;
+    }
+    const existing = statuses.get(op.id);
+    if (existing === undefined) continue;
+    if (op.op === "activate") statuses.set(op.id, "active");
+    else if (op.op === "mark_done") statuses.set(op.id, "done");
+    else if (op.op === "mark_blocked") statuses.set(op.id, "blocked");
+    else if (op.op === "reopen") statuses.set(op.id, "pending");
+    else if (op.op === "drop") {
+      if (existing !== "dropped" && existing !== "done") droppedOpen += 1;
+      statuses.set(op.id, "dropped");
+    }
+  }
+  if (addedPending > 0 || droppedOpen > 0) return true;
+  for (const status of statuses.values()) {
+    if (status === "pending" || status === "active" || status === "blocked") {
+      return true;
+    }
+  }
+  return false;
+}
 
 function invalid(
   message: string,
@@ -905,9 +971,42 @@ export function createWorkspaceTools(
 ): RegisteredTool[] {
   const store = options.store;
   let lastClosedStageRunId: string | undefined;
+  let lastDeferredCreateRunId: string | undefined;
+  let lastDeferredClose:
+    | { readonly workspaceId: string; readonly revision: number; readonly runId: string }
+    | undefined;
   const shouldDeferAfterStageClose = (context: ToolCallContext): boolean =>
     options.currentFacts?.(context)?.reasoningMode === "fast" &&
     options.deferSameRunStageCreate?.(context) === true;
+  const checkFastUnfinishedStageClose = (
+    context: ToolCallContext,
+    previous: WorkingContext | null,
+    checklistOps: readonly WorkingContextChecklistOp[] | undefined,
+    switchKind: WorkingContextSwitchKind | undefined
+  ): void => {
+    if (
+      switchKind === "survival_urgent" ||
+      options.currentFacts?.(context)?.reasoningMode !== "fast" ||
+      options.deferFastUnfinishedStageClose?.(context) !== true ||
+      !isStageUnfinishedAfterClose(previous, checklistOps) ||
+      previous === null
+    ) {
+      return;
+    }
+    const alreadyDeferredPriorRun =
+      lastDeferredClose !== undefined &&
+      lastDeferredClose.workspaceId === previous.workspaceId &&
+      lastDeferredClose.revision === previous.revision &&
+      lastDeferredClose.runId !== context.runId;
+    if (alreadyDeferredPriorRun) return;
+    lastDeferredClose = {
+      workspaceId: previous.workspaceId,
+      revision: previous.revision,
+      runId: context.runId,
+    };
+    options.onFastStageBoundaryDeferred?.(context, "close", previous.workspaceId);
+    throw invalid(FAST_UNFINISHED_STAGE_CLOSE_DEFER_MESSAGE);
+  };
   return [
     {
       name: CONTEXT_STATE_TOOL_NAMES.workspace,
@@ -923,6 +1022,10 @@ export function createWorkspaceTools(
       metadata: { contextState: "workspace" },
       handler: async (args, context) => {
         try {
+          if (options.currentFacts?.(context)?.reasoningMode === "deliberate") {
+            lastDeferredCreateRunId = undefined;
+            lastDeferredClose = undefined;
+          }
           const operation = requiredString(args, "operation");
           if (args.approach !== undefined && operation !== "create") {
             throw invalid("Use approach on create and setApproach on update.");
@@ -975,11 +1078,44 @@ export function createWorkspaceTools(
                 horizon !== "project" &&
                 select !== false &&
                 switchKind !== "survival_urgent" &&
-                lastClosedStageRunId !== undefined &&
-                lastClosedStageRunId === context.runId &&
                 shouldDeferAfterStageClose(context)
               ) {
-                throw invalid(STAGE_BOUNDARY_DEFER_MESSAGE);
+                if (
+                  lastClosedStageRunId !== undefined &&
+                  lastClosedStageRunId === context.runId
+                ) {
+                  options.onFastStageBoundaryDeferred?.(context, "create");
+                  throw invalid(STAGE_BOUNDARY_DEFER_MESSAGE);
+                }
+                const alreadyDeferredPriorRun =
+                  lastDeferredCreateRunId !== undefined &&
+                  lastDeferredCreateRunId !== context.runId;
+                if (!alreadyDeferredPriorRun) {
+                  if (options.hasPendingStageBoundary?.(context) === true) {
+                    lastDeferredCreateRunId = context.runId;
+                    options.onFastStageBoundaryDeferred?.(context, "create");
+                    throw invalid(STAGE_BOUNDARY_DEFER_MESSAGE);
+                  }
+                  if (options.onFastStageBoundaryDeferred !== undefined) {
+                    const active = await store.getActive(context.sessionId);
+                    const noOpenStage =
+                      active === null ||
+                      active.lifecycle !== "open" ||
+                      active.horizon === "project";
+                    if (noOpenStage) {
+                      const hasOpenProject =
+                        (active?.horizon === "project" && active.lifecycle === "open") ||
+                        (await store.list(context.sessionId)).some(
+                          (item) => item.horizon === "project" && item.lifecycle === "open"
+                        );
+                      if (hasOpenProject) {
+                        lastDeferredCreateRunId = context.runId;
+                        options.onFastStageBoundaryDeferred(context, "create");
+                        throw invalid(STAGE_PLANNING_DEFER_MESSAGE);
+                      }
+                    }
+                  }
+                }
               }
               const workspace = await store.create({
                 sessionId: context.sessionId,
@@ -1005,6 +1141,9 @@ export function createWorkspaceTools(
                 ...(anchors === undefined ? {} : { anchors }),
                 ...(needs === undefined ? {} : { needs }),
               });
+              if (workspace.horizon !== "project" && workspace.lifecycle === "open") {
+                lastDeferredCreateRunId = undefined;
+              }
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
                 workspaceWriteReceipt("create", workspace),
@@ -1039,6 +1178,9 @@ export function createWorkspaceTools(
                       ...(reopen === undefined ? {} : { reopen }),
                     }
               );
+              if (workspace.horizon !== "project" && workspace.lifecycle === "open") {
+                lastDeferredCreateRunId = undefined;
+              }
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
                 workspaceWriteReceipt("select", workspace),
@@ -1196,6 +1338,9 @@ export function createWorkspaceTools(
                 lifecycle === "closed"
                   ? await store.get(context.sessionId, workspaceId)
                   : null;
+              if (lifecycle === "closed") {
+                checkFastUnfinishedStageClose(context, previousForClose, checklistOps, switchKind);
+              }
               const workspace = await store.update({
                 sessionId: context.sessionId,
                 workspaceId,
@@ -1310,6 +1455,9 @@ export function createWorkspaceTools(
                 operation === "close"
                   ? await store.get(context.sessionId, workspaceId)
                   : null;
+              if (operation === "close") {
+                checkFastUnfinishedStageClose(context, previousForClose, checklistOps, switchKind);
+              }
               const parent = operation === "close" ? await reconcileCloseParent(options, close, args) : undefined;
               const workspace = summary !== undefined || checklistOps !== undefined
                 ? await store.update(close)
