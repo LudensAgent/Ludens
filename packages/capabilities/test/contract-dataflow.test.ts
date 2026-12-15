@@ -1146,3 +1146,185 @@ test("expression records interpret numeric literals in target contract units whi
     );
   }
 });
+
+test("requiredAnyOf validates schema definitions, runtime values, assignability, and IR expression records", () => {
+  const contractRef = { id: "fixture.retreat", version: "2" };
+  const retreatSchema: SkillDataSchema = {
+    type: "object",
+    fields: {
+      fromEntityId: stringSchema,
+      fromPosition: {
+        type: "object",
+        fields: { x: numberSchema, y: numberSchema, z: numberSchema },
+      },
+      distance: numberSchema,
+    },
+    optional: ["fromEntityId", "fromPosition", "distance"],
+    requiredAnyOf: [["fromEntityId", "fromPosition"]],
+  };
+
+  const parsed = readContractDefinition(
+    { ref: contractRef, input: retreatSchema, output: stringSchema },
+    contractRef,
+  );
+  assert.equal(parsed.input.type, "object");
+  if (parsed.input.type === "object") {
+    assert.deepEqual(parsed.input.requiredAnyOf, [["fromEntityId", "fromPosition"]]);
+  }
+
+  const invalidSchemas: ReadonlyArray<readonly [string, unknown]> = [
+    ["non-array requiredAnyOf", { type: "object", fields: { a: stringSchema, b: stringSchema }, requiredAnyOf: "a" }],
+    ["empty requiredAnyOf", { type: "object", fields: { a: stringSchema, b: stringSchema }, requiredAnyOf: [] }],
+    [
+      "too many requiredAnyOf groups",
+      {
+        type: "object",
+        fields: { a: stringSchema, b: stringSchema },
+        requiredAnyOf: Array.from({ length: 17 }, () => ["a", "b"]),
+      },
+    ],
+    ["group with fewer than 2 fields", { type: "object", fields: { a: stringSchema, b: stringSchema }, requiredAnyOf: [["a"]] }],
+    ["group with non-string entry", { type: "object", fields: { a: stringSchema, b: stringSchema }, requiredAnyOf: [["a", 1]] }],
+    ["group with duplicate field", { type: "object", fields: { a: stringSchema, b: stringSchema }, requiredAnyOf: [["a", "a"]] }],
+    ["group naming unknown field", { type: "object", fields: { a: stringSchema }, requiredAnyOf: [["a", "missing"]] }],
+    ["requiredAnyOf on non-object", { type: "string", requiredAnyOf: [["a", "b"]] }],
+  ];
+  for (const [label, input] of invalidSchemas) {
+    expectFailure(
+      () => readContractDefinition({ ref: contractRef, input, output: stringSchema }, contractRef),
+      "validation_unavailable",
+      label,
+    );
+  }
+
+  // Runtime value validation.
+  const validValues: ReadonlyArray<readonly [string, unknown]> = [
+    ["first field only", { fromEntityId: "42" }],
+    ["second field only", { fromPosition: { x: 1, y: 64, z: 2 } }],
+    ["both fields", { fromEntityId: "42", fromPosition: { x: 1, y: 64, z: 2 }, distance: 8 }],
+  ];
+  for (const [label, value] of validValues) {
+    assert.doesNotThrow(() => validateDataValue(retreatSchema, value, "inputs"), label);
+  }
+  assert.throws(
+    () => validateDataValue(retreatSchema, { distance: 8 }, "inputs"),
+    (error: unknown) => {
+      assert.ok(error instanceof SkillValidationFailure);
+      assert.equal(error.code, "contract_mismatch");
+      assert.match(error.message, /must provide at least one of: fromEntityId, fromPosition/);
+      return true;
+    },
+  );
+
+  // Static schema assignability.
+  const assignableSources: ReadonlyArray<readonly [string, SkillDataSchema]> = [
+    [
+      "required field satisfies requiredAnyOf group",
+      {
+        type: "object",
+        fields: { fromEntityId: stringSchema, distance: numberSchema },
+        optional: ["distance"],
+      },
+    ],
+    [
+      "matching requiredAnyOf satisfies target group",
+      {
+        type: "object",
+        fields: {
+          fromEntityId: stringSchema,
+          fromPosition: {
+            type: "object",
+            fields: { x: numberSchema, y: numberSchema, z: numberSchema },
+          },
+        },
+        optional: ["fromEntityId", "fromPosition"],
+        requiredAnyOf: [["fromEntityId", "fromPosition"]],
+      },
+    ],
+  ];
+  for (const [label, source] of assignableSources) {
+    assert.doesNotThrow(
+      () => assertSchemaAssignable(source, retreatSchema, "inputs"),
+      label,
+    );
+  }
+
+  const unassignableSources: ReadonlyArray<readonly [string, SkillDataSchema]> = [
+    [
+      "all optional without requiredAnyOf fails",
+      {
+        type: "object",
+        fields: { fromEntityId: stringSchema, distance: numberSchema },
+        optional: ["fromEntityId", "distance"],
+      },
+    ],
+    [
+      "wider source requiredAnyOf does not guarantee target group",
+      {
+        type: "object",
+        fields: {
+          fromEntityId: stringSchema,
+          fromPosition: {
+            type: "object",
+            fields: { x: numberSchema, y: numberSchema, z: numberSchema },
+          },
+          distance: numberSchema,
+        },
+        optional: ["fromEntityId", "fromPosition", "distance"],
+        requiredAnyOf: [["fromEntityId", "distance"]],
+      },
+    ],
+  ];
+  for (const [label, source] of unassignableSources) {
+    expectFailure(
+      () => assertSchemaAssignable(source, retreatSchema, "inputs"),
+      "contract_mismatch",
+      label,
+    );
+  }
+
+  // Static IR expression-record validation (catches missing origin in reflex/derived branches).
+  const flow = scope({
+    input: {
+      type: "object",
+      fields: {
+        entityId: stringSchema,
+        pos: {
+          type: "object",
+          fields: { x: numberSchema, y: numberSchema, z: numberSchema },
+        },
+      },
+    },
+  });
+  assert.doesNotThrow(() =>
+    validateExpressionRecord(
+      { fromEntityId: ref("input", ["entityId"]), distance: { type: "literal", value: 8 } },
+      retreatSchema,
+      flow,
+      "steps[0].inputs",
+    ),
+  );
+  assert.doesNotThrow(() =>
+    validateExpressionRecord(
+      { fromPosition: ref("input", ["pos"]), distance: { type: "literal", value: 8 } },
+      retreatSchema,
+      flow,
+      "steps[0].inputs",
+    ),
+  );
+  assert.throws(
+    () =>
+      validateExpressionRecord(
+        { distance: { type: "literal", value: 8 } },
+        retreatSchema,
+        flow,
+        "steps[0].inputs",
+      ),
+    (error: unknown) => {
+      assert.ok(error instanceof SkillValidationFailure);
+      assert.equal(error.code, "contract_mismatch");
+      assert.match(error.message, /must provide at least one of: fromEntityId, fromPosition/);
+      return true;
+    },
+  );
+});

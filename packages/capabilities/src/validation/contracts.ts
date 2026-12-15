@@ -54,6 +54,8 @@ export type SkillDataSchema =
       readonly type: "object";
       readonly fields: Readonly<Record<string, SkillDataSchema>>;
       readonly optional?: readonly string[];
+      /** Field groups of which at least one field in each group must be present. */
+      readonly requiredAnyOf?: readonly (readonly string[])[];
       readonly additional?: boolean;
       readonly description?: string;
     };
@@ -350,7 +352,7 @@ function readDataSchema(
   if (type === "object") {
     assertKnownKeys(
       object,
-      ["type", "fields", "optional", "additional", "description"],
+      ["type", "fields", "optional", "requiredAnyOf", "additional", "description"],
       path,
     );
     const fields = readRecord(object.fields, `${path}.fields`);
@@ -389,6 +391,53 @@ function readDataSchema(
         }
       }
     }
+    let requiredAnyOf: readonly (readonly string[])[] | undefined;
+    if (object.requiredAnyOf !== undefined) {
+      if (
+        !Array.isArray(object.requiredAnyOf) ||
+        object.requiredAnyOf.length === 0 ||
+        object.requiredAnyOf.length > 16
+      ) {
+        throw failure(
+          "validation_unavailable",
+          `${path}.requiredAnyOf`,
+          "must be a non-empty array of at most 16 field groups",
+        );
+      }
+      const parsedGroups: (readonly string[])[] = [];
+      for (const [groupIndex, rawGroup] of object.requiredAnyOf.entries()) {
+        if (
+          !Array.isArray(rawGroup) ||
+          rawGroup.length < 2 ||
+          !rawGroup.every((entry) => typeof entry === "string")
+        ) {
+          throw failure(
+            "validation_unavailable",
+            `${path}.requiredAnyOf[${groupIndex}]`,
+            "must be an array of at least 2 field names",
+          );
+        }
+        const uniqueGroup = [...new Set(rawGroup as string[])];
+        if (uniqueGroup.length !== rawGroup.length) {
+          throw failure(
+            "validation_unavailable",
+            `${path}.requiredAnyOf[${groupIndex}]`,
+            "must not repeat a field name",
+          );
+        }
+        for (const name of uniqueGroup) {
+          if (parsedFields[name] === undefined) {
+            throw failure(
+              "validation_unavailable",
+              `${path}.requiredAnyOf[${groupIndex}]`,
+              `names unknown field ${name}`,
+            );
+          }
+        }
+        parsedGroups.push(uniqueGroup);
+      }
+      requiredAnyOf = parsedGroups;
+    }
     if (
       object.additional !== undefined &&
       typeof object.additional !== "boolean"
@@ -403,6 +452,7 @@ function readDataSchema(
       type: "object",
       fields: parsedFields,
       ...(optional === undefined ? {} : { optional }),
+      ...(requiredAnyOf === undefined ? {} : { requiredAnyOf }),
       ...(object.additional === undefined
         ? {}
         : { additional: object.additional as boolean }),
@@ -785,6 +835,15 @@ export function validateDataValue(
         }
         validateDataValue(fieldSchema, value[name], `${path}.${name}`);
       }
+      for (const group of schema.requiredAnyOf ?? []) {
+        if (!group.some((fieldName) => Object.hasOwn(value, fieldName))) {
+          throw failure(
+            "contract_mismatch",
+            path,
+            `must provide at least one of: ${group.join(", ")} (expected ${compactSchemaHint(schema)})`,
+          );
+        }
+      }
       return;
     }
   }
@@ -948,6 +1007,24 @@ export function assertSchemaAssignable(
         );
       }
       assertSchemaAssignable(actualField, fieldSchema, `${path}.${name}`);
+    }
+    for (const group of expected.requiredAnyOf ?? []) {
+      const guaranteedByRequiredField = group.some(
+        (fieldName) =>
+          actualFields[fieldName] !== undefined &&
+          !isOptionalField(actual, fieldName),
+      );
+      const guaranteedByGroup = (actual.requiredAnyOf ?? []).some(
+        (actualGroup) =>
+          actualGroup.every((fieldName) => group.includes(fieldName)),
+      );
+      if (!guaranteedByRequiredField && !guaranteedByGroup) {
+        throw failure(
+          "contract_mismatch",
+          path,
+          `must guarantee at least one of: ${group.join(", ")}`,
+        );
+      }
     }
     return;
   }
@@ -1156,6 +1233,15 @@ export function validateExpressionRecord(
       scope,
       `${path}.${name}`,
     );
+  }
+  for (const group of expected.requiredAnyOf ?? []) {
+    if (!group.some((fieldName) => expressions[fieldName] !== undefined)) {
+      throw failure(
+        "contract_mismatch",
+        path,
+        `must provide at least one of: ${group.join(", ")}`,
+      );
+    }
   }
 }
 

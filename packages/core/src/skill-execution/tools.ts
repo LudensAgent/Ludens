@@ -420,8 +420,21 @@ export function createSkillExecutionTools(
   const pendingContinuationStops = new Map<string, {
     readonly executionId: string;
     readonly skillLabel: string;
+    readonly kind?: "continuation" | "standing_order";
   }>();
-  const readContinuationStop = async (executionId: string) => {
+  const inFlightLabel = (
+    kind: "continuation" | "standing_order" | undefined,
+    capitalized = false,
+  ): string => {
+    if (kind === "standing_order") {
+      return capitalized ? "Standing reflex" : "standing reflex";
+    }
+    return capitalized ? "Staged continuation" : "staged continuation";
+  };
+  const readContinuationStop = async (
+    executionId: string,
+    kind?: "continuation" | "standing_order",
+  ) => {
     if (options.getActiveContinuation?.()?.executionId === executionId) {
       return undefined;
     }
@@ -429,8 +442,12 @@ export function createSkillExecutionTools(
       return { executionId, status: "stopped" as const };
     }
     const snapshot = await options.runtime.getStatus(executionId);
-    return snapshot &&
-      (isExecutionTerminalStatus(snapshot.status) || snapshot.status === "unknown")
+    if (snapshot === null) {
+      return kind === "standing_order"
+        ? { executionId, status: "stopped" as const }
+        : undefined;
+    }
+    return isExecutionTerminalStatus(snapshot.status) || snapshot.status === "unknown"
       ? snapshot
       : undefined;
   };
@@ -520,7 +537,7 @@ export function createSkillExecutionTools(
       let inFlight = options.getActiveContinuation?.() ?? undefined;
       const pending = pendingContinuationStops.get(request.sessionId);
       if (inFlight === undefined && pending !== undefined) {
-        const stopped = await readContinuationStop(pending.executionId)
+        const stopped = await readContinuationStop(pending.executionId, pending.kind)
           .catch(() => undefined);
         if (stopped === undefined) {
           inFlight = pending;
@@ -529,9 +546,17 @@ export function createSkillExecutionTools(
         }
       }
       if (inFlight !== undefined) {
+        const subject = inFlight.kind === "standing_order"
+          ? `standing reflex ${inFlight.executionId} (${inFlight.skillLabel})`
+          : `your staged continuation ${inFlight.executionId} (${inFlight.skillLabel})`;
+        const queueHint =
+          inFlight.kind === "standing_order" &&
+          options.queueNextToolName !== undefined
+            ? `, stage the follow-up with ${options.queueNextToolName}`
+            : "";
         throw new ExecutionError(
           "resource_busy",
-          `your staged continuation ${inFlight.executionId} (${inFlight.skillLabel}) is already running in flight; wait for its automatic completion notification (do not poll ${SKILL_STATUS_TOOL_NAME} or schedule a wakeup merely to wait), cancel it with ${SKILL_CANCEL_TOOL_NAME}({ executionId: "${inFlight.executionId}" }), or pass replaceActive: true to cancel and replace it in one call`,
+          `${subject} is already running in flight; wait for its automatic completion notification (do not poll ${SKILL_STATUS_TOOL_NAME} or schedule a wakeup merely to wait)${queueHint}, cancel it with ${SKILL_CANCEL_TOOL_NAME}({ executionId: "${inFlight.executionId}" }), or pass replaceActive: true to cancel and replace it in one call`,
         );
       }
       const active = (await options.getActiveExecution?.()) ?? null;
@@ -628,10 +653,11 @@ export function createSkillExecutionTools(
       const tracked = options.getActiveContinuation?.();
       const inFlight = pendingContinuationStops.get(request.sessionId) ?? tracked;
       if (inFlight != null) {
+        const label = inFlightLabel(inFlight.kind, true);
         if (options.cancelActiveContinuation === undefined) {
           throw new ExecutionError(
             "resource_busy",
-            `Staged continuation ${inFlight.executionId} is running and cancellation is unavailable.`,
+            `${label} ${inFlight.executionId} is running and cancellation is unavailable.`,
           );
         }
         if (tracked?.executionId === inFlight.executionId) {
@@ -641,14 +667,14 @@ export function createSkillExecutionTools(
           await options.cancelActiveContinuation(inFlight.executionId, "replaced by agent");
         }
         const stopped = await waitForStop(
-          () => readContinuationStop(inFlight.executionId),
+          () => readContinuationStop(inFlight.executionId, inFlight.kind),
           replaceSettleWaitMs,
           signal,
         );
         if (stopped === undefined) {
           throw new ExecutionError(
             "resource_busy",
-            `Cancellation was requested for staged continuation ${inFlight.executionId}, but its stop is not confirmed.`,
+            `Cancellation was requested for ${inFlightLabel(inFlight.kind)} ${inFlight.executionId}, but its stop is not confirmed.`,
           );
         }
         pendingContinuationStops.delete(request.sessionId);
@@ -657,7 +683,7 @@ export function createSkillExecutionTools(
         if (next !== null) {
           throw new ExecutionError(
             "resource_busy",
-            `Staged continuation ${next.executionId} is already running.`,
+            `${inFlightLabel(next.kind, true)} ${next.executionId} is already running.`,
           );
         }
       }
@@ -683,7 +709,7 @@ export function createSkillExecutionTools(
       if (continuation !== null) {
         throw new ExecutionError(
           "resource_busy",
-          `Staged continuation ${continuation.executionId} is already running.`,
+          `${inFlightLabel(continuation.kind, true)} ${continuation.executionId} is already running.`,
         );
       }
       throwIfAborted();
@@ -934,11 +960,12 @@ export function createSkillExecutionTools(
         }
         const inFlight = options.getActiveContinuation?.() ?? null;
         if (inFlight !== null && inFlight.executionId === executionId) {
+          const label = inFlightLabel(inFlight.kind, true);
           if (turnId !== null && runningPolledInTurn.has(executionId)) {
             return {
               status: "failed",
               content: bounded(
-                `Staged continuation ${executionId} (${inFlight.skillLabel}) was already checked as running in this turn. Do not poll ${SKILL_STATUS_TOOL_NAME} again; end your turn now with plain text and wait for the automatic completion event.`,
+                `${label} ${executionId} (${inFlight.skillLabel}) was already checked as running in this turn. Do not poll ${SKILL_STATUS_TOOL_NAME} again; end your turn now with plain text and wait for the automatic completion event.`,
               ),
               externalExecutionId: executionId,
               metadata: { errorCode: "redundant_status_poll" },
@@ -950,7 +977,7 @@ export function createSkillExecutionTools(
           return {
             status: "completed",
             content: bounded(
-              `Staged continuation ${inFlight.executionId} (${inFlight.skillLabel}) is running in flight. Auto-notified on completion (do not poll ${SKILL_STATUS_TOOL_NAME} again; end your turn now with plain text, or cancel it with ${SKILL_CANCEL_TOOL_NAME}({ executionId: "${inFlight.executionId}" })).`,
+              `${label} ${inFlight.executionId} (${inFlight.skillLabel}) is running in flight. Auto-notified on completion (do not poll ${SKILL_STATUS_TOOL_NAME} again; end your turn now with plain text, or cancel it with ${SKILL_CANCEL_TOOL_NAME}({ executionId: "${inFlight.executionId}" })).`,
             ),
             externalExecutionId: inFlight.executionId,
             metadata: { executionStatus: "running" },
@@ -958,15 +985,22 @@ export function createSkillExecutionTools(
         }
         if (
           options.getActiveContinuation !== undefined &&
-          executionId.startsWith("queued_")
+          (executionId.startsWith("queued_") || executionId.startsWith("standing_"))
         ) {
+          const label = executionId.startsWith("standing_")
+            ? "Standing reflex"
+            : "Staged continuation";
           return {
             status: "failed",
             content: bounded(
-              `Staged continuation ${executionId} is not currently running in flight (it may have already finished, failed, or been cancelled; check your latest event observations instead of polling ${SKILL_STATUS_TOOL_NAME}).`,
+              `${label} ${executionId} is not currently running in flight (it may have already finished, failed, or been cancelled; check your latest event observations instead of polling ${SKILL_STATUS_TOOL_NAME}).`,
             ),
             externalExecutionId: executionId,
-            metadata: { errorCode: "continuation_not_in_flight" },
+            metadata: {
+              errorCode: executionId.startsWith("standing_")
+                ? "standing_order_not_in_flight"
+                : "continuation_not_in_flight",
+            },
           };
         }
         if (turnId !== null && runningPolledInTurn.has(executionId)) {
@@ -1036,10 +1070,35 @@ export function createSkillExecutionTools(
             "agent requested",
           );
           if (cancelled) {
+            const stopped =
+              cancelSettleWaitMs > 0 && options.runtime.getStatus !== undefined
+                ? await waitForStop(
+                    () => readContinuationStop(executionId, inFlight.kind),
+                    cancelSettleWaitMs,
+                    context.signal,
+                  )
+                : undefined;
+            if (stopped !== undefined) {
+              pendingContinuationStops.delete(context.sessionId);
+              return {
+                status: "completed",
+                content: bounded(
+                  `Cancellation of ${inFlightLabel(inFlight.kind)} ${executionId} (${inFlight.skillLabel}) was confirmed (${stopped.status}).`,
+                ),
+                externalExecutionId: executionId,
+                metadata: {
+                  cancelState: "confirmed",
+                  executionStatus: stopped.status,
+                },
+              };
+            }
+            if (options.runtime.getStatus !== undefined) {
+              pendingContinuationStops.set(context.sessionId, inFlight);
+            }
             return {
               status: "completed",
               content: bounded(
-                `Cancellation of staged continuation ${executionId} (${inFlight.skillLabel}) was requested, but the stop is not confirmed.`,
+                `Cancellation of ${inFlightLabel(inFlight.kind)} ${executionId} (${inFlight.skillLabel}) was requested, but the stop is not confirmed.`,
               ),
               externalExecutionId: executionId,
               metadata: { cancelState: "requested" },

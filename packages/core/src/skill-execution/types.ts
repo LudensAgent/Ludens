@@ -106,15 +106,17 @@ export interface SkillExecutionToolOptions {
   /** Optional continuation-staging tool name surfaced when an execution remains running. */
   readonly queueNextToolName?: string;
   /**
-   * Optional read-only inspection of an already-dispatched staged continuation
-   * so `skill__execute` / `skill__sequence` report the live in-flight fact
-   * instead of colliding with the Agent's own queued execution. If the L4
-   * status reader is unavailable, clearing this marker must mean the
-   * continuation has stopped.
+   * Optional read-only inspection of an already-dispatched composition-managed
+   * execution (a staged continuation or standing reflex) outside P6 so
+   * `skill__execute` / `skill__sequence` report the live in-flight fact and
+   * `replaceActive: true` / `skill__cancel` can cancel it instead of colliding
+   * on single-actor adapters. If the L4 status reader is unavailable, clearing
+   * this marker must mean the execution has stopped.
    */
   readonly getActiveContinuation?: () => {
     readonly executionId: string;
     readonly skillLabel: string;
+    readonly kind?: "continuation" | "standing_order";
   } | null;
   /**
    * Optional read-only inspection of any currently running P6 execution in

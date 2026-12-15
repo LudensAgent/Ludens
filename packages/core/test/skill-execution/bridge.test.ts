@@ -215,6 +215,7 @@ function fixture(
     readonly getActiveContinuation?: () => {
       readonly executionId: string;
       readonly skillLabel: string;
+      readonly kind?: "continuation" | "standing_order";
     } | null;
     readonly getActiveExecution?: () =>
       | Promise<{ readonly executionId: string; readonly label?: string } | null>
@@ -3827,5 +3828,143 @@ test("skill__cancel waits briefly to confirm stop and stays requested when uncon
     } finally {
       await baseFx.execution.shutdown();
     }
+  }
+});
+
+test("standing_order in-flight executions coordinate cleanly across execute, replaceActive, status, and cancel", async (t) => {
+  const standingId = "standing_session-1_ord_retreat_1";
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly l4Status: "cancelled" | "running" | "missing";
+    readonly expectedCancelState: "confirmed" | "requested";
+    readonly expectedReplaceOk: boolean;
+  }> = [
+    {
+      label: "L4 confirms standing_order cancellation",
+      l4Status: "cancelled",
+      expectedCancelState: "confirmed",
+      expectedReplaceOk: true,
+    },
+    {
+      label: "pre-start standing_order absent from L4 confirms stopped once marker clears",
+      l4Status: "missing",
+      expectedCancelState: "confirmed",
+      expectedReplaceOk: true,
+    },
+    {
+      label: "standing_order still running in L4 stays requested / resource_busy",
+      l4Status: "running",
+      expectedCancelState: "requested",
+      expectedReplaceOk: false,
+    },
+  ];
+
+  for (const tc of cases) {
+    await t.test(tc.label, async (t) => {
+      let active: {
+        readonly executionId: string;
+        readonly skillLabel: string;
+        readonly kind: "standing_order";
+      } | null = {
+        executionId: standingId,
+        skillLabel: "minecraft.java/move.retreat",
+        kind: "standing_order",
+      };
+      let cancelledBy = "";
+      let started = 0;
+      const value = fixture({
+        cancelSettleWaitMs: 65,
+        queueNextToolName: "skill__queue_next",
+        getActiveContinuation: () => active,
+        cancelActiveContinuation: async (executionId, reason) => {
+          if (active?.executionId !== executionId) return false;
+          cancelledBy = reason;
+          active = null;
+          return true;
+        },
+        continuationStatus: async (executionId) => {
+          assert.equal(executionId, standingId);
+          if (tc.l4Status === "missing") return null;
+          return {
+            executionId,
+            status: tc.l4Status,
+            summary: "standing reflex",
+            updatedAt: 3_000,
+            resultRefs: [],
+            completeness: "complete",
+          };
+        },
+        executionOverrides: {
+          async start() {
+            started += 1;
+            return completedReplacement;
+          },
+        },
+      });
+      t.after(() => value.execution.shutdown());
+
+      // 1. skill__execute without replaceActive surfaces standing reflex + queue hint.
+      const busy = await tool(value.tools, SKILL_EXECUTE_TOOL_NAME).handler(
+        { skill: REF, inputs: { target: "tree" } },
+        context(),
+      );
+      assert.equal(busy.status, "failed");
+      assert.equal(busy.metadata?.errorCode, "resource_busy");
+      assert.match(busy.content, /standing reflex standing_session-1_ord_retreat_1/);
+      assert.match(busy.content, /skill__queue_next/);
+      assert.equal(started, 0);
+
+      // 2. skill__status reports Standing reflex in flight and rejects duplicate poll.
+      const status = await tool(value.tools, SKILL_STATUS_TOOL_NAME).handler(
+        { executionId: standingId },
+        context(),
+      );
+      assert.equal(status.status, "completed");
+      assert.match(status.content, /Standing reflex standing_session-1_ord_retreat_1/);
+      const dupStatus = await tool(value.tools, SKILL_STATUS_TOOL_NAME).handler(
+        { executionId: standingId },
+        context(),
+      );
+      assert.equal(dupStatus.status, "failed");
+      assert.equal(dupStatus.metadata?.errorCode, "redundant_status_poll");
+
+      // 3. skill__cancel settles according to L4 evidence.
+      const cancelRes = await tool(value.tools, SKILL_CANCEL_TOOL_NAME).handler(
+        { executionId: standingId },
+        context(),
+      );
+      assert.equal(cancelRes.status, "completed");
+      assert.equal(cancelledBy, "agent requested");
+      assert.equal(cancelRes.metadata?.cancelState, tc.expectedCancelState);
+      assert.match(cancelRes.content, /Cancellation of standing reflex standing_session-1_ord_retreat_1/);
+
+      // 4. After marker clears, status reports standing_order_not_in_flight.
+      const afterStatus = await tool(value.tools, SKILL_STATUS_TOOL_NAME).handler(
+        { executionId: standingId },
+        { ...context(), turnId: "turn-2" },
+      );
+      assert.equal(afterStatus.status, "failed");
+      assert.equal(afterStatus.metadata?.errorCode, "standing_order_not_in_flight");
+
+      // 5. Re-arm active standing reflex and verify replaceActive: true behavior.
+      active = {
+        executionId: standingId,
+        skillLabel: "minecraft.java/move.retreat",
+        kind: "standing_order",
+      };
+      const replaced = await tool(value.tools, SKILL_EXECUTE_TOOL_NAME).handler(
+        { skill: REF, inputs: { target: "tree" }, replaceActive: true },
+        { ...context(), toolCallId: "tc-replace" },
+      );
+      assert.equal(cancelledBy, "replaced by agent");
+      if (tc.expectedReplaceOk) {
+        assert.equal(started, 1);
+        assert.equal(replaced.metadata?.replacedExecutionId, standingId);
+      } else {
+        assert.equal(started, 0);
+        assert.equal(replaced.metadata?.errorCode, "resource_busy");
+        assert.match(replaced.content, /standing reflex standing_session-1_ord_retreat_1/);
+      }
+    });
   }
 });
