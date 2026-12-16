@@ -25,6 +25,7 @@ import type {
 import {
   isExecutionClosed,
   isExecutionTerminalStatus,
+  isSettledUnknownSnapshot,
 } from "@ludensagent/core/execution/types.ts";
 import {
   validateExecutionBinding,
@@ -235,9 +236,13 @@ function holdsResources(record: ExecutionControlRecord): boolean {
 }
 
 function isPending(record: ExecutionControlRecord): boolean {
-  if (record.phase === "rejected") {
-    // Rejection is terminal for the start handshake, but independent pending
-    // categories (unsettled notices, ref sync, cancel intent) still surface.
+  if (
+    record.phase === "rejected" ||
+    isSettledUnknownSnapshot(record.lastKnown)
+  ) {
+    // Rejection and executor-settled unknown outcomes are closed at the
+    // control plane, though independent pending categories (unsettled notices,
+    // ref sync, cancel intent) still surface.
     return (
       record.refSync === "pending" ||
       record.notifications.some((entry) => entry.stage !== "settled") ||

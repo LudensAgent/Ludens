@@ -1610,9 +1610,15 @@ export function createSessionManager(
             `execution ${validated.externalExecutionId} is already bound to different facts`
           );
         }
+        const monotonicUpgradeFromUnknown =
+          existing.status === "unknown" &&
+          (validated.status === "completed" ||
+            validated.status === "failed" ||
+            validated.status === "cancelled");
         if (
           existing.status !== "running" &&
-          existing.status !== validated.status
+          existing.status !== validated.status &&
+          !monotonicUpgradeFromUnknown
         ) {
           throw new SessionError(
             "invalid_transition",

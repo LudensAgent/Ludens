@@ -49,11 +49,13 @@ function snapshotFor(input: {
   readonly summary: string;
   readonly updatedAt: number;
   readonly resultRefs: readonly string[];
+  readonly settled?: boolean;
   readonly error?: { readonly code: string; readonly message: string };
 }): ExecutionSnapshot {
   return {
     executionId: input.executionId,
     status: skillStatus(input.status),
+    ...(input.settled === undefined ? {} : { settled: input.settled }),
     observedAt: input.updatedAt,
     summary: input.summary,
     resultRefs: [...input.resultRefs],
@@ -91,6 +93,8 @@ function eventFor(
             summary: event.summary,
             updatedAt: event.occurredAt,
             resultRefs: event.resultRefs,
+            ...(event.settled === undefined ? {} : { settled: event.settled }),
+            ...(event.error === undefined ? {} : { error: event.error }),
           }),
         }
       : {}),
@@ -222,6 +226,8 @@ export function createSkillExecutionPort(
         summary: outcome.summary,
         updatedAt: clock(),
         resultRefs: [resultRefFor(materialRef)],
+        ...(outcome.settled === undefined ? {} : { settled: outcome.settled }),
+        ...(outcome.error === undefined ? {} : { error: outcome.error }),
       }),
     };
   };
@@ -232,8 +238,9 @@ export function createSkillExecutionPort(
     const status = await options.runtime.getStatus(executionId);
     if (status === null) {
       // A known execution record with no L4 material is an unconfirmed
-      // outcome, not a transient query failure. Surface it as an unknown
-      // snapshot so P6 records unknown rather than reusing "running".
+      // outcome, not a transient query failure. Surface it as an unsettled
+      // unknown snapshot so P6 records control-plane uncertainty rather than
+      // reusing "running".
       return {
         kind: "known",
         snapshot: snapshotFor({
@@ -253,6 +260,7 @@ export function createSkillExecutionPort(
         summary: status.summary,
         updatedAt: status.updatedAt,
         resultRefs: status.resultRefs,
+        ...(status.settled === undefined ? {} : { settled: status.settled }),
         ...(status.error === undefined ? {} : { error: status.error }),
       }),
     };

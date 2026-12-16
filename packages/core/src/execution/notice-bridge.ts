@@ -9,6 +9,7 @@ import {
 import {
   isExecutionClosed,
   isExecutionTerminalStatus,
+  isSettledUnknownSnapshot,
   type ExecutionControlRecord,
   type ExecutionNotice,
   type ExecutionNoticeDeliveryResult,
@@ -630,9 +631,10 @@ export function createExecutionNoticeBridge(
         inspection.receiptUnknownOutcome === true &&
         inspection.externalExecutionId === notice.executionId &&
         currentRecord !== null &&
-        !isExecutionClosed(currentRecord) &&
-        currentRecord.knowledge === "unknown" &&
-        currentRecord.lastIssue?.code === "unknown_status"
+        (isSettledUnknownSnapshot(currentRecord.lastKnown) ||
+          (!isExecutionClosed(currentRecord) &&
+            currentRecord.knowledge === "unknown" &&
+            currentRecord.lastIssue?.code === "unknown_status"))
       ) {
         return settle(
           delivery,
@@ -860,10 +862,12 @@ export async function settleClosingWakeups(
       if (
         !isExecutionClosed(record) ||
         record.refSync === "pending" ||
-        !record.notifications.some(isClosingWakeupNotice) ||
+        !record.notifications.some((entry) =>
+          isClosingWakeupNotice(entry, record)
+        ) ||
         record.notifications.some(
           (entry) =>
-            entry.stage !== "settled" && !isClosingWakeupNotice(entry)
+            entry.stage !== "settled" && !isClosingWakeupNotice(entry, record)
         )
       ) {
         continue;
@@ -876,14 +880,15 @@ export async function settleClosingWakeups(
           current.refSync === "pending" ||
           current.notifications.some(
             (entry) =>
-              entry.stage !== "settled" && !isClosingWakeupNotice(entry)
+              entry.stage !== "settled" &&
+              !isClosingWakeupNotice(entry, current)
           )
         ) {
           break;
         }
         let changed = 0;
         const notifications = current.notifications.map((entry) => {
-          if (!isClosingWakeupNotice(entry)) {
+          if (!isClosingWakeupNotice(entry, current)) {
             return entry;
           }
           changed += 1;

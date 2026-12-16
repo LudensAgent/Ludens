@@ -48,7 +48,9 @@ import type {
 } from "@ludensagent/core/execution/types.ts";
 import {
   isExecutionClosed,
+  isExecutionSnapshotSettled,
   isExecutionTerminalStatus,
+  isSettledUnknownSnapshot,
   type ExecutionTerminalStatus,
   type NoticeDeliveryRecord,
 } from "@ludensagent/core/execution/types.ts";
@@ -137,10 +139,20 @@ type KnownSnapshot = ExecutionSnapshot & {
   status: Exclude<ExecutionStatus, "unknown">;
 };
 
+type ProjectableSnapshot =
+  | KnownSnapshot
+  | (ExecutionSnapshot & { status: "unknown"; settled: true });
+
 function isKnownSnapshot(
   snapshot: ExecutionSnapshot
 ): snapshot is KnownSnapshot {
   return snapshot.status !== "unknown";
+}
+
+function isProjectableSnapshot(
+  snapshot: ExecutionSnapshot
+): snapshot is ProjectableSnapshot {
+  return isKnownSnapshot(snapshot) || isSettledUnknownSnapshot(snapshot);
 }
 
 /** Latest durable progress derived from the bounded one-owner history. */
@@ -320,6 +332,24 @@ function buildTerminalNotice(
       ? {}
       : { revision: snapshot.revision }),
     type: status,
+    occurredAt: snapshot.observedAt,
+    summary: snapshot.summary,
+    resultRefs: snapshot.resultRefs ?? [],
+  };
+}
+
+function buildSettledUnknownNotice(
+  record: ExecutionControlRecord,
+  snapshot: ExecutionSnapshot
+): ExecutionNotice {
+  return {
+    id: noticeId(record.executionId, "settled:unknown"),
+    executionId: record.executionId,
+    origin: record.origin,
+    ...(snapshot.revision === undefined
+      ? {}
+      : { revision: snapshot.revision }),
+    type: "important_event",
     occurredAt: snapshot.observedAt,
     summary: snapshot.summary,
     resultRefs: snapshot.resultRefs ?? [],
@@ -514,7 +544,7 @@ export function createExecutionRuntime(
 
   const projectRef = async (
     record: ExecutionControlRecord,
-    snapshot: KnownSnapshot
+    snapshot: ProjectableSnapshot
   ): Promise<{
     record: ExecutionControlRecord;
     refSync: "synced" | "pending";
@@ -526,7 +556,7 @@ export function createExecutionRuntime(
         : snapshot.status;
     const needsProjection =
       record.refSync !== "synced" ||
-      isExecutionTerminalStatus(snapshot.status);
+      isExecutionSnapshotSettled(snapshot);
     if (!needsProjection) {
       return { record, refSync: "synced" };
     }
@@ -663,6 +693,42 @@ export function createExecutionRuntime(
         };
       }
 
+      if (isSettledUnknownSnapshot(existing)) {
+        if (isSettledUnknownSnapshot(snapshot)) {
+          if (record.refSync === "synced") {
+            return { snapshot: existing, refSync: "synced" };
+          }
+          const projected = await projectRef(record, existing);
+          return {
+            snapshot: projected.record.lastKnown ?? existing,
+            refSync: projected.refSync,
+          };
+        }
+        if (!isExecutionTerminalStatus(snapshot.status)) {
+          if (isKnownSnapshot(snapshot)) {
+            const next: ExecutionControlRecord = {
+              ...record,
+              version: record.version + 1,
+              updatedAt: now,
+              lastIssue: {
+                code: "stale_snapshot",
+                message: "late event ignored after a settled unknown state",
+              },
+            };
+            await journal.compareAndSet(next, record.version);
+            await remember(next);
+            return {
+              snapshot: existing,
+              refSync: next.refSync === "synced" ? "synced" : "pending",
+            };
+          }
+          return {
+            snapshot: existing,
+            refSync: record.refSync === "synced" ? "synced" : "pending",
+          };
+        }
+      }
+
       if (
         existing?.revision !== undefined &&
         snapshot.revision !== undefined &&
@@ -704,6 +770,43 @@ export function createExecutionRuntime(
         return {
           snapshot: existing,
           refSync: record.refSync === "synced" ? "synced" : "pending",
+        };
+      }
+
+      if (isSettledUnknownSnapshot(snapshot)) {
+        const settledNotice = buildSettledUnknownNotice(record, snapshot);
+        const addedNotice = !record.notifications.some(
+          (entry) => entry.notice.id === settledNotice.id
+        );
+        const next: ExecutionControlRecord = {
+          ...record,
+          version: record.version + 1,
+          updatedAt: now,
+          phase:
+            record.phase === "prepared" ||
+            record.phase === "dispatching" ||
+            record.phase === "uncertain"
+              ? "accepted"
+              : record.phase,
+          knowledge: "unknown",
+          lastKnown: withLatestProgress(record, snapshot),
+          lastIssue: {
+            code: "unknown_status",
+            message: unknownIssueMessage(snapshot),
+          },
+          notifications: addedNotice
+            ? [...record.notifications, pendingNotice(settledNotice)]
+            : record.notifications,
+        };
+        await journal.compareAndSet(next, record.version);
+        await remember(next);
+        if (addedNotice) {
+          notifyNotice(next.executionId);
+        }
+        const projected = await projectRef(next, snapshot);
+        return {
+          snapshot: projected.record.lastKnown ?? snapshot,
+          refSync: projected.refSync,
         };
       }
 
@@ -1204,6 +1307,17 @@ export function createExecutionRuntime(
     event: ExternalExecutionEvent
   ): Promise<void> => {
     if (event.type === "important_event") {
+      if (isSettledUnknownSnapshot(event.snapshot)) {
+        await applySnapshotWithRetry(event.executionId, {
+          ...event.snapshot,
+          revision: event.snapshot.revision ?? event.revision,
+          ...(event.snapshot.resultRefs === undefined &&
+          event.resultRefs !== undefined
+            ? { resultRefs: event.resultRefs }
+            : {}),
+        });
+        return;
+      }
       await recordImportantNotice(event);
       return;
     }
@@ -1516,7 +1630,7 @@ export function createExecutionRuntime(
         );
         if (
           statusReply.kind === "known" &&
-          isKnownSnapshot(statusReply.snapshot)
+          isProjectableSnapshot(statusReply.snapshot)
         ) {
           reconciled = statusReply.snapshot;
         }
@@ -1695,10 +1809,10 @@ export function createExecutionRuntime(
       }
       if (
         current.lastKnown !== undefined &&
-        isExecutionTerminalStatus(current.lastKnown.status)
+        isExecutionSnapshotSettled(current.lastKnown)
       ) {
-        // A terminal fact that landed while the Port query was in flight must
-        // not be downgraded to unknown.
+        // A terminal or settled-unknown fact that landed while the Port query
+        // was in flight must not be downgraded to unsettled unknown.
         snapshot = current.lastKnown;
         return;
       }
@@ -2439,7 +2553,7 @@ export function createExecutionRuntime(
     });
     const items = page.records
       .map((record) => record.lastKnown ?? synthesizeSnapshot(record))
-      .filter((snapshot) => !isExecutionTerminalStatus(snapshot.status));
+      .filter((snapshot) => !isExecutionSnapshotSettled(snapshot));
     return {
       items,
       ...(page.nextCursor === undefined
@@ -2454,15 +2568,13 @@ export function createExecutionRuntime(
     const snapshot = record.lastKnown;
     if (
       snapshot === undefined ||
-      !isExecutionTerminalStatus(snapshot.status)
+      !isExecutionSnapshotSettled(snapshot)
     ) {
       return record;
     }
-    const notice = buildTerminalNotice(
-      record,
-      snapshot,
-      snapshot.status
-    );
+    const notice = isExecutionTerminalStatus(snapshot.status)
+      ? buildTerminalNotice(record, snapshot, snapshot.status)
+      : buildSettledUnknownNotice(record, snapshot);
     if (
       record.notifications.some(
         (entry) => entry.notice.id === notice.id
@@ -2921,7 +3033,7 @@ export function createExecutionRuntime(
 
       if (
         record.lastKnown === undefined ||
-        !isExecutionTerminalStatus(record.lastKnown.status)
+        !isExecutionSnapshotSettled(record.lastKnown)
       ) {
         try {
           const reply = validateExternalStatusReply(
@@ -2994,11 +3106,11 @@ export function createExecutionRuntime(
         }
       }
 
-      // Terminal-first: only a still non-terminal execution may replay
-      // progress. The status reconciliation above is authoritative.
+      // Terminal-first: only a still-open execution may replay progress.
+      // The status reconciliation above is authoritative.
       if (
         record.lastKnown === undefined ||
-        !isExecutionTerminalStatus(record.lastKnown.status)
+        !isExecutionSnapshotSettled(record.lastKnown)
       ) {
         try {
           record = await reconcileProgressReplay(record, report, signal);
@@ -3030,7 +3142,7 @@ export function createExecutionRuntime(
       if (
         record.refSync === "pending" &&
         record.lastKnown !== undefined &&
-        isKnownSnapshot(record.lastKnown)
+        isProjectableSnapshot(record.lastKnown)
       ) {
         try {
           const projected = await projectRef(record, record.lastKnown);
