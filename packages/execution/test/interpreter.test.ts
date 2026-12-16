@@ -2529,3 +2529,28 @@ test("a pending nested derived call resolves remaining paths across closures", a
   );
   await runtime.shutdown();
 });
+
+test("multi-step sequence terminal summary preserves up to 200 chars per step before bounding", async () => {
+  const longEyeSummary =
+    "use_item ender_eye observed eye_of_ender entityId=462666: bearing=193.4° S, outcome=dropped (dropEntityId=462670 at (823.58,88.00,-1426.82); landed on grass_block)";
+  const overLimitSummary = "x".repeat(260);
+  let calls = 0;
+  const ir = document(sequence(call("throw"), call("obs")));
+  const { runtime, executionId } = await executeDerived(ir, {
+    adapterOptions: {
+      invoke: async (request) => {
+        calls += 1;
+        return {
+          ...completedResult(request.operationId),
+          summary: calls === 1 ? longEyeSummary : overLimitSummary,
+        };
+      },
+    },
+  });
+  const done = await waitForStatus(runtime, executionId, "completed");
+  const text = done?.summary ?? "";
+  assert.ok(text.includes("bearing=193.4° S"), text);
+  assert.ok(text.includes("outcome=dropped (dropEntityId=462670"), text);
+  assert.ok(text.includes("obs: " + "x".repeat(197) + "..."), text);
+  await runtime.shutdown();
+});
