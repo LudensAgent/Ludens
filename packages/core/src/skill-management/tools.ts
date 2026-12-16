@@ -87,6 +87,12 @@ export interface SkillManagementContexts {
   readonly lifecycle: RegistryContext;
 }
 
+export type DerivedSkillArtifactFormat = "ludens.skill-js" | "ludens.skill-ir";
+
+const DEFAULT_ALLOWED_DERIVED_FORMATS: readonly DerivedSkillArtifactFormat[] = [
+  "ludens.skill-js",
+];
+
 export interface SkillManagementToolOptions {
   readonly registry: SkillRegistry;
   readonly reader: SkillBehaviorReader;
@@ -115,6 +121,12 @@ export interface SkillManagementToolOptions {
   };
   /** Optional composition-supplied hint pointing callers to the Skill authoring guide. */
   readonly authoringGuideHint?: string;
+  /**
+   * Allowed artifact formats for `derive` and `revise` operations.
+   * Defaults to `["ludens.skill-js"]`; Schema-1 IR (`ludens.skill-ir`) is
+   * reserved for event-triggered standing reflexes (`reflex__design`).
+   */
+  readonly allowedDerivedFormats?: readonly DerivedSkillArtifactFormat[];
 }
 
 const MAX_CONTENT_CHARS = 16_000;
@@ -323,6 +335,27 @@ async function normalizeDerivedPayload(
       } catch {
         // Leave malformed JSON string untouched so L6 validator reports the exact error.
       }
+    }
+    const allowedFormats =
+      options.allowedDerivedFormats ?? DEFAULT_ALLOWED_DERIVED_FORMATS;
+    const isIrDoc =
+      parsedDoc !== null &&
+      (parsedDoc.format === "ludens.skill-ir" ||
+        (parsedDoc.format === undefined && parsedDoc.root !== undefined));
+    if (isIrDoc && !allowedFormats.includes("ludens.skill-ir")) {
+      throw new ExecutionError(
+        "invalid_input",
+        'Derived Skill IR authoring ("ludens.skill-ir") is disabled; author derived Skills in "ludens.skill-js" instead, or use reflex__design for event-triggered IR standing orders.',
+      );
+    }
+    if (
+      parsedDoc?.format === "ludens.skill-js" &&
+      !allowedFormats.includes("ludens.skill-js")
+    ) {
+      throw new ExecutionError(
+        "invalid_input",
+        'Derived Skill JS authoring ("ludens.skill-js") is disabled for this session.',
+      );
     }
     if (parsedDoc?.format === "ludens.skill-js") {
       let dependencies = parsedDoc.dependencies;
@@ -976,7 +1009,7 @@ export function createSkillManagementTools(
   const tool: RegisteredTool = {
     name: SKILL_MANAGE_TOOL_NAME,
     description:
-      `Manage derived Skills (one explicit operation per call). Lifecycle: derive/revise -> validate ({ref}) -> skill__execute trial -> promote_after_trial ({executionId} or {ref, executionId}), or record_trial then publish. Accepts readable skill names or SkillRef for refs, IR call targets and JS dependencies; mutationId and expectedRevision auto-resolve when omitted.${guideSuffix} Truncated output returns {truncated, preview}.`,
+      `Manage derived Skills (one explicit operation per call). Lifecycle: derive/revise -> validate ({ref}) -> skill__execute trial -> promote_after_trial ({executionId} or {ref, executionId}), or record_trial then publish. Accepts readable skill names or SkillRef for refs and JS dependencies; mutationId and expectedRevision auto-resolve when omitted.${guideSuffix} Truncated output returns {truncated, preview}.`,
     parameters: {
       type: "object",
       properties: {

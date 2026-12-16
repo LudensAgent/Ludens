@@ -5263,22 +5263,15 @@ describe("createSessionRuntime", () => {
                               id: "grid.step_east_twice",
                               version: "1.0.0",
                               content: {
-                                format: "ludens.skill-ir",
+                                format: "ludens.skill-js",
                                 schemaVersion: 1,
-                                root: {
-                                  type: "sequence",
-                                  steps: [
-                                    {
-                                      type: "call",
-                                      callId: "s1",
-                                      target: "grid.move_step",
-                                      inputs: { target: { type: "literal", value: "east" } },
-                                    },
-                                  ],
+                                inputSchema: { type: "object", fields: {} },
+                                outputSchema: {
+                                  type: "object",
+                                  fields: { skill: { type: "string" } },
                                 },
-                                outputs: {
-                                  skill: { type: "literal", value: "grid.step_east_twice" },
-                                },
+                                dependencies: { move: "grid.move_step" },
+                                code: "await api.call('move', { target: 'east' }); return { skill: 'grid.step_east_twice' };",
                               },
                             },
                           },
@@ -5593,22 +5586,15 @@ describe("createSessionRuntime", () => {
               id: "grid.step_revised",
               version,
               content: {
-                format: "ludens.skill-ir",
+                format: "ludens.skill-js",
                 schemaVersion: 1,
-                root: {
-                  type: "sequence",
-                  steps: [
-                    {
-                      type: "call",
-                      callId: "s1",
-                      target: "grid.move_step",
-                      inputs: { target: { type: "literal", value: stepTarget } },
-                    },
-                  ],
+                inputSchema: { type: "object", fields: {} },
+                outputSchema: {
+                  type: "object",
+                  fields: { skill: { type: "string" } },
                 },
-                outputs: {
-                  skill: { type: "literal", value: "grid.step_revised" },
-                },
+                dependencies: { move: "grid.move_step" },
+                code: `await api.call('move', { target: ${JSON.stringify(stepTarget)} }); return { skill: 'grid.step_revised' };`,
               },
             },
           },

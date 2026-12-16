@@ -1502,6 +1502,10 @@ export function createReflexDesignSubagent(
       : options.reasoning;
 
   const jobsBySession = new Map<string, ReflexDesignJobRecord[]>();
+  const runningStatusPolledBySession = new Map<
+    string,
+    { readonly turnId: string; readonly jobIds: Set<string> }
+  >();
   let activeWorker: {
     readonly jobId: string;
     readonly sessionId: string;
@@ -1851,6 +1855,28 @@ export function createReflexDesignSubagent(
         if (job === undefined) {
           return failedTool("reflex design job was not found", "not_found");
         }
+        const turnId =
+          typeof context.turnId === "string" && context.turnId.length > 0
+            ? context.turnId
+            : null;
+        if (turnId !== null) {
+          let turnState = runningStatusPolledBySession.get(sessionId);
+          if (turnState === undefined || turnState.turnId !== turnId) {
+            turnState = { turnId, jobIds: new Set<string>() };
+            runningStatusPolledBySession.set(sessionId, turnState);
+          }
+          if (job.status === "running") {
+            if (turnState.jobIds.has(job.jobId)) {
+              return failedTool(
+                `reflex design job "${job.jobId}" was already checked as running in this turn; wait for automatic completion notification instead of polling status.`,
+                "redundant_status_poll",
+              );
+            }
+            turnState.jobIds.add(job.jobId);
+          } else {
+            turnState.jobIds.delete(job.jobId);
+          }
+        }
         return {
           status: "completed",
           content: JSON.stringify({ job }),
@@ -1995,6 +2021,7 @@ export function createReflexDesignSubagent(
     },
     async dispose() {
       disposed = true;
+      runningStatusPolledBySession.clear();
       if (activeWorker !== null) {
         const pending = activeWorker.promise;
         activeWorker.controller.abort();

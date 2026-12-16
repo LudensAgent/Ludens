@@ -1296,10 +1296,10 @@ describe("learning tools and delivery", () => {
     });
     const normalizer = source.normalizerFor("ses_1");
     const cases = [
-      { severity: "severe", occurrences: 1, urgency: "critical", hint: "deliberate_wakeup" },
-      { severity: "severe", occurrences: 2, urgency: "critical", hint: "fast_wakeup" },
-      { severity: "severe", occurrences: 24, urgency: "critical", hint: "fast_wakeup" },
-      { severity: "notable", occurrences: 1, urgency: "high", hint: "fast_wakeup" },
+      { severity: "severe", occurrences: 1, urgency: "normal", hint: "deliberate_wakeup" },
+      { severity: "severe", occurrences: 2, urgency: "normal", hint: "fast_wakeup" },
+      { severity: "severe", occurrences: 24, urgency: "normal", hint: "fast_wakeup" },
+      { severity: "notable", occurrences: 1, urgency: "normal", hint: "fast_wakeup" },
     ] as const;
     for (const [index, { severity, occurrences, urgency, hint }] of cases.entries()) {
       const label = `${severity} occurrence ${occurrences}`;

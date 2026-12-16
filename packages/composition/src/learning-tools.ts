@@ -1040,7 +1040,7 @@ export function createLearningEventSource(
       source: LEARNING_EVENT_SOURCE_ID,
       category: "learning",
       type: "ludens.learning.opportunity",
-      urgency: opportunity.severity === "severe" ? "critical" : "high",
+      urgency: "normal",
       summary: JSON.stringify({
         opportunityId: opportunity.opportunityId,
         kind: opportunity.kind,

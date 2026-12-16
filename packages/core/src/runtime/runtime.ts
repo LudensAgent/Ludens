@@ -4924,9 +4924,12 @@ export function createMindRuntimeInst(
     "duplicate_wakeup_in_turn",
     "execution_in_progress",
     "resource_busy",
+    "design_already_running",
   ]);
   let redundantPollRunId: string | null = null;
   let consecutiveRedundantPollBatches = 0;
+  let failedBatchRunId: string | null = null;
+  let consecutiveFailedBatches = 0;
   const loop = createAgentLoop({
     sessions,
     tools: routedRegistry,
@@ -4945,101 +4948,127 @@ export function createMindRuntimeInst(
       }
     },
     afterToolBatchCommitted: async ({ sessionId, runId, calls, results }) => {
+      // Track consecutive all-failed tool batches within a single Run so a
+      // spinning retry loop yields cleanly after two retries (on the 3rd
+      // consecutive failed batch) while letting partial progress reset the
+      // streak.
+      const allFailedBatch =
+        results.length > 0 &&
+        results.every((result) => result.status === "failed");
+      if (allFailedBatch) {
+        if (failedBatchRunId !== runId) {
+          failedBatchRunId = runId;
+          consecutiveFailedBatches = 1;
+        } else {
+          consecutiveFailedBatches += 1;
+        }
+      } else if (failedBatchRunId === runId) {
+        consecutiveFailedBatches = 0;
+      }
+
       // If the Agent ignores a no-progress guard error (redundant
-      // skill__status/skill__result poll, repeated skill__queue_next
-      // no_active_execution, repeated session__schedule_wakeup
-      // duplicate_wakeup_in_turn/execution_in_progress, or repeated mutating
+      // skill__status/skill__result/subagent status poll, repeated
+      // skill__queue_next no_active_execution, repeated
+      // session__schedule_wakeup duplicate_wakeup_in_turn/execution_in_progress,
+      // repeated design_already_running, or repeated mutating
       // skill__execute/skill__sequence resource_busy) and loops exclusively
       // on those errors a second consecutive time in the same Run, yield the
       // turn cleanly so it stops spinning instead of burning tool calls.
       const pureNoProgressGuard =
-        results.length > 0 &&
+        allFailedBatch &&
         results.every(
           (result) =>
-            result.status === "failed" &&
             typeof result.metadata?.errorCode === "string" &&
             noProgressGuardErrorCodes.has(result.metadata.errorCode)
         );
-      if (!pureNoProgressGuard) {
-        if (redundantPollRunId === runId) {
-          consecutiveRedundantPollBatches = 0;
-        }
-        // A sleep or staged continuation can finish the Run alongside write
-        // receipts. Give the model another call for observations and failures.
-        if (
-          results.some((result) => result.metadata?.yieldTurn === true) &&
-          results.every((result, index) => {
-            if (result.status !== "completed") return false;
-            if (result.metadata?.yieldTurn === true) return true;
-            const call = calls[index];
-            const operation = call.arguments.operation;
-            if (typeof operation !== "string") return false;
-            switch (call.name) {
-              case CONTEXT_STATE_TOOL_NAMES.workspace:
-                return ["create", "select", "update", "suspend", "close"].includes(operation);
-              case CONTEXT_STATE_TOOL_NAMES.agenda:
-                return ["add", "update", "done", "drop"].includes(operation);
-              case "skill__queue_next":
-                return operation === "clear";
-              default:
-                return false;
-            }
-          })
-        ) {
-          return { endRun: true };
-        }
-        // Yield a multi-step Run between tool batches when a higher-priority
-        // urgent event is waiting in the priority queue so Run finalization
-        // drains and delivers it immediately instead of delaying it until Run
-        // end. For a Run already responding to a high-urgency game event, keep
-        // brief same-type retries intact (< 5s), but yield when a different
-        // high-urgency event type arrives (e.g. damage during an approach check)
-        // or when a fresh high-urgency event arrives after 5s so a long Run
-        // never goes blind to new threats.
-        const currentActiveRun =
-          activeRun?.runId === runId ? activeRun : undefined;
-        const activeGameUrgency = currentActiveRun?.triggerGameUrgency;
-        if (
-          activeGameUrgency !== "critical" &&
-          !results.some((result) => result.status === "running")
-        ) {
-          try {
-            const pending = await events.peekPending(sessionId, 8);
-            const now = clock();
-            const shouldYield =
-              activeGameUrgency === "high"
-                ? pending.some(
-                    (event) =>
-                      event.urgency === "critical" ||
-                      (event.urgency === "high" &&
-                        currentActiveRun !== undefined &&
-                        event.createdAt >= currentActiveRun.startedAt &&
-                        (event.type !== currentActiveRun.triggerGameEventType ||
-                          now - currentActiveRun.startedAt >=
-                            HIGH_RUN_FRESH_URGENT_YIELD_MS))
-                  )
-                : pending.some(
-                    (event) =>
-                      event.urgency === "high" || event.urgency === "critical"
-                  );
-            if (shouldYield) {
-              return { endRun: true };
-            }
-          } catch {
-            // Fail open: do not break the Run if event peeking is unavailable.
+      if (pureNoProgressGuard) {
+        if (redundantPollRunId !== runId) {
+          redundantPollRunId = runId;
+          consecutiveRedundantPollBatches = 1;
+        } else {
+          consecutiveRedundantPollBatches += 1;
+          if (consecutiveRedundantPollBatches >= 2) {
+            consecutiveRedundantPollBatches = 0;
+            consecutiveFailedBatches = 0;
+            return { endRun: true };
           }
         }
-        return undefined;
+      } else if (redundantPollRunId === runId) {
+        consecutiveRedundantPollBatches = 0;
       }
-      if (redundantPollRunId !== runId) {
-        redundantPollRunId = runId;
-        consecutiveRedundantPollBatches = 1;
-        return undefined;
-      }
-      consecutiveRedundantPollBatches += 1;
-      if (consecutiveRedundantPollBatches >= 2) {
+
+      if (allFailedBatch && consecutiveFailedBatches >= 3) {
+        consecutiveFailedBatches = 0;
         consecutiveRedundantPollBatches = 0;
         return { endRun: true };
+      }
+      if (pureNoProgressGuard) {
+        return undefined;
+      }
+      // A sleep or staged continuation can finish the Run alongside write
+      // receipts. Give the model another call for observations and failures.
+      if (
+        results.some((result) => result.metadata?.yieldTurn === true) &&
+        results.every((result, index) => {
+          if (result.status !== "completed") return false;
+          if (result.metadata?.yieldTurn === true) return true;
+          const call = calls[index];
+          const operation = call.arguments.operation;
+          if (typeof operation !== "string") return false;
+          switch (call.name) {
+            case CONTEXT_STATE_TOOL_NAMES.workspace:
+              return ["create", "select", "update", "suspend", "close"].includes(operation);
+            case CONTEXT_STATE_TOOL_NAMES.agenda:
+              return ["add", "update", "done", "drop"].includes(operation);
+            case "skill__queue_next":
+              return operation === "clear";
+            default:
+              return false;
+          }
+        })
+      ) {
+        return { endRun: true };
+      }
+      // Yield a multi-step Run between tool batches when a higher-priority
+      // urgent event is waiting in the priority queue so Run finalization
+      // drains and delivers it immediately instead of delaying it until Run
+      // end. For a Run already responding to a high-urgency game event, keep
+      // brief same-type retries intact (< 5s), but yield when a different
+      // high-urgency event type arrives (e.g. damage during an approach check)
+      // or when a fresh high-urgency event arrives after 5s so a long Run
+      // never goes blind to new threats.
+      const currentActiveRun =
+        activeRun?.runId === runId ? activeRun : undefined;
+      const activeGameUrgency = currentActiveRun?.triggerGameUrgency;
+      if (
+        activeGameUrgency !== "critical" &&
+        !results.some((result) => result.status === "running")
+      ) {
+        try {
+          const pending = await events.peekPending(sessionId, 8);
+          const now = clock();
+          const shouldYield =
+            activeGameUrgency === "high"
+              ? pending.some(
+                  (event) =>
+                    event.urgency === "critical" ||
+                    (event.urgency === "high" &&
+                      currentActiveRun !== undefined &&
+                      event.createdAt >= currentActiveRun.startedAt &&
+                      (event.type !== currentActiveRun.triggerGameEventType ||
+                        now - currentActiveRun.startedAt >=
+                          HIGH_RUN_FRESH_URGENT_YIELD_MS))
+                )
+              : pending.some(
+                  (event) =>
+                    event.urgency === "high" || event.urgency === "critical"
+                );
+          if (shouldYield) {
+            return { endRun: true };
+          }
+        } catch {
+          // Fail open: do not break the Run if event peeking is unavailable.
+        }
       }
       return undefined;
     },
