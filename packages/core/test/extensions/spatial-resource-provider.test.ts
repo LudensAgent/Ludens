@@ -942,3 +942,117 @@ test("broad spatial recall surfaces coarse remembered regions ahead of local sli
     });
   }
 });
+
+test("multi-label and non-resource spatial anchor queries prioritize nearest per label ahead of distant richer clusters", async (t) => {
+  const providerId = "spatial:nearest-first-anchors";
+  const frameRef = resourceRef(providerId, "spatial-frame", "frame-1", "f1");
+  const voxel = createFakeVoxelProvider({ providerId, frameRef });
+  const scope = makeScope({ providerId, spaceId: voxel.spaceId, representation: "voxel-3d", frameRef });
+
+  const cases = [
+    {
+      label: "multi-label mob places put all nearest clusters ascending before any distant larger clusters",
+      query: "pig chicken sheep cow",
+      anchors: [
+        { id: "pig-far", category: "place" as const, label: "pig", coordinates: [415, 0, 0], observedAt: 10, approximateRadius: 8, observedCount: 6 },
+        { id: "pig-near", category: "place" as const, label: "pig", coordinates: [134, 0, 0], observedAt: 10, approximateRadius: 4, observedCount: 1 },
+        { id: "chicken-far", category: "place" as const, label: "chicken", coordinates: [510, 0, 0], observedAt: 10, approximateRadius: 8, observedCount: 5 },
+        { id: "chicken-near", category: "place" as const, label: "chicken", coordinates: [142, 0, 0], observedAt: 10, approximateRadius: 4, observedCount: 1 },
+        { id: "sheep-far", category: "place" as const, label: "sheep", coordinates: [751, 0, 0], observedAt: 10, approximateRadius: 8, observedCount: 8 },
+        { id: "sheep-near", category: "place" as const, label: "sheep", coordinates: [161, 0, 0], observedAt: 10, approximateRadius: 4, observedCount: 1 },
+        { id: "cow-far", category: "place" as const, label: "cow", coordinates: [620, 0, 0], observedAt: 10, approximateRadius: 8, observedCount: 4 },
+        { id: "cow-near", category: "place" as const, label: "cow", coordinates: [180, 0, 0], observedAt: 10, approximateRadius: 4, observedCount: 1 },
+        // Extra distant richer clusters for additional labels that would crowd out nearest anchors under richest-first
+        ...Array.from({ length: 8 }, (_, idx) => ({
+          id: `extra-far-${idx}`,
+          category: "place" as const,
+          label: `fauna_${idx}`,
+          coordinates: [450 + idx * 50, 0, 0],
+          observedAt: 10,
+          approximateRadius: 8,
+          observedCount: 9,
+        })),
+      ] satisfies readonly SpatialAnchorFact[],
+      expectedLeadingCoords: ["(134,0,0)", "(142,0,0)", "(161,0,0)", "(180,0,0)"],
+      expectedLeadingLabels: ["pig", "chicken", "sheep", "cow"],
+    },
+    {
+      label: "single-label non-resource place ranks nearest ahead of distant richer cluster when capped",
+      query: "sheep",
+      anchors: [
+        { id: "sheep-far", category: "place" as const, label: "sheep", coordinates: [751, 0, 0], observedAt: 10, approximateRadius: 8, observedCount: 8 },
+        { id: "sheep-near", category: "place" as const, label: "sheep", coordinates: [161, 0, 0], observedAt: 10, approximateRadius: 4, observedCount: 1 },
+        ...Array.from({ length: 12 }, (_, idx) => ({
+          id: `sheep-mid-${idx}`,
+          category: "place" as const,
+          label: "sheep",
+          coordinates: [300 + idx * 20, 0, 0],
+          observedAt: 10,
+          approximateRadius: 4,
+          observedCount: 2,
+        })),
+      ] satisfies readonly SpatialAnchorFact[],
+      expectedLeadingCoords: ["(161,0,0)", "(751,0,0)"],
+      expectedLeadingLabels: ["sheep", "sheep"],
+    },
+    {
+      label: "single-label resource keeps richest cluster ahead of smaller nearest cluster when capped",
+      query: "ore_node",
+      anchors: [
+        { id: "ore-near", category: "resource" as const, label: "ore_node", coordinates: [8, 0, 0], observedAt: 10, approximateRadius: 2, observedCount: 1 },
+        { id: "ore-rich", category: "resource" as const, label: "ore_node", coordinates: [240, 0, 0], observedAt: 10, approximateRadius: 8, observedCount: 20 },
+        ...Array.from({ length: 12 }, (_, idx) => ({
+          id: `ore-mid-${idx}`,
+          category: "resource" as const,
+          label: "ore_node",
+          coordinates: [40 + idx * 10, 0, 0],
+          observedAt: 10,
+          approximateRadius: 2,
+          observedCount: 3,
+        })),
+      ] satisfies readonly SpatialAnchorFact[],
+      expectedLeadingCoords: ["(240,0,0)", "(8,0,0)"],
+      expectedLeadingLabels: ["ore_node", "ore_node"],
+    },
+  ];
+
+  for (const tc of cases) {
+    await t.test(tc.label, async () => {
+      const facts = createSpatialFactsBridge({
+        binding: makeBinding({ providerId }),
+        port: {
+          ...voxel,
+          async searchAnchors({ limit }) {
+            return {
+              anchors: tc.anchors.slice(0, limit),
+              totalMatched: tc.anchors.length,
+              truncated: false,
+              diagnostics: emptyDiagnostics(),
+            };
+          },
+        },
+      });
+      const spatial = createSpatialResourceProvider({
+        provider: createSpatialCognitionProvider({ facts }),
+        facts,
+        scope,
+        resourceScope: { type: "world", worldId: scope.worldId },
+        target: { kind: "metric-window", bounds: { kind: "bounds-3d", frameRef, min: [0, 0, 0], max: [0, 0, 0] } },
+        limits: SPATIAL_DEFAULT_LIMITS,
+      });
+      const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([spatial]) });
+      const res = await spatial.query({ query: tc.query, limit: 4 }, service.createCallContext());
+      const lines = (res.entries[0]?.content.split("\n") ?? []).filter((line) => line.startsWith("- ["));
+      assert.deepEqual(
+        lines.slice(0, tc.expectedLeadingCoords.length).map((line) => line.match(/~near(\([^)]+\))/)?.[1]),
+        tc.expectedLeadingCoords,
+        `${tc.label}:\n${lines.join("\n")}`
+      );
+      assert.deepEqual(
+        lines.slice(0, tc.expectedLeadingLabels.length).map((line) => line.match(/^- \[[^\]]+\] ([^\s]+)/)?.[1]),
+        tc.expectedLeadingLabels,
+        `${tc.label}:\n${lines.join("\n")}`
+      );
+    });
+  }
+});

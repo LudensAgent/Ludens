@@ -1810,6 +1810,12 @@ function validateOptions(input: unknown): MindRuntimeInstOptions {
     if (reasoning.onModeChange !== undefined) {
       assertFunction(reasoning.onModeChange, "reasoning.onModeChange");
     }
+    if (reasoning.isReadOnlyExecution !== undefined) {
+      assertFunction(
+        reasoning.isReadOnlyExecution,
+        "reasoning.isReadOnlyExecution"
+      );
+    }
   }
 
   const observability = input.observability;
@@ -5996,13 +6002,20 @@ export function createMindRuntimeInst(
                 ? rawMeta.executionStatus
                 : undefined;
             const toolStatus = message.metadata?.toolResultStatus;
+            const execId = message.metadata?.externalExecutionId;
             if (
               execStatus === "completed" ||
               (execStatus === undefined && toolStatus === "completed")
             ) {
+              if (
+                typeof execId === "string" &&
+                execId.length > 0 &&
+                options.reasoning?.isReadOnlyExecution?.(execId) === true
+              ) {
+                continue;
+              }
               break;
             }
-            const execId = message.metadata?.externalExecutionId;
             if (
               (execStatus === "failed" || toolStatus === "failed") &&
               typeof execId === "string" &&
@@ -6020,6 +6033,14 @@ export function createMindRuntimeInst(
             typeof message.content === "string"
           ) {
             if (/\btype:\s*execution_completed\b/.test(message.content)) {
+              const execMatch = /Execution\s+(\S+)/.exec(message.content);
+              const execId = execMatch?.[1];
+              if (
+                execId !== undefined &&
+                options.reasoning?.isReadOnlyExecution?.(execId) === true
+              ) {
+                continue;
+              }
               break;
             }
             if (/\btype:\s*execution_failed\b/.test(message.content)) {
@@ -6319,7 +6340,7 @@ export function createMindRuntimeInst(
           }
           try {
             return observationSource
-              .read({ sessionId })
+              .read({ sessionId, reasoningMode: mode })
               .flatMap((value, index) => {
                 try {
                   return [

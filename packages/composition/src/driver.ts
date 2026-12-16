@@ -367,12 +367,26 @@ export function createSessionDriver(
     const now = clock();
     pruneRuns(state, now);
     state.runTimestamps.push(now);
-    const serviceSignals = port.drainSignals();
+    const isFastLockedWakeup =
+      input.trigger.type === "scheduled" &&
+      (input.trigger.reason === "peer_chat" ||
+        input.trigger.reason === "pre_plan" ||
+        input.trigger.reason === "reflex_result" ||
+        (input.trigger.reason === "agent_wakeup" && input.trigger.mode === "fast"));
+    const serviceSignals = port.drainSignals(
+      isFastLockedWakeup ? { reasoningMode: "fast" } : undefined
+    );
+    const retainedPendingSignals = isFastLockedWakeup
+      ? state.pendingSignals.filter((signal) => signal.source === "stage_review")
+      : [];
+    const deliverablePendingSignals = isFastLockedWakeup
+      ? state.pendingSignals.filter((signal) => signal.source !== "stage_review")
+      : state.pendingSignals;
     state.pendingContinuationWakeup = false;
     const latestById = new Map<string, ContextSignal>();
     // Equal timestamps favor current Run input, then fresh service signals.
     for (const candidate of [
-      ...state.pendingSignals,
+      ...deliverablePendingSignals,
       ...serviceSignals,
       ...(input.signals ?? []),
     ]) {
@@ -403,7 +417,15 @@ export function createSessionDriver(
           ? await options.service.withMacroRetrospectiveGate(sessionKey, run)
           : await run();
         signalsDelivered = true;
-        state.pendingSignals.length = 0;
+        if (retainedPendingSignals.length === 0) {
+          state.pendingSignals.length = 0;
+        } else {
+          state.pendingSignals.splice(
+            0,
+            state.pendingSignals.length,
+            ...retainedPendingSignals
+          );
+        }
         state.lastError = null;
         // A wall-clock timeout after real tool or multi-turn progress behaves
         // like budget exhaustion rather than a broken provider failure.
