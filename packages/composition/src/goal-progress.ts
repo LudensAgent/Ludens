@@ -3603,6 +3603,9 @@ export function createGoalProgressTracker(
         ...(priorStageSpaceRoutes?.length && { priorStageSpaceRoutes }),
         stageRuns,
         stageOnlineMs: computeOnlineElapsedMs(stageStartedAt, now, offlineIntervals),
+        ...(effectiveHorizon !== "project" && activeSpaceKey !== undefined
+          ? { stageSpaceOnlineMs: computeOnlineElapsedMs(stageSpaceStartedAt, now, offlineIntervals) }
+          : {}),
         recentUnfinishedSwitches: unfinishedSwitchRuns.length,
         switchWindowRuns,
         ...projectFacts(),

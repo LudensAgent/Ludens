@@ -4233,4 +4233,32 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
     cross.observeWorld({ workspace: s3, parentProject: projectWith("app_3", true), at: 46 * MINUTE });
     assert.equal(cross.readApproachLedger(46 * MINUTE)?.projectSinceLastMilestone, undefined);
   });
+
+  it("reports per-space stageSpaceOnlineMs separately from total stageOnlineMs across space switches and offline gaps", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "stage-space-online-ms" });
+    const stage = workspace({ workspaceId: "ws_space_time", horizon: "stage", goalKind: "gathering" });
+    const MIN = 60_000;
+    tracker.observeWorld({ workspace: stage, currentSpace: "overworld", currentPosition: [0, 64, 0], at: 0 });
+    tracker.observeWorld({ workspace: stage, currentSpace: "overworld", currentPosition: [16, 64, 0], at: 10 * MIN });
+    const inOverworld = tracker.runtimeFacts(10 * MIN);
+    assert.equal(inOverworld?.stageOnlineMs, 10 * MIN);
+    assert.equal(inOverworld?.stageSpaceOnlineMs, 10 * MIN);
+
+    // Switch into a second space at 10m; total stage time continues while space time resets.
+    tracker.observeWorld({ workspace: stage, currentSpace: "the_nether", currentPosition: [-10, 33, 18], at: 10 * MIN });
+    const afterTwoMin = tracker.runtimeFacts(12 * MIN);
+    assert.equal(afterTwoMin?.stageOnlineMs, 12 * MIN);
+    assert.equal(afterTwoMin?.stageSpaceOnlineMs, 2 * MIN);
+
+    // Offline interval leaves space unknown until re-observed, then resumes excluding offline gap.
+    const offline = [{ from: 12 * MIN, to: 17 * MIN }];
+    const beforeReconnect = tracker.runtimeFacts(19 * MIN, offline);
+    assert.equal(beforeReconnect?.stageOnlineMs, 14 * MIN);
+    assert.equal(beforeReconnect?.stageSpaceOnlineMs, undefined);
+
+    tracker.observeWorld({ workspace: stage, currentSpace: "the_nether", currentPosition: [-12, 33, 18], at: 19 * MIN });
+    const afterReconnect = tracker.runtimeFacts(19 * MIN, offline);
+    assert.equal(afterReconnect?.stageOnlineMs, 14 * MIN);
+    assert.equal(afterReconnect?.stageSpaceOnlineMs, 4 * MIN);
+  });
 });

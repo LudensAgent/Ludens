@@ -1026,6 +1026,13 @@ export function createLearningEventSource(
       return null;
     }
     const opportunity = deliverable.opportunity;
+    const recent = windowedOccurrences(opportunity.facts);
+    const summaryFacts =
+      recent === null
+        ? opportunity.facts
+        : Object.fromEntries(
+            Object.entries(opportunity.facts).filter(([name]) => name !== "occurrences")
+          );
     return {
       id: `learning:${opportunity.opportunityId}:${sequenceValue}`,
       sessionId,
@@ -1039,8 +1046,10 @@ export function createLearningEventSource(
         kind: opportunity.kind,
         key: opportunity.key,
         severity: opportunity.severity,
-        occurrences: opportunity.occurrences,
-        facts: opportunity.facts,
+        ...(recent === null
+          ? { occurrences: opportunity.occurrences }
+          : { recentOccurrences: recent, lifetimeOccurrences: opportunity.occurrences }),
+        facts: summaryFacts,
         evidenceRefs: opportunity.evidenceRefs,
         relatedSkills: opportunity.relatedSkills,
         ...(availableToolPackages.length === 0

@@ -1833,7 +1833,7 @@ describe("SessionService", () => {
     }
     await port.runtime.run({ trigger: { type: "user_input", content: "Read the measurements." } });
     assert.match(tails.at(-1) ?? "", /3 movement executions/);
-    assert.match(tails.at(-1) ?? "", /Gathering burn-rate fact: charge -3 over ~3sec online.*9 carried/);
+    assert.match(tails.at(-1) ?? "", /Gathering burn-rate fact \(session-wide\): charge -3 over ~3sec online.*9 carried/);
     assert.match(tails.at(-1) ?? "", /upper \(0,0,0\) \[space: upper\]/);
     assert.match(tails.at(-1) ?? "", /bench \(0,0,0\) \[~48m -X, dx=-48, dy=0, dz=0\]/);
     assert.match(tails.at(-1) ?? "", /corridor \(0,0,0\) \[space: corridor\]/);

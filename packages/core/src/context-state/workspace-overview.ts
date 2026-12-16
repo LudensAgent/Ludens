@@ -394,6 +394,8 @@ export interface WorkspaceRuntimeFacts {
   readonly storageSummaryFact?: string;
   /** Online milliseconds since this visit to the workspace was first observed. */
   readonly stageOnlineMs?: number;
+  /** Online milliseconds since this stage visit entered its current coordinate space. */
+  readonly stageSpaceOnlineMs?: number;
   /** Runs with tool activity observed during this visit. */
   readonly stageRuns?: number;
   /** Movement or navigation executions recorded during this stage visit. */
@@ -982,8 +984,12 @@ function resourceRateFact(
     }
     return `${loss} over ${approximateDuration(onlineWindowMs / 1_000)} online (${rate}${stock})`;
   });
-  const label = { exploration: "Exploration drain", gathering: "Gathering burn-rate", recent: "Recent consumption" }[view];
-  return `${label} fact: ${entries.join("; ")}.`;
+  const label = {
+    exploration: "Exploration drain fact",
+    gathering: "Gathering burn-rate fact (session-wide)",
+    recent: "Recent consumption fact",
+  }[view];
+  return `${label}: ${entries.join("; ")}.`;
 }
 
 function facilityPerimeterFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
@@ -1007,12 +1013,21 @@ function goalSwitchingFact(runtimeFacts?: WorkspaceRuntimeFacts): string | undef
   return undefined;
 }
 
+function formatAgendaAgeBucket(ageMs: number): string {
+  return ageMs >= 24 * 60 * 60_000
+    ? `${Math.floor(ageMs / (24 * 60 * 60_000))}d`
+    : ageMs >= 60 * 60_000
+      ? `${Math.floor(ageMs / (60 * 60_000))}h`
+      : `${Math.floor(ageMs / 60_000)}m`;
+}
+
 function continuityBody(
   limits: WorkingContextLimits,
   runtimeFacts?: WorkspaceRuntimeFacts,
   compactContinuity = false,
   compactAgenda = compactContinuity,
-  includeAgendaAge = false
+  includeAgendaAge = false,
+  stageCreatedAt?: number
 ) {
   const suspended: string[] = [];
   const agenda: string[] = [];
@@ -1059,10 +1074,17 @@ function continuityBody(
       for (const item of [...agendas].sort((a, b) => Number(b.horizon === "soon") - Number(a.horizon === "soon")).slice(0, 6)) {
         const text = truncateOverviewText(item.text.replace(/\s+/g, " "), 100);
         const note = item.note ? ` (note: ${truncateOverviewText(item.note.replace(/\s+/g, " "), 60)})` : "";
-        const ageMs = now !== undefined && item.updatedAt !== undefined ? now - item.updatedAt : undefined;
-        const ageTag = ageMs !== undefined && ageMs >= 15 * 60_000
-          ? `, age ${ageMs >= 24 * 60 * 60_000 ? `${Math.floor(ageMs / (24 * 60 * 60_000))}d` : ageMs >= 60 * 60_000 ? `${Math.floor(ageMs / (60 * 60_000))}h` : `${Math.floor(ageMs / 60_000)}m`}`
-          : "";
+        const liveAgeMs = now !== undefined && item.updatedAt !== undefined ? now - item.updatedAt : undefined;
+        const preStageAgeMs =
+          !includeAgendaAge && stageCreatedAt !== undefined && item.updatedAt !== undefined
+            ? stageCreatedAt - item.updatedAt
+            : undefined;
+        const ageTag =
+          liveAgeMs !== undefined && liveAgeMs >= 15 * 60_000
+            ? `, age ${formatAgendaAgeBucket(liveAgeMs)}`
+            : preStageAgeMs !== undefined && preStageAgeMs >= 15 * 60_000
+              ? `, pre-stage ${formatAgendaAgeBucket(preStageAgeMs)}`
+              : "";
         agenda.push(`- ${item.id} [${item.kind}, ${item.horizon}${ageTag}]: ${text}${note}`);
       }
     }
@@ -1902,7 +1924,44 @@ function workingContextLines(
         : [moveDuration, moveExecs].filter(Boolean).join(" across ");
       activity = activity ? `${activity} (${movement})` : movement;
     }
-    if (activity) focus(`Stage duration fact: ${activity} in this workspace.`);
+    if (activity) {
+      const breakdown: string[] = [];
+      const hasCompletedChecklistItem = (workspace.checklist ?? []).some(
+        (item) => item.status === "done"
+      );
+      if (
+        hasCompletedChecklistItem &&
+        !checklistComplete &&
+        stageFacts?.onlineNowMs !== undefined &&
+        workspace.lastProgressAt !== undefined &&
+        stageFacts.onlineNowMs >= workspace.lastProgressAt &&
+        stageOnlineMs !== undefined
+      ) {
+        const sinceCompletedMs = stageFacts.onlineNowMs - workspace.lastProgressAt;
+        if (stageOnlineMs - sinceCompletedMs >= 60_000) {
+          breakdown.push(
+            sinceCompletedMs >= 60_000
+              ? `~${Math.round(sinceCompletedMs / 60_000)}min since last completed item`
+              : "<1min since last completed item"
+          );
+        }
+      }
+      const durationSpace = (stageFacts?.stageRouteFacts?.space ?? runtimeFacts?.currentSpace)?.trim();
+      if (
+        durationSpace &&
+        stageFacts?.stageSpaceOnlineMs !== undefined &&
+        stageOnlineMs !== undefined &&
+        stageOnlineMs - stageFacts.stageSpaceOnlineMs >= 60_000
+      ) {
+        breakdown.push(
+          stageFacts.stageSpaceOnlineMs >= 60_000
+            ? `~${Math.round(stageFacts.stageSpaceOnlineMs / 60_000)}min in ${durationSpace}`
+            : `<1min in ${durationSpace}`
+        );
+      }
+      const breakdownSuffix = breakdown.length > 0 ? ` (${breakdown.join("; ")})` : "";
+      focus(`Stage duration fact: ${activity} in this workspace${breakdownSuffix}.`);
+    }
   }
   const route = stageFacts?.stageRouteFacts;
   const hasSurveyedRouteProgress =
@@ -1942,8 +2001,10 @@ function workingContextLines(
         route && route.unvisitedSectors === 0 && (route.priorVisitedSectors ?? 0) >= 3
           ? ", 0m in unvisited area"
           : "";
+      const routeSpace = (route?.space ?? runtimeFacts?.currentSpace)?.trim();
+      const spaceSuffix = routeSpace ? ` in ${routeSpace}` : "";
       const routeNote = route && route.cumulativePathM >= 16
-        ? ` (~${Math.round(route.cumulativePathM)}m travelled, furthest site ~${Math.round(route.maxFrontierRadiusM)}m from start${zeroNewSuffix})`
+        ? ` (~${Math.round(route.cumulativePathM)}m travelled${spaceSuffix}, furthest site ~${Math.round(route.maxFrontierRadiusM)}m from start${zeroNewSuffix})`
         : "";
       focus(`Gathering commute fact: ${moveSpan} across ${execs} movement ${execs === 1 ? "execution" : "executions"} in this stage${routeNote}.`);
     }
@@ -2412,7 +2473,8 @@ function workingContextLines(
     runtimeFacts,
     compactContinuity,
     layout === "split" ? false : compactContinuity,
-    runtimeFacts?.isMacroRetrospective === true
+    runtimeFacts?.isMacroRetrospective === true,
+    workspace.horizon === "stage" ? workspace.createdAt : undefined
   );
   const routeContinuity = (line: string, isAgenda: boolean) => {
     if (layout === "split" && isAgenda) body(line);
