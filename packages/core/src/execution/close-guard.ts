@@ -4,7 +4,10 @@ import type {
   ExecutionControlRecord,
   NoticeDeliveryRecord,
 } from "@ludensagent/core/execution/types.ts";
-import { isExecutionClosed } from "@ludensagent/core/execution/types.ts";
+import {
+  isExecutionClosed,
+  isSettledUnknownSnapshot,
+} from "@ludensagent/core/execution/types.ts";
 import { isNonEmptyString, isRecord } from "@ludensagent/core/protocol/guards.ts";
 import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 
@@ -28,16 +31,28 @@ export interface ExecutionCloseInspectOptions {
 }
 
 /**
- * True for a persisted terminal notice that only awaits a wakeup that cannot
- * fire once the Session closes. Non-terminal notices and `pending_observation`
- * notices never match.
+ * True for a persisted terminal or settled-unknown notice that only awaits a
+ * wakeup that cannot fire once the Session closes. Unsettled notices and
+ * `pending_observation` notices never match.
  */
-export function isClosingWakeupNotice(entry: NoticeDeliveryRecord): boolean {
+export function isClosingWakeupNotice(
+  entry: NoticeDeliveryRecord,
+  record?: ExecutionControlRecord
+): boolean {
+  if (entry.stage !== "pending_wakeup") {
+    return false;
+  }
+  if (
+    entry.notice.type === "completed" ||
+    entry.notice.type === "failed" ||
+    entry.notice.type === "cancelled"
+  ) {
+    return true;
+  }
   return (
-    entry.stage === "pending_wakeup" &&
-    (entry.notice.type === "completed" ||
-      entry.notice.type === "failed" ||
-      entry.notice.type === "cancelled")
+    entry.notice.type === "important_event" &&
+    record !== undefined &&
+    isSettledUnknownSnapshot(record.lastKnown)
   );
 }
 
@@ -64,7 +79,7 @@ function blocksClose(
   return record.notifications.some(
     (entry) =>
       entry.stage !== "settled" &&
-      !(ignoreClosingWakeups && isClosingWakeupNotice(entry))
+      !(ignoreClosingWakeups && isClosingWakeupNotice(entry, record))
   );
 }
 

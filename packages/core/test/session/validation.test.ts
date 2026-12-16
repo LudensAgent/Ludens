@@ -853,12 +853,16 @@ test("validates triggers, failures, execution refs, counters, and modes", () => 
     updatedAt: 2,
   };
   assert.deepEqual(validateExecutionRef(ref), ref);
+  assert.deepEqual(
+    validateExecutionRef({ ...ref, status: "unknown" }),
+    { ...ref, status: "unknown" }
+  );
   expectInvalid(
     () => validateExecutionRef({ ...ref, updatedAt: 0 }),
     "invalid_transition"
   );
   expectInvalid(
-    () => validateExecutionRef({ ...ref, status: "unknown" }),
+    () => validateExecutionRef({ ...ref, status: "bogus" }),
     "invalid_input"
   );
 

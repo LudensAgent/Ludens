@@ -47,6 +47,36 @@ export function isExecutionTerminalStatus(
   );
 }
 
+/**
+ * True when an external executor has definitively stopped running an execution
+ * whose world-effect outcome remains `unknown`. Distinct from control-plane
+ * uncertainty (where the execution may still be running).
+ */
+export function isSettledUnknownSnapshot(
+  snapshot: ExecutionSnapshot | undefined
+): snapshot is ExecutionSnapshot & { status: "unknown"; settled: true } {
+  return (
+    snapshot !== undefined &&
+    snapshot.status === "unknown" &&
+    snapshot.settled === true
+  );
+}
+
+/**
+ * True when an execution snapshot represents a control-plane closed state:
+ * either a confirmed terminal outcome (`completed`, `failed`, `cancelled`) or
+ * an executor-settled `unknown` outcome.
+ */
+export function isExecutionSnapshotSettled(
+  snapshot: ExecutionSnapshot | undefined
+): boolean {
+  return (
+    snapshot !== undefined &&
+    (isExecutionTerminalStatus(snapshot.status) ||
+      isSettledUnknownSnapshot(snapshot))
+  );
+}
+
 export const EXECUTION_ACTORS = [
   "agent",
   "runtime",
@@ -247,6 +277,14 @@ export interface ExecutionSnapshot {
 
   status: ExecutionStatus;
 
+  /**
+   * True only when the external executor has definitively stopped running an
+   * execution whose world-effect outcome remains `unknown`. Must never be set
+   * on active (`queued` / `running`) snapshots or when execution liveness is
+   * uncertain.
+   */
+  settled?: boolean;
+
   /** Known state revision; may be absent when unknown. */
   revision?: number;
   observedAt: number;
@@ -280,9 +318,11 @@ export interface ExternalExecutionEvent {
   summary: string;
 
   /**
-   * Authoritative state for progress/terminal events. On `important_event`, an
-   * `unknown` snapshot marks the execution unconfirmed while known snapshots
-   * are ignored (`ignored_snapshot`) so milestone notices cannot mutate state.
+   * Authoritative state for progress/terminal events. On `important_event`, a
+   * settled `unknown` snapshot closes the execution at the control plane while
+   * keeping its outcome `unknown`, an unsettled `unknown` snapshot marks the
+   * execution unconfirmed, and known snapshots are ignored (`ignored_snapshot`)
+   * so milestone notices cannot mutate state.
    */
   snapshot?: ExecutionSnapshot;
   resultRefs?: readonly string[];
@@ -699,16 +739,16 @@ export interface ExecutionControlRecord {
 
 /**
  * A control record is closed for further execution-state changes when the
- * request was rejected or cancelled before dispatch, or a terminal snapshot
- * is known. Independent delivery/ref-sync facts may still be pending.
+ * request was rejected or cancelled before dispatch, a terminal snapshot is
+ * known, or the external executor settled the execution with an `unknown`
+ * outcome. Independent delivery/ref-sync facts may still be pending.
  */
 export function isExecutionClosed(
   record: ExecutionControlRecord
 ): boolean {
   return (
     record.phase === "rejected" ||
-    (record.lastKnown !== undefined &&
-      isExecutionTerminalStatus(record.lastKnown.status))
+    isExecutionSnapshotSettled(record.lastKnown)
   );
 }
 

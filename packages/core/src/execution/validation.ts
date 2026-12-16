@@ -10,7 +10,9 @@ import {
   EXECUTION_STATUSES,
   EXTERNAL_EXECUTION_EVENT_TYPES,
   NOTICE_DELIVERY_STAGES,
+  isExecutionSnapshotSettled,
   isExecutionTerminalStatus,
+  isSettledUnknownSnapshot,
 } from "@ludensagent/core/execution/types.ts";
 import type {
   ExecutionAccessContext,
@@ -689,17 +691,37 @@ export function validateExecutionSnapshot(
     };
   }
 
+  const status = readEnum(
+    input.status,
+    EXECUTION_STATUSES,
+    "snapshot.status"
+  );
+  let settled: boolean | undefined;
+  if (input.settled !== undefined) {
+    if (typeof input.settled !== "boolean") {
+      throw invalidExecutionInput("snapshot.settled must be a boolean");
+    }
+    settled = input.settled;
+  }
+  if (settled === true && (status === "queued" || status === "running")) {
+    throw invalidExecutionInput(
+      "active execution snapshot cannot be marked settled"
+    );
+  }
+  if (settled === false && isExecutionTerminalStatus(status)) {
+    throw invalidExecutionInput(
+      "terminal execution snapshot cannot be marked unsettled"
+    );
+  }
+
   return {
     executionId: readString(
       input.executionId,
       "snapshot.executionId",
       maxIdLength
     ),
-    status: readEnum(
-      input.status,
-      EXECUTION_STATUSES,
-      "snapshot.status"
-    ),
+    status,
+    ...(settled === undefined ? {} : { settled }),
     ...(input.revision === undefined
       ? {}
       : {
@@ -768,7 +790,7 @@ export function validateExternalExecutionEvent(
     }
     if (
       type === "progress" &&
-      isExecutionTerminalStatus(snapshot.status)
+      isExecutionSnapshotSettled(snapshot)
     ) {
       throw invalidExecutionInput(
         "progress event cannot carry a terminal snapshot"
@@ -902,7 +924,10 @@ export function validateExternalStartReply(
         expectedExecutionId,
         "start reply snapshot"
       );
-      if (snapshot.status === "unknown") {
+      if (
+        snapshot.status === "unknown" &&
+        !isSettledUnknownSnapshot(snapshot)
+      ) {
         throw invalidExecutionInput(
           "accepted start reply cannot carry an unknown snapshot"
         );

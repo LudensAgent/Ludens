@@ -822,6 +822,14 @@ function errorFor(
   };
 }
 
+function isSettledUnknownMaterial(material: ExecutionMaterial): boolean {
+  return (
+    material.report.status === "unknown" &&
+    (material.report.endedAt !== undefined ||
+      material.program.phase === "unknown")
+  );
+}
+
 function statusRecord(
   material: ExecutionMaterial,
 ): SkillExecutionStatusRecord {
@@ -833,6 +841,7 @@ function statusRecord(
     updatedAt: material.updatedAt,
     resultRefs: resultRefsFor(material),
     completeness: report.completeness,
+    ...(isSettledUnknownMaterial(material) ? { settled: true } : {}),
     ...(report.error === undefined ? {} : { error: report.error }),
   };
 }
@@ -885,6 +894,10 @@ export function createSkillExecutionRuntime(
       summary: summaryFor(material),
       status: material.report.status,
       resultRefs: resultRefsFor(material),
+      ...(isSettledUnknownMaterial(material) ? { settled: true } : {}),
+      ...(material.report.error === undefined
+        ? {}
+        : { error: material.report.error }),
     };
     notify(event);
   };
@@ -1208,6 +1221,10 @@ export function createSkillExecutionRuntime(
         executionId: input.executionId,
         status: reportStatus,
         summary: summaryFor(next),
+        ...(reportStatus === "unknown" ? { settled: true } : {}),
+        ...(next.report.error === undefined
+          ? {}
+          : { error: next.report.error }),
       },
     };
   };
@@ -2492,6 +2509,11 @@ export function createSkillExecutionRuntime(
         executionId: input.executionId,
         status: "unknown",
         summary: interrupted,
+        settled: true,
+        error: {
+          code: "js_interrupted_on_restart",
+          message: interrupted,
+        },
       };
     }
     if (
@@ -2541,6 +2563,10 @@ export function createSkillExecutionRuntime(
         executionId: input.executionId,
         status: "unknown",
         summary: summaryFor(unknownMaterial),
+        settled: true,
+        ...(unknownMaterial.report.error === undefined
+          ? {}
+          : { error: unknownMaterial.report.error }),
       };
     }
 
@@ -2694,6 +2720,7 @@ export function createSkillExecutionRuntime(
         return {
           ...statusRecord(material),
           status: "unknown",
+          settled: true,
           summary,
           completeness: "unknown",
           error: { code: "js_interrupted_on_restart", message: summary },
@@ -2701,10 +2728,11 @@ export function createSkillExecutionRuntime(
       // A persisted material still marked running that was never started in
       // this runtime instance was orphaned by a process restart or crash.
       // Reporting it as "running" would permanently deadlock P6 recovery and
-      // SessionDriver idle heartbeats; report honest "unknown" instead.
+      // SessionDriver idle heartbeats; report honest settled "unknown" instead.
       return {
         ...statusRecord(material),
         status: "unknown",
+        settled: true,
         summary: `Skill execution ${executionId} is not active in this runtime instance (interrupted by runtime restart); outcome is unknown.`,
         updatedAt: Math.max(material.updatedAt, clock()),
         completeness: "unknown",

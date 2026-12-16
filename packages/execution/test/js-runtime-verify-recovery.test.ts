@@ -376,6 +376,7 @@ for (const pending of ["none", "unconfirmed", "confirmed"] as const) {
       "Remaining JS code and post-verify did not finish; re-observe current state before deciding next step.";
     const orphan = await runtime.getStatus("exec");
     assert.equal(orphan?.summary, summary);
+    assert.equal(orphan?.settled, true);
     assert.equal(orphan?.completeness, "unknown");
     assert.deepEqual(orphan?.error, {
       code: "js_interrupted_on_restart",
@@ -390,9 +391,15 @@ for (const pending of ["none", "unconfirmed", "confirmed"] as const) {
       executionId: "exec",
       status: "unknown",
       summary: after,
+      settled: true,
+      error: {
+        code: "js_interrupted_on_restart",
+        message: after,
+      },
     });
     const recovered = await runtime.getStatus("exec");
     assert.equal(recovered?.summary, after);
+    assert.equal(recovered?.settled, true);
     assert.deepEqual(recovered?.error, {
       code: "js_interrupted_on_restart",
       message: after,

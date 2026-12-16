@@ -1,10 +1,11 @@
-import type {
-  ExecutionActor,
-  ExecutionRuntime,
-  ExecutionSnapshot,
-  ExecutionStartResult,
-  ExecutionStatus,
-  ExecutionValidity,
+import {
+  isSettledUnknownSnapshot,
+  type ExecutionActor,
+  type ExecutionRuntime,
+  type ExecutionSnapshot,
+  type ExecutionStartResult,
+  type ExecutionStatus,
+  type ExecutionValidity,
 } from "@ludensagent/core/execution/types.ts";
 import {
   EXECUTION_START_UNKNOWN_CODE,
@@ -233,6 +234,21 @@ function acceptedResult(
       metadata: { executionStatus: "cancelled" },
     }),
     unknown: () => {
+      if (isSettledUnknownSnapshot(snapshot)) {
+        return {
+          status: "failed",
+          content: formatExecutionSentence(
+            `Execution ${executionId} ended with an unconfirmed outcome.`,
+            summary,
+            fullReportHint
+          ),
+          externalExecutionId: executionId,
+          metadata: {
+            executionStatus: "unknown",
+            errorCode: snapshot.error?.code ?? "execution_outcome_unknown",
+          },
+        };
+      }
       const detail = summary.trim();
       return unconfirmedStart(
         executionId,
@@ -418,7 +434,8 @@ export function createLongRunningToolHandler(
           if (
             snapshot.status === "completed" ||
             snapshot.status === "failed" ||
-            snapshot.status === "cancelled"
+            snapshot.status === "cancelled" ||
+            isSettledUnknownSnapshot(snapshot)
           ) {
             return acceptedResult(snapshot, hints);
           }

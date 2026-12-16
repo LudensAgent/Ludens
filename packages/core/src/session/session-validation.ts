@@ -160,6 +160,7 @@ const EXECUTION_STATUSES: ReadonlySet<string> = new Set([
   "completed",
   "failed",
   "cancelled",
+  "unknown",
 ]);
 
 function isExecutionStatus(value: unknown): value is ExecutionRefStatus {

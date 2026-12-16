@@ -886,3 +886,108 @@ test("shutdown aborts active work and rejects later starts", async () => {
     assert.equal(after.code, "cancelled");
   }
 });
+
+test("settled unknown outcomes carry settled=true and error across lifecycle, status, replay start, and restart recovery", async () => {
+  const { store, runtime } = fixture();
+  const events: SkillExecutionLifecycleEvent[] = [];
+  runtime.subscribe((event) => events.push(event));
+
+  const adapter = createFakeAdapter({
+    invoke: async (request) => ({
+      operationId: request.operationId,
+      status: "unknown",
+      summary: "interaction effect could not be confirmed",
+      observedAt: 2_100,
+      evidence: [],
+      consumedEffects: [],
+      effectsKnown: true,
+      error: {
+        code: "effect_unconfirmed",
+        message: "interaction effect could not be confirmed",
+      },
+    }),
+  });
+  const { executionId, materialRef } = await storeMaterial(store, {
+    executionId: "exec-settled-unknown",
+    adapter: adapter.port,
+  });
+
+  const started = await runtime.start({
+    executionId,
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  assert.equal(started.kind, "accepted");
+  if (started.kind === "accepted") {
+    assert.equal(started.status, "running");
+    assert.equal(started.settled, undefined);
+  }
+
+  const finalStatus = await waitForStatus(runtime, executionId, "unknown");
+  assert.ok(finalStatus !== null);
+  assert.equal(finalStatus.status, "unknown");
+  assert.equal(finalStatus.settled, true);
+  assert.equal(finalStatus.error?.code, "operation_unknown");
+
+  const unknownEvent = events.find((event) => event.status === "unknown");
+  assert.ok(unknownEvent !== undefined, "unknown lifecycle event should be emitted");
+  assert.equal(unknownEvent.type, "important_event");
+  assert.equal(unknownEvent.settled, true);
+  assert.equal(unknownEvent.error?.code, "operation_unknown");
+
+  const runningEvent = events.find((event) => event.status === "running");
+  assert.equal(runningEvent?.settled, undefined);
+
+  // Replaying start on an already-parked unknown material must return settled=true
+  // and must not re-invoke the adapter.
+  const replay = await runtime.start({
+    executionId,
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  assert.equal(replay.kind, "accepted");
+  if (replay.kind === "accepted") {
+    assert.equal(replay.status, "unknown");
+    assert.equal(replay.settled, true);
+    assert.equal(replay.error?.code, "operation_unknown");
+  }
+  assert.equal(adapter.invocations.length, 1);
+
+  // An orphaned running execution seen by a fresh runtime after restart reports
+  // settled=true with runtime_interrupted.
+  let releaseHanging!: () => void;
+  const hanging = new Promise<void>((resolve) => {
+    releaseHanging = resolve;
+  });
+  const slowAdapter = createFakeAdapter({
+    invoke: async (request) => {
+      await hanging;
+      return completedResult(request.operationId);
+    },
+  });
+  const orphan = await storeMaterial(store, {
+    executionId: "exec-orphan",
+    adapter: slowAdapter.port,
+  });
+  await runtime.start({
+    executionId: orphan.executionId,
+    materialRef: orphan.materialRef,
+    adapter: slowAdapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  const liveStatus = await runtime.getStatus(orphan.executionId);
+  assert.equal(liveStatus?.status, "running");
+  assert.equal(liveStatus?.settled, undefined);
+
+  const restarted = createSkillExecutionRuntime({ store, clock: () => 3_000 });
+  const orphanedStatus = await restarted.getStatus(orphan.executionId);
+  assert.equal(orphanedStatus?.status, "unknown");
+  assert.equal(orphanedStatus?.settled, true);
+  assert.equal(orphanedStatus?.error?.code, "runtime_interrupted");
+
+  releaseHanging();
+  await restarted.shutdown();
+  await runtime.shutdown();
+});

@@ -244,7 +244,7 @@ test("parses and rejects malformed turn, run, and execution records", async () =
       null,
       { ...validRef, sessionId: "ses_other" },
       { ...validRef, capability: "" },
-      { ...validRef, status: "unknown" },
+      { ...validRef, status: "bogus" },
       { ...validRef, updatedAt: 0 },
     ];
     for (const variant of refVariants) {

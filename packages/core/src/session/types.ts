@@ -72,7 +72,8 @@ export type ExecutionRefStatus =
   | "running"
   | "completed"
   | "failed"
-  | "cancelled";
+  | "cancelled"
+  | "unknown";
 
 export type MindTrigger =
   | {

@@ -632,6 +632,13 @@ export type SkillExecutionStartOutcome =
       readonly executionId: string;
       readonly status: SkillExecutionStatus;
       readonly summary: string;
+      /**
+       * True only when L4 has definitively stopped running an execution whose
+       * world-effect outcome remains `unknown` (distinct from adapter effect
+       * settlement).
+       */
+      readonly settled?: boolean;
+      readonly error?: { readonly code: string; readonly message: string };
     }
   | {
       readonly kind: "rejected";
@@ -647,6 +654,12 @@ export interface SkillExecutionStatusRecord {
   readonly updatedAt: number;
   readonly resultRefs: readonly string[];
   readonly completeness: ExecutionCompleteness;
+  /**
+   * True only when L4 is no longer running an execution whose world-effect
+   * outcome remains `unknown` (for example after an unconfirmed operation
+   * result or an orphaned restart).
+   */
+  readonly settled?: boolean;
   readonly error?: { readonly code: string; readonly message: string };
 }
 
@@ -694,6 +707,12 @@ export interface SkillExecutionLifecycleEvent {
   readonly summary: string;
   readonly status: SkillExecutionStatus;
   readonly resultRefs: readonly string[];
+  /**
+   * True only when L4 has stopped running an execution whose world-effect
+   * outcome remains `unknown`.
+   */
+  readonly settled?: boolean;
+  readonly error?: { readonly code: string; readonly message: string };
   /** Present only for ordinary `progress` events from a Base operation. */
   readonly progress?: SkillExecutionProgress;
 }
