@@ -1827,7 +1827,7 @@ export async function openSqliteKnowledgeBackend(
       }
       const rankOrder = activeMatch === undefined
         ? ""
-        : "CAST(f.aux_rank AS INTEGER) ASC, bm25(knowledge_chunk_fts, 0, 0, 0, 0, 4.0, 6.0, 1.5, 3.0) ASC, ";
+        : "CAST(f.aux_rank AS INTEGER) ASC, bm25(knowledge_chunk_fts, 0, 0, 0, 0, 4.0, 6.0, 4.0, 3.0) ASC, ";
       const sql = `
         SELECT c.chunk_id, c.document_key, c.revision, c.section_id,
                c.chunk_hash, c.heading_path_json, c.order_index,
