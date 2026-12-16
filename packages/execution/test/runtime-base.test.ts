@@ -18,11 +18,13 @@ import type {
 import {
   BASE_REF,
   allowAllGrants,
+  completedResult,
   createFakeAdapter,
   denyAllGrants,
   derivedFixedDescription,
   environment,
   fixedDescription,
+  irFixedDescription,
   sealDescription,
   waitForStatus,
 } from "./helpers.ts";
@@ -1057,6 +1059,55 @@ test("terminal summaries include compact verified outcome details and bound larg
     assert.match(failedStatus?.summary ?? "", /blocked: solid wall ahead/);
     assert.match(failedStatus?.summary ?? "", /Blocked after partial move/);
     assert.match(failedStatus?.summary ?? "", /"movedBlocks":0\.42/);
+  } finally {
+    await runtime.shutdown();
+  }
+});
+
+test("runtime forwards executionId to adapter invoke across single calls, multi-step sequences, and separate executions", async () => {
+  const { store, runtime } = runtimeFixture();
+  try {
+    const seen: Array<{ readonly executionId: string | undefined; readonly operationId: string }> = [];
+    const adapter = createFakeAdapter({
+      async invoke(request) {
+        seen.push({ executionId: request.executionId, operationId: request.operationId });
+        return completedResult(request.operationId);
+      },
+    });
+
+    const single = await startExecution(runtime, store, {
+      adapter: adapter.port,
+      executionId: "exec-single-id",
+    });
+    await waitForStatus(runtime, single.executionId, "completed");
+
+    const seqDesc = irFixedDescription(
+      {
+        format: "ludens.skill-ir",
+        schemaVersion: 1,
+        root: {
+          type: "sequence",
+          steps: [
+            { type: "call", callId: "step_1", target: BASE_REF, inputs: {} },
+            { type: "call", callId: "step_2", target: BASE_REF, inputs: {} },
+          ],
+        },
+        outputs: {},
+      },
+      [BASE_REF],
+    );
+    const seq = await startExecution(runtime, store, {
+      adapter: adapter.port,
+      executionId: "exec-sequence-id",
+      description: seqDesc,
+    });
+    await waitForStatus(runtime, seq.executionId, "completed");
+
+    assert.equal(seen.length, 3);
+    assert.equal(seen[0]?.executionId, "exec-single-id");
+    assert.equal(seen[1]?.executionId, "exec-sequence-id");
+    assert.equal(seen[2]?.executionId, "exec-sequence-id");
+    assert.notEqual(seen[1]?.operationId, seen[2]?.operationId);
   } finally {
     await runtime.shutdown();
   }

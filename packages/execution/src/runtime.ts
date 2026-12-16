@@ -1734,6 +1734,7 @@ export function createSkillExecutionRuntime(
     try {
       result = await implementation.invoke({
         operationId,
+        executionId: record.executionId,
         implementation: implementation.identity,
         inputs,
         reservedEffects: declaredEffects,
