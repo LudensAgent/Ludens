@@ -7289,6 +7289,65 @@ describe("createSessionRuntime", () => {
         },
         expected: "reqFlag:bool, a?:str, mode?:str, b?:str, c?:str, selfBool?:bool",
       },
+      {
+        label: "omits optional disambiguation fields at top level and inside nested objects without spurious ellipsis",
+        schema: {
+          type: "object",
+          fields: {
+            item: { type: "string" },
+            slot: {
+              type: "number",
+              integer: true,
+              minimum: 0,
+              maximum: 45,
+              description: "omit unless disambiguating duplicate stacks by slot",
+            },
+            tool: {
+              type: "object",
+              fields: {
+                item: { type: "string" },
+                slot: {
+                  type: "number",
+                  integer: true,
+                  minimum: 0,
+                  maximum: 45,
+                  description: "Optional disambiguation index when duplicate tools exist",
+                },
+              },
+              optional: ["slot"],
+            },
+            count: { type: "number", integer: true, minimum: 1 },
+          },
+          optional: ["slot", "tool", "count"],
+        },
+        expected: "item:str, tool?:{item:str}, count?:int>=1",
+      },
+      {
+        label: "preserves required fields even when description mentions disambiguation and skips omitted optional pair",
+        schema: {
+          type: "object",
+          fields: {
+            requiredSlot: {
+              type: "number",
+              integer: true,
+              description: "omit unless disambiguating",
+            },
+            omittedPair: {
+              type: "string",
+              description: "omit unless disambiguating, or fallback=true",
+            },
+            fallback: { type: "boolean" },
+            budget: {
+              type: "object",
+              fields: { maxSteps: { type: "number", integer: true } },
+              optional: ["maxSteps"],
+            },
+          },
+          optional: ["omittedPair", "fallback", "budget"],
+        },
+        maxFields: 3,
+        expected: "requiredSlot:int, fallback?:bool, budget?:{maxSteps?:int}",
+      },
     ];
     for (const entry of paramCases) {
       assert.equal(

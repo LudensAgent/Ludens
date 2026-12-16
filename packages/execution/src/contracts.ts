@@ -61,6 +61,8 @@ export interface AdapterEffectDeclaration {
 export interface AdapterOperationRequest {
   /** Stable L4 operation identity; retries reuse it. */
   readonly operationId: string;
+  /** Enclosing skill execution id shared across operations in the same run/sequence. */
+  readonly executionId?: string;
   readonly implementation: BaseImplementationIdentity;
   readonly inputs: Readonly<Record<string, unknown>>;
   readonly reservedEffects: readonly AdapterEffectDeclaration[];

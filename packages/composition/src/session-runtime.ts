@@ -1339,6 +1339,17 @@ const MAX_COMPACT_OBJECT_SUMMARY_CHARS = 112;
 const MAX_COMPACT_ARRAY_ITEM_CHARS = 72;
 const MAX_COMPACT_DEPTH = 2;
 const OPTIONAL_BOOL_ALTERNATIVE_RE = /,\s*or\s+([A-Za-z_][A-Za-z0-9_]*)=true\s*$/;
+const COMPACT_OMIT_OPTIONAL_RE =
+  /\b(?:optional disambiguation|omit unless disambiguating)\b/i;
+
+function isCompactOmittedOptionalField(
+  field: ContractDefinition["input"],
+): boolean {
+  return (
+    typeof field.description === "string" &&
+    COMPACT_OMIT_OPTIONAL_RE.test(field.description)
+  );
+}
 
 function compactEnumTag(
   schema: SkillScalarSchema,
@@ -1426,7 +1437,10 @@ function compactObjectFieldEntries(
   return [
     ...fields.filter(([name]) => !optional.has(name)),
     ...fields
-      .filter(([name]) => optional.has(name))
+      .filter(
+        ([name, field]) =>
+          optional.has(name) && !isCompactOmittedOptionalField(field),
+      )
       .map(([name, field]) => [`${name}?`, field] as const),
   ];
 }
@@ -1465,7 +1479,13 @@ export function formatCompactInputParams(
   const altFlagByField = new Map<string, string>();
   const pairedFlags = new Set<string>();
   for (const [name, field] of fields) {
-    if (!optional.has(name) || typeof field.description !== "string") continue;
+    if (
+      !optional.has(name) ||
+      isCompactOmittedOptionalField(field) ||
+      typeof field.description !== "string"
+    ) {
+      continue;
+    }
     const flag = OPTIONAL_BOOL_ALTERNATIVE_RE.exec(field.description)?.[1];
     if (
       flag !== undefined &&
@@ -1494,10 +1514,11 @@ export function formatCompactInputParams(
       ),
     ...fields
       .filter(
-        ([name]) =>
+        ([name, field]) =>
           optional.has(name) &&
           !altFlagByField.has(name) &&
-          !pairedFlags.has(name),
+          !pairedFlags.has(name) &&
+          !isCompactOmittedOptionalField(field),
       )
       .map(([name, field]) => formatField(`${name}?`, field)),
   ];
