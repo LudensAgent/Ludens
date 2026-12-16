@@ -5,7 +5,10 @@ import {
   createWorldModelProvider,
   type WorldModelCallContext,
 } from "@ludensagent/cognitive-resources/world";
-import { openSqliteWorldStore } from "@ludensagent/cognitive-resources/world/sqlite/backend";
+import {
+  DEFAULT_SQLITE_WORLD_WORKER_RETENTION,
+  openSqliteWorldStore,
+} from "@ludensagent/cognitive-resources/world/sqlite/backend";
 import {
   REQUEST_CANCELLED,
   REQUEST_COMMITTING,
@@ -30,10 +33,18 @@ const {
 const fileBacked = options.filePath !== ":memory:";
 const retention = fileBacked && (!("retention" in options) || options.retention !== undefined)
   ? {
-      maxChangesPerPartition: options.retention?.maxChangesPerPartition ?? 20_000,
-      maxRevisionsPerPartition: options.retention?.maxRevisionsPerPartition ?? 5_000,
-      pruneEveryWrites: options.retention?.pruneEveryWrites ?? 200,
-      incrementalVacuumPages: options.retention?.incrementalVacuumPages ?? 256,
+      maxChangesPerPartition:
+        options.retention?.maxChangesPerPartition ??
+        DEFAULT_SQLITE_WORLD_WORKER_RETENTION.maxChangesPerPartition,
+      maxRevisionsPerPartition:
+        options.retention?.maxRevisionsPerPartition ??
+        DEFAULT_SQLITE_WORLD_WORKER_RETENTION.maxRevisionsPerPartition,
+      pruneEveryWrites:
+        options.retention?.pruneEveryWrites ??
+        DEFAULT_SQLITE_WORLD_WORKER_RETENTION.pruneEveryWrites,
+      incrementalVacuumPages:
+        options.retention?.incrementalVacuumPages ??
+        DEFAULT_SQLITE_WORLD_WORKER_RETENTION.incrementalVacuumPages,
     }
   : options.retention;
 

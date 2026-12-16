@@ -33,7 +33,7 @@
  * error and are documented here instead of being simulated.
  */
 
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 
@@ -96,9 +96,18 @@ import {
   parseWorldObservation,
 } from "@ludensagent/cognitive-resources/world/validation";
 import { worldObservationSemanticHash } from "@ludensagent/cognitive-resources/world/acceptance";
-import { applyWorldStoreSchema } from "@ludensagent/cognitive-resources/world/sqlite/schema";
+import {
+  applyWorldStoreSchema,
+  WORLD_STORE_SCHEMA_VERSION,
+} from "@ludensagent/cognitive-resources/world/sqlite/schema";
 
 export const DEFAULT_SQLITE_WORLD_PROVIDER_ID = "world:sqlite";
+export const DEFAULT_SQLITE_WORLD_WORKER_RETENTION = Object.freeze({
+  maxChangesPerPartition: 3_000,
+  maxRevisionsPerPartition: 3_000,
+  pruneEveryWrites: 200,
+  incrementalVacuumPages: 256,
+});
 const DEFAULT_MAX_TRANSACTION_DURATION_MS = 15_000;
 const BUSY_TIMEOUT_MS = 5_000;
 
@@ -1230,6 +1239,372 @@ export function createSqliteWorldStore(
   return openSqliteWorldStore(options).store;
 }
 
+function validateRetentionBounds(retention: {
+  readonly maxChangesPerPartition: number;
+  readonly maxRevisionsPerPartition: number;
+  readonly pruneEveryWrites: number;
+  readonly incrementalVacuumPages: number;
+}): void {
+  for (const [field, value, max] of [
+    ["maxChangesPerPartition", retention.maxChangesPerPartition, Number.MAX_SAFE_INTEGER],
+    ["maxRevisionsPerPartition", retention.maxRevisionsPerPartition, Number.MAX_SAFE_INTEGER],
+    ["pruneEveryWrites", retention.pruneEveryWrites, Number.MAX_SAFE_INTEGER],
+    ["incrementalVacuumPages", retention.incrementalVacuumPages, 2_147_483_647],
+  ] as const) {
+    if (!Number.isInteger(value) || value < 0 || value > max) {
+      throw new DomainProviderError(
+        "invalid_input",
+        `${field} must be an integer between 0 and ${max}`,
+        { details: { field: `retention.${field}` } },
+      );
+    }
+  }
+}
+
+interface WorldHistoryPruneStats {
+  readonly prunedChanges: number;
+  readonly prunedRevisions: number;
+  readonly prunedObservations: number;
+}
+
+function runWorldHistoryPrune(
+  database: DatabaseSync,
+  bounds: {
+    readonly maxChangesPerPartition: number;
+    readonly maxRevisionsPerPartition: number;
+  },
+): WorldHistoryPruneStats {
+  if (bounds.maxChangesPerPartition === 0 && bounds.maxRevisionsPerPartition === 0) {
+    return { prunedChanges: 0, prunedRevisions: 0, prunedObservations: 0 };
+  }
+  const changeCutoff = database.prepare(
+    `SELECT row_id FROM world_changes WHERE partition_key = ?
+     ORDER BY row_id DESC LIMIT 1 OFFSET ?`,
+  );
+  const removedChangeRevision = database.prepare(
+    `SELECT MAX(revision_number) AS floor FROM world_changes
+     WHERE partition_key = ? AND row_id < ?`,
+  );
+  const deleteChanges = database.prepare(
+    "DELETE FROM world_changes WHERE partition_key = ? AND row_id < ?",
+  );
+  const revisionCutoff = database.prepare(
+    `SELECT revision_number FROM world_revisions WHERE partition_key = ?
+     ORDER BY revision_number DESC LIMIT 1 OFFSET ?`,
+  );
+  const deleteRevisions = database.prepare(
+    "DELETE FROM world_revisions WHERE partition_key = ? AND revision_number < ?",
+  );
+  const deleteObservations = database.prepare(
+    `DELETE FROM world_observations
+     WHERE partition_key = ? AND active = 0
+       AND accepted_revision = 'r' || CAST(substr(accepted_revision, 2) AS INTEGER)
+       AND CAST(substr(accepted_revision, 2) AS INTEGER) BETWEEN 0 AND ?`,
+  );
+  const saveFloor = database.prepare(
+    `INSERT INTO world_history_floors(partition_key, revision_number) VALUES (?, ?)
+     ON CONFLICT(partition_key) DO UPDATE SET
+       revision_number = MAX(revision_number, excluded.revision_number)`,
+  );
+  let prunedChanges = 0;
+  let prunedRevisions = 0;
+  let prunedObservations = 0;
+  for (const partition of database.prepare("SELECT partition_key FROM world_partitions").all()) {
+    const key = rowString(partition, "partition_key");
+    let floor = 0;
+    if (bounds.maxChangesPerPartition > 0) {
+      const cutoff = changeCutoff.get(key, bounds.maxChangesPerPartition - 1);
+      if (cutoff !== undefined) {
+        const rowId = rowNumber(cutoff, "row_id");
+        // Reconstruction rewinds changes strictly after its target.
+        // The newest deleted change sets the earliest safe target.
+        floor = Number(removedChangeRevision.get(key, rowId)?.floor ?? 0);
+        prunedChanges += Number(deleteChanges.run(key, rowId).changes);
+      }
+    }
+    if (bounds.maxRevisionsPerPartition > 0) {
+      const cutoff = revisionCutoff.get(key, bounds.maxRevisionsPerPartition - 1);
+      if (cutoff !== undefined) {
+        const oldestRetained = rowNumber(cutoff, "revision_number");
+        const deleted = Number(deleteRevisions.run(key, oldestRetained).changes);
+        if (deleted !== 0) {
+          prunedRevisions += deleted;
+          floor = Math.max(floor, oldestRetained);
+        }
+      }
+    }
+    if (floor > 0) {
+      saveFloor.run(key, floor);
+      prunedObservations += Number(deleteObservations.run(key, floor - 1).changes);
+    }
+  }
+  return { prunedChanges, prunedRevisions, prunedObservations };
+}
+
+function measureSqliteFileBytes(filePath: string): number {
+  let total = existsSync(filePath) ? statSync(filePath).size : 0;
+  const walPath = `${filePath}-wal`;
+  if (existsSync(walPath)) {
+    total += statSync(walPath).size;
+  }
+  return total;
+}
+
+export interface SqliteWorldProjectionFilterTarget {
+  readonly partitionKey: string;
+  readonly subjectKind: string;
+  readonly subjectId: string;
+  readonly propertyNamespace: string;
+  readonly propertyName: string;
+}
+
+export interface SqliteWorldCompactionOptions {
+  readonly filePath: string;
+  readonly providerId?: string;
+  readonly retention?: {
+    readonly maxChangesPerPartition?: number;
+    readonly maxRevisionsPerPartition?: number;
+  };
+  /**
+   * Optional game-agnostic predicate selecting projection rows (and their
+   * observations) to remove during offline compaction. Affected partitions
+   * advance their history floor to the current revision so historical rewind
+   * never reconstructs purged projections.
+   */
+  readonly pruneProjectionFilter?: (
+    record: SqliteWorldProjectionFilterTarget,
+  ) => boolean;
+}
+
+export interface SqliteWorldCompactionResult {
+  readonly filePath: string;
+  readonly bytesBefore: number;
+  readonly bytesAfter: number;
+  readonly pageCountBefore: number;
+  readonly pageCountAfter: number;
+  readonly freelistBefore: number;
+  readonly freelistAfter: number;
+  readonly autoVacuumBefore: number;
+  readonly autoVacuumAfter: number;
+  readonly prunedProjections: number;
+  readonly prunedChanges: number;
+  readonly prunedRevisions: number;
+  readonly prunedObservations: number;
+}
+
+/**
+ * Offline maintenance compaction for a file-backed World Model SQLite store.
+ *
+ * Prunes excess history (and optional filtered projections), upgrades legacy
+ * `auto_vacuum = NONE` databases to `INCREMENTAL`, runs `VACUUM` + WAL
+ * truncation outside any transaction to physically reclaim disk pages, and
+ * returns factual before/after storage metrics.
+ */
+export function compactSqliteWorldDatabase(
+  options: SqliteWorldCompactionOptions,
+): SqliteWorldCompactionResult {
+  const filePath = options.filePath;
+  if (typeof filePath !== "string" || filePath.trim().length === 0 || filePath === ":memory:") {
+    throw new DomainProviderError(
+      "invalid_input",
+      "filePath must be a non-empty file path (not :memory:)",
+      { details: { field: "filePath" } },
+    );
+  }
+  if (!existsSync(filePath)) {
+    throw new DomainProviderError(
+      "invalid_input",
+      "world database file does not exist",
+      { details: { field: "filePath" } },
+    );
+  }
+  const maxChangesPerPartition =
+    options.retention?.maxChangesPerPartition ??
+    DEFAULT_SQLITE_WORLD_WORKER_RETENTION.maxChangesPerPartition;
+  const maxRevisionsPerPartition =
+    options.retention?.maxRevisionsPerPartition ??
+    DEFAULT_SQLITE_WORLD_WORKER_RETENTION.maxRevisionsPerPartition;
+  validateRetentionBounds({
+    maxChangesPerPartition,
+    maxRevisionsPerPartition,
+    pruneEveryWrites: 0,
+    incrementalVacuumPages: 0,
+  });
+
+  const bytesBefore = measureSqliteFileBytes(filePath);
+  const database = new DatabaseSync(filePath);
+  let pageCountBefore = 0;
+  let pageCountAfter = 0;
+  let freelistBefore = 0;
+  let freelistAfter = 0;
+  let autoVacuumBefore = 0;
+  let autoVacuumAfter = 0;
+  let prunedProjections = 0;
+  let prunedFilterObservations = 0;
+  let historyStats: WorldHistoryPruneStats = {
+    prunedChanges: 0,
+    prunedRevisions: 0,
+    prunedObservations: 0,
+  };
+  try {
+    database.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    const metaTable = database
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'world_meta'")
+      .get();
+    if (metaTable === undefined) {
+      throw storageError("file is not a Ludens world SQLite database", undefined, false);
+    }
+    const versionRow = database
+      .prepare("SELECT value FROM world_meta WHERE key = 'schema_version'")
+      .get();
+    const version = versionRow === undefined ? undefined : String(versionRow.value);
+    if (version !== String(WORLD_STORE_SCHEMA_VERSION)) {
+      throw new DomainProviderError(
+        "storage_error",
+        `unsupported world store schema version ${version ?? "missing"}`,
+        { details: { schemaVersion: version ?? null } },
+      );
+    }
+    if (options.providerId !== undefined) {
+      const providerRow = database
+        .prepare("SELECT value FROM world_meta WHERE key = 'provider_id'")
+        .get();
+      const storedProviderId = providerRow === undefined ? undefined : String(providerRow.value);
+      if (storedProviderId !== undefined && storedProviderId !== options.providerId) {
+        throw new DomainProviderError(
+          "storage_error",
+          `world store belongs to provider ${storedProviderId}, not ${options.providerId}`,
+          { details: { storedProviderId, providerId: options.providerId } },
+        );
+      }
+    }
+
+    pageCountBefore = Number(database.prepare("PRAGMA page_count").get()?.page_count ?? 0);
+    freelistBefore = Number(database.prepare("PRAGMA freelist_count").get()?.freelist_count ?? 0);
+    autoVacuumBefore = Number(database.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum ?? 0);
+
+    database.exec("BEGIN IMMEDIATE");
+    if (options.pruneProjectionFilter !== undefined) {
+      const projectionRows = database
+        .prepare(
+          `SELECT partition_key, subject_kind, subject_id, property_namespace, property_name
+           FROM world_projection`,
+        )
+        .all();
+      const deleteProjection = database.prepare(
+        `DELETE FROM world_projection
+         WHERE partition_key = ?
+           AND subject_kind = ?
+           AND subject_id = ?
+           AND property_namespace = ?
+           AND property_name = ?`,
+      );
+      const deleteFactObservations = database.prepare(
+        `DELETE FROM world_observations
+         WHERE partition_key = ?
+           AND subject_kind = ?
+           AND subject_id = ?
+           AND property_namespace = ?
+           AND property_name = ?`,
+      );
+      const affectedPartitions = new Set<string>();
+      for (const row of projectionRows) {
+        const target: SqliteWorldProjectionFilterTarget = {
+          partitionKey: rowString(row, "partition_key"),
+          subjectKind: rowString(row, "subject_kind"),
+          subjectId: rowString(row, "subject_id"),
+          propertyNamespace: rowString(row, "property_namespace"),
+          propertyName: rowString(row, "property_name"),
+        };
+        if (!options.pruneProjectionFilter(target)) continue;
+        prunedProjections += Number(
+          deleteProjection.run(
+            target.partitionKey,
+            target.subjectKind,
+            target.subjectId,
+            target.propertyNamespace,
+            target.propertyName,
+          ).changes,
+        );
+        prunedFilterObservations += Number(
+          deleteFactObservations.run(
+            target.partitionKey,
+            target.subjectKind,
+            target.subjectId,
+            target.propertyNamespace,
+            target.propertyName,
+          ).changes,
+        );
+        affectedPartitions.add(target.partitionKey);
+      }
+      if (affectedPartitions.size > 0) {
+        const readPartitionRev = database.prepare(
+          "SELECT revision FROM world_partitions WHERE partition_key = ?",
+        );
+        const saveFloor = database.prepare(
+          `INSERT INTO world_history_floors(partition_key, revision_number) VALUES (?, ?)
+           ON CONFLICT(partition_key) DO UPDATE SET
+             revision_number = MAX(revision_number, excluded.revision_number)`,
+        );
+        for (const partitionKey of affectedPartitions) {
+          const revRow = readPartitionRev.get(partitionKey);
+          const revision = revRow === undefined ? 0 : rowNumber(revRow, "revision");
+          if (revision > 0) {
+            saveFloor.run(partitionKey, revision);
+          }
+        }
+      }
+    }
+
+    historyStats = runWorldHistoryPrune(database, {
+      maxChangesPerPartition,
+      maxRevisionsPerPartition,
+    });
+    database.exec("COMMIT");
+
+    if (autoVacuumBefore !== 2) {
+      database.exec("PRAGMA auto_vacuum = INCREMENTAL");
+    }
+    database.exec("VACUUM");
+    database.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+
+    pageCountAfter = Number(database.prepare("PRAGMA page_count").get()?.page_count ?? 0);
+    freelistAfter = Number(database.prepare("PRAGMA freelist_count").get()?.freelist_count ?? 0);
+    autoVacuumAfter = Number(database.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum ?? 0);
+  } catch (error) {
+    if (database.isTransaction) {
+      try {
+        database.exec("ROLLBACK");
+      } catch {
+        // Preserve the original failure; rollback failure is secondary.
+      }
+    }
+    if (isDomainProviderError(error)) {
+      throw error;
+    }
+    throw storageError("world database compaction failed", error);
+  } finally {
+    database.close();
+  }
+
+  const bytesAfter = measureSqliteFileBytes(filePath);
+  return Object.freeze({
+    filePath,
+    bytesBefore,
+    bytesAfter,
+    pageCountBefore,
+    pageCountAfter,
+    freelistBefore,
+    freelistAfter,
+    autoVacuumBefore,
+    autoVacuumAfter,
+    prunedProjections,
+    prunedChanges: historyStats.prunedChanges,
+    prunedRevisions: historyStats.prunedRevisions,
+    prunedObservations: historyStats.prunedObservations + prunedFilterObservations,
+  });
+}
+
 export function openSqliteWorldStore(
   options: SqliteWorldStoreOptions,
   beforeCommit?: () => void,
@@ -1242,18 +1617,12 @@ export function openSqliteWorldStore(
     pruneEveryWrites = 0,
     incrementalVacuumPages = 0,
   } = retention ?? {};
-  for (const [field, value, max] of [
-    ["maxChangesPerPartition", maxChangesPerPartition, Number.MAX_SAFE_INTEGER],
-    ["maxRevisionsPerPartition", maxRevisionsPerPartition, Number.MAX_SAFE_INTEGER],
-    ["pruneEveryWrites", pruneEveryWrites, Number.MAX_SAFE_INTEGER],
-    ["incrementalVacuumPages", incrementalVacuumPages, 2_147_483_647],
-  ] as const) {
-    if (!Number.isInteger(value) || value < 0 || value > max) {
-      throw new DomainProviderError("invalid_input", `${field} must be an integer between 0 and ${max}`, {
-        details: { field: `retention.${field}` },
-      });
-    }
-  }
+  validateRetentionBounds({
+    maxChangesPerPartition,
+    maxRevisionsPerPartition,
+    pruneEveryWrites,
+    incrementalVacuumPages,
+  });
   if (
     walAutoCheckpointPages !== undefined &&
     (!Number.isInteger(walAutoCheckpointPages) ||
@@ -1393,62 +1762,10 @@ export function openSqliteWorldStore(
         }
         try {
           database.exec("BEGIN IMMEDIATE");
-          const changeCutoff = database.prepare(
-            `SELECT row_id FROM world_changes WHERE partition_key = ?
-             ORDER BY row_id DESC LIMIT 1 OFFSET ?`,
-          );
-          const removedChangeRevision = database.prepare(
-            `SELECT MAX(revision_number) AS floor FROM world_changes
-             WHERE partition_key = ? AND row_id < ?`,
-          );
-          const deleteChanges = database.prepare(
-            "DELETE FROM world_changes WHERE partition_key = ? AND row_id < ?",
-          );
-          const revisionCutoff = database.prepare(
-            `SELECT revision_number FROM world_revisions WHERE partition_key = ?
-             ORDER BY revision_number DESC LIMIT 1 OFFSET ?`,
-          );
-          const deleteRevisions = database.prepare(
-            "DELETE FROM world_revisions WHERE partition_key = ? AND revision_number < ?",
-          );
-          const deleteObservations = database.prepare(
-            `DELETE FROM world_observations
-             WHERE partition_key = ? AND active = 0
-               AND accepted_revision = 'r' || CAST(substr(accepted_revision, 2) AS INTEGER)
-               AND CAST(substr(accepted_revision, 2) AS INTEGER) BETWEEN 0 AND ?`,
-          );
-          const saveFloor = database.prepare(
-            `INSERT INTO world_history_floors(partition_key, revision_number) VALUES (?, ?)
-             ON CONFLICT(partition_key) DO UPDATE SET
-               revision_number = MAX(revision_number, excluded.revision_number)`,
-          );
-          for (const partition of database.prepare("SELECT partition_key FROM world_partitions").all()) {
-            const key = rowString(partition, "partition_key");
-            let floor = 0;
-            if (maxChangesPerPartition > 0) {
-              const cutoff = changeCutoff.get(key, maxChangesPerPartition - 1);
-              if (cutoff !== undefined) {
-                const rowId = rowNumber(cutoff, "row_id");
-                // Reconstruction rewinds changes strictly after its target.
-                // The newest deleted change sets the earliest safe target.
-                floor = Number(removedChangeRevision.get(key, rowId)?.floor ?? 0);
-                deleteChanges.run(key, rowId);
-              }
-            }
-            if (maxRevisionsPerPartition > 0) {
-              const cutoff = revisionCutoff.get(key, maxRevisionsPerPartition - 1);
-              if (cutoff !== undefined) {
-                const oldestRetained = rowNumber(cutoff, "revision_number");
-                if (deleteRevisions.run(key, oldestRetained).changes !== 0) {
-                  floor = Math.max(floor, oldestRetained);
-                }
-              }
-            }
-            if (floor > 0) {
-              saveFloor.run(key, floor);
-              deleteObservations.run(key, floor - 1);
-            }
-          }
+          runWorldHistoryPrune(database, {
+            maxChangesPerPartition,
+            maxRevisionsPerPartition,
+          });
           database.exec("COMMIT");
           if (incrementalVacuum && Number(database.prepare("PRAGMA freelist_count").get()?.freelist_count) > 0) {
             database.exec(`PRAGMA incremental_vacuum(${incrementalVacuumPages})`);

@@ -9,7 +9,12 @@
  */
 
 export {
+  compactSqliteWorldDatabase,
   createSqliteWorldStore,
+  DEFAULT_SQLITE_WORLD_WORKER_RETENTION,
+  type SqliteWorldCompactionOptions,
+  type SqliteWorldCompactionResult,
+  type SqliteWorldProjectionFilterTarget,
   type SqliteWorldStoreOptions,
 } from "@ludensagent/cognitive-resources/world/sqlite/backend";
 export {
