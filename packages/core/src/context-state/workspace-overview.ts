@@ -1904,15 +1904,46 @@ function workingContextLines(
     }
     if (activity) focus(`Stage duration fact: ${activity} in this workspace.`);
   }
-  if (workspace.lifecycle === "open" && (effectiveGoalKind === "exploration" || effectiveGoalKind === "gathering")) {
-    const route = stageFacts?.stageRouteFacts;
+  const route = stageFacts?.stageRouteFacts;
+  const hasSurveyedRouteProgress =
+    route !== undefined &&
+    route.unvisitedSectors !== undefined &&
+    (
+      (route.unvisitedSectors === 0 &&
+        (route.knownCommuteM ?? route.cumulativePathM) >= 64 &&
+        (route.priorVisitedSectors ?? 0) >= 3) ||
+      ((route.unvisitedHorizontalSectors ?? route.unvisitedSectors) > 0 &&
+        route.cumulativePathM >= 64)
+    );
+  const hasNonExplorationMacroRoute =
+    effectiveGoalKind !== "exploration" &&
+    (hasSurveyedRouteProgress ||
+      (effectiveGoalKind !== "general" &&
+        effectiveGoalKind !== "gathering" &&
+        effectiveGoalKind !== "production" &&
+        stageFacts?.inferredGoalKind === "exploration" &&
+        route !== undefined &&
+        route.cumulativePathM >= 32));
+  const hasMacroRouteActivity = effectiveGoalKind === "exploration" || hasNonExplorationMacroRoute;
+  if (
+    workspace.lifecycle === "open" &&
+    (effectiveGoalKind === "exploration" || effectiveGoalKind === "gathering" || hasNonExplorationMacroRoute)
+  ) {
     const explorationEffortTrigger = (stageRuns ?? 0) >= 3 || (stageOnlineMs ?? 0) >= 120_000 || moveTrigger;
-    if (effectiveGoalKind === "exploration" && route && (route.cumulativePathM >= 32 || explorationEffortTrigger)) {
+    if (
+      route &&
+      ((effectiveGoalKind === "exploration" && (route.cumulativePathM >= 32 || explorationEffortTrigger)) ||
+        (!gatheringCommute && hasNonExplorationMacroRoute))
+    ) {
       focus(formatExplorationRouteFact(route));
     } else if (gatheringCommute) {
       const moveSpan = moveMs >= 60_000 ? `~${Math.round(moveMs / 60_000)}min` : `~${Math.round(moveMs / 1_000)}sec`;
+      const zeroNewSuffix =
+        route && route.unvisitedSectors === 0 && (route.priorVisitedSectors ?? 0) >= 3
+          ? ", 0m in unvisited area"
+          : "";
       const routeNote = route && route.cumulativePathM >= 16
-        ? ` (~${Math.round(route.cumulativePathM)}m travelled, furthest site ~${Math.round(route.maxFrontierRadiusM)}m from start)`
+        ? ` (~${Math.round(route.cumulativePathM)}m travelled, furthest site ~${Math.round(route.maxFrontierRadiusM)}m from start${zeroNewSuffix})`
         : "";
       focus(`Gathering commute fact: ${moveSpan} across ${execs} movement ${execs === 1 ? "execution" : "executions"} in this stage${routeNote}.`);
     }
@@ -1923,23 +1954,25 @@ function workingContextLines(
       const fullReadiness = matureProgressingStage ? carriedReadinessFact(runtimeFacts) : readiness;
       if (fullReadiness) focus(readiness ?? "", fullReadiness.length);
     }
-    const rates = effectiveGoalKind === "exploration" ? stageFacts?.explorationDrainRates : runtimeFacts?.sessionBurnRates;
-    const rateFact = resourceRateFact(effectiveGoalKind, rates);
-    if (rateFact) focus(rateFact);
+    if (effectiveGoalKind === "exploration" || effectiveGoalKind === "gathering") {
+      const rates = effectiveGoalKind === "exploration" ? stageFacts?.explorationDrainRates : runtimeFacts?.sessionBurnRates;
+      const rateFact = resourceRateFact(effectiveGoalKind, rates);
+      if (rateFact) focus(rateFact);
+    }
   }
   if (workspace.lifecycle === "open" && isResupplyStage) {
     const lowGear = lowDurabilityGearFact(runtimeFacts);
     if (lowGear) focus(lowGear);
   }
-  if (workspace.lifecycle === "open" && (isResupplyStage || effectiveGoalKind === "exploration")) {
+  if (workspace.lifecycle === "open" && (isResupplyStage || hasMacroRouteActivity)) {
     const stagnation = stageFacts?.spaceFrontierStagnation;
     if (stagnation && stagnation.zeroNewSectorStages >= 2) {
       const { space, zeroNewSectorStages, cumulativeKnownPathM, totalVisitedSectors } = stagnation;
-      const renderFrontier = effectiveGoalKind === "exploration" ? focus : orientation;
+      const renderFrontier = hasMacroRouteActivity ? focus : orientation;
       renderFrontier(`Space frontier fact (${space}): 0 new 16m sectors across the last ${zeroNewSectorStages} stages (~${Math.round(cumulativeKnownPathM)}m travelled within ${totalVisitedSectors} already-visited sectors).`);
     }
     const mix = runtimeFacts?.recentStageMixFact;
-    if (workspace.horizon !== "project" && mix && mix.resupplyStages >= 2 && mix.resupplyOnlineMs >= 120_000) {
+    if ((isResupplyStage || effectiveGoalKind === "exploration") && workspace.horizon !== "project" && mix && mix.resupplyStages >= 2 && mix.resupplyOnlineMs >= 120_000) {
       const resupplyMinutes = Math.max(1, Math.round(mix.resupplyOnlineMs / 60_000));
       const explorationMinutes = Math.round(mix.explorationOnlineMs / 60_000);
       macro(`Recent stage time fact: ~${resupplyMinutes}min online across ${mix.resupplyStages} gathering/production stages vs ~${explorationMinutes}min across ${mix.explorationStages} exploration ${mix.explorationStages === 1 ? "stage" : "stages"} in the last ${mix.windowStages} closed stages.`, orientation);
@@ -1947,7 +1980,7 @@ function workingContextLines(
   }
   if (
     workspace.lifecycle === "open" &&
-    (effectiveGoalKind === "exploration" || runtimeFacts?.isMacroRetrospective === true) &&
+    (hasMacroRouteActivity || runtimeFacts?.isMacroRetrospective === true) &&
     runtimeFacts?.spaceFrontierEnvelope !== undefined &&
     runtimeFacts.spaceFrontierEnvelope.totalHorizontalSectors >= 2
   ) {

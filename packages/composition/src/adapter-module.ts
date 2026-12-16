@@ -287,6 +287,10 @@ export interface AdapterSpatialOptions {
   readonly sourceProviderId: string;
   /** Optional declarative domain concepts mapping query terms to generic recall predicates. */
   readonly recallVocabulary?: readonly SpatialRecallConcept[];
+  /** Optional occupied material names that cannot support a standing actor (e.g. fluids or hazards). */
+  readonly nonStandableMaterials?: readonly string[];
+  /** Optional concise factual note surfaced when a spatial query asks about macro blank-region coverage. */
+  readonly coverageQueryNote?: string;
 }
 
 /** Authoritative event payload schema exported by an adapter for Reflex IR design. */
@@ -415,12 +419,46 @@ export function resolveAdapterSpatialOptions(input: {
       )
     );
   }
+  let nonStandableMaterials: readonly string[] | undefined;
+  if (value.nonStandableMaterials !== undefined) {
+    if (!Array.isArray(value.nonStandableMaterials) || value.nonStandableMaterials.length > 64) {
+      throw new TypeError(
+        "adapter spatialFor.nonStandableMaterials must be an array of at most 64 material names"
+      );
+    }
+    const normalized: string[] = [];
+    for (let index = 0; index < value.nonStandableMaterials.length; index += 1) {
+      const entry = value.nonStandableMaterials[index];
+      if (typeof entry !== "string" || entry.trim().length === 0 || entry.trim().length > 64) {
+        throw new TypeError(
+          `adapter spatialFor.nonStandableMaterials[${index}] must be a non-empty string (<= 64 chars)`
+        );
+      }
+      normalized.push(entry.trim().toLowerCase());
+    }
+    nonStandableMaterials = Object.freeze(normalized);
+  }
+  let coverageQueryNote: string | undefined;
+  if (value.coverageQueryNote !== undefined) {
+    if (
+      typeof value.coverageQueryNote !== "string" ||
+      value.coverageQueryNote.trim().length === 0 ||
+      value.coverageQueryNote.trim().length > 240
+    ) {
+      throw new TypeError(
+        "adapter spatialFor.coverageQueryNote must be a non-empty string (<= 240 chars)"
+      );
+    }
+    coverageQueryNote = value.coverageQueryNote.trim();
+  }
   return {
     ...value,
     space: { ...space, frameRef },
     target,
     ...(limits === undefined ? {} : { limits }),
     ...(recallVocabulary === undefined ? {} : { recallVocabulary }),
+    ...(nonStandableMaterials === undefined ? {} : { nonStandableMaterials }),
+    ...(coverageQueryNote === undefined ? {} : { coverageQueryNote }),
   };
 }
 
