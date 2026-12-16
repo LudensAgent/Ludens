@@ -1357,6 +1357,90 @@ describe("learning tools and delivery", () => {
     );
   });
 
+  it("disambiguates bounded-window recentOccurrences from lifetimeOccurrences in wakeup event summaries", async () => {
+    const hub = createHub();
+    const base = await hub.flag("session-1", {
+      note: "excavate support missing",
+      evidenceRefs: [{ type: "event", eventId: "e-1" }],
+    });
+    const source = createLearningEventSource({
+      gameId: "minecraft",
+      clock: () => START,
+      availableToolPackages: ["learning"],
+    });
+    const raw: unknown[] = [];
+    await source.source.subscribe((value) => {
+      raw.push(value);
+    });
+    const normalizer = source.normalizerFor("ses_1");
+
+    const cases = [
+      {
+        label: "positive windowed occurrences splits recentOccurrences and lifetimeOccurrences",
+        facts: { occurrences: 3, errorCode: "support_missing" },
+        lifetime: 121,
+        expectedPayload: {
+          opportunityId: base.opportunityId,
+          kind: "recurring_failure",
+          key: base.key,
+          severity: "notable",
+          recentOccurrences: 3,
+          lifetimeOccurrences: 121,
+          facts: { errorCode: "support_missing" },
+          evidenceRefs: base.evidenceRefs,
+          relatedSkills: [],
+          availableToolPackages: ["learning"],
+        },
+      },
+      {
+        label: "non-windowed detector keeps occurrences field unchanged",
+        facts: { eventType: "player.died" },
+        lifetime: 15,
+        expectedPayload: {
+          opportunityId: base.opportunityId,
+          kind: "recurring_failure",
+          key: base.key,
+          severity: "notable",
+          occurrences: 15,
+          facts: { eventType: "player.died" },
+          evidenceRefs: base.evidenceRefs,
+          relatedSkills: [],
+          availableToolPackages: ["learning"],
+        },
+      },
+      {
+        label: "zero facts.occurrences falls back to occurrences",
+        facts: { occurrences: 0, errorCode: "none" },
+        lifetime: 7,
+        expectedPayload: {
+          opportunityId: base.opportunityId,
+          kind: "recurring_failure",
+          key: base.key,
+          severity: "notable",
+          occurrences: 7,
+          facts: { occurrences: 0, errorCode: "none" },
+          evidenceRefs: base.evidenceRefs,
+          relatedSkills: [],
+          availableToolPackages: ["learning"],
+        },
+      },
+    ] as const;
+
+    for (const [index, row] of cases.entries()) {
+      const opportunity = {
+        ...base,
+        kind: "recurring_failure" as const,
+        severity: "notable" as const,
+        occurrences: row.lifetime,
+        facts: row.facts,
+      };
+      assert.equal(source.emit({ delivery: "deliberate_wakeup", opportunity }), true, row.label);
+      const signal = normalizer.normalize(raw[index]);
+      assert.ok(signal !== null && !Array.isArray(signal), row.label);
+      assert.deepEqual(JSON.parse(signal.summary), row.expectedPayload, row.label);
+    }
+  });
+
   it("uses the wall clock when none is injected", async () => {
     const hub = createHub();
     const tools = createLearningTools({ hub, sessionKey: "session-1" });

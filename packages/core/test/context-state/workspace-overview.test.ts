@@ -1833,9 +1833,9 @@ test("only the open stage's relevant route, drain and resupply facts enter its f
     "Exploration drain fact: fiber -6 (~4/10min, 9 left (~23min at current drain)); probe -15 dur (~10 dur/10min, 45/100 dur left (~45min at current drain)).",
   ];
   const commute = "Gathering commute fact: ~1min across 2 movement executions in this stage (~82m travelled, furthest site ~41m from start).";
-  const burn = "Gathering burn-rate fact: fiber -4 over ~20min online (~2/10min, stock: 3 carried + 5 stored + 2 remembered); probe -12 dur over ~20min online (~6 dur/10min, stock: 45/100 dur carried).";
+  const burn = "Gathering burn-rate fact (session-wide): fiber -4 over ~20min online (~2/10min, stock: 3 carried + 5 stored + 2 remembered); probe -12 dur over ~20min online (~6 dur/10min, stock: 45/100 dur carried).";
   const resupply = "Recurring resupply fact: fiber declared in needs across 2 recent stages (targets: 6, 10).";
-  const ledger = /^(?:Exploration route|Exploration drain|Gathering commute|Gathering burn-rate|Recent consumption) fact:/;
+  const ledger = /^(?:Exploration route|Exploration drain|Gathering commute|Gathering burn-rate|Recent consumption) fact(?:\s+\([^)]+\))?:/;
   const macroLedger = /^Recurring resupply fact:/;
   for (const [label, stage, tracker, expected, expectedMacro] of [
     ["exploration overrides needs", { goalKind: "exploration", needs }, { inferredGoalKind: "gathering" }, exploration, []],
@@ -2166,10 +2166,10 @@ test("stage routes and rates respect measurement thresholds, missing stock, and 
   ] as const;
   for (const [goalKind, expected] of [
     ["exploration", "Exploration drain fact: fiber -1 (~6.7/10min, 0 left); meter -1 dur (~10 dur/10min); probe -3 dur (~15 dur/10min, 6 left (~4min at current drain)); resin -2 (~2/10min)."],
-    ["gathering", "Gathering burn-rate fact: fiber -1 over ~2min online (~6.7/10min, stock: 0 carried); meter -1 dur over ~1min online (~10 dur/10min); probe -3 dur over ~2min online (~15 dur/10min, stock: 6 dur carried); resin -2 over ~10min online (~2/10min, stock: unknown carried + 3 remembered)."],
+    ["gathering", "Gathering burn-rate fact (session-wide): fiber -1 over ~2min online (~6.7/10min, stock: 0 carried); meter -1 dur over ~1min online (~10 dur/10min); probe -3 dur over ~2min online (~15 dur/10min, stock: 6 dur carried); resin -2 over ~10min online (~2/10min, stock: unknown carried + 3 remembered)."],
   ] as const) {
     const view = renderWorkingContextSplit(workspaceOf({ goalKind }), undefined, { explorationDrainRates: rates, sessionBurnRates: rates });
-    const line = view.activeFocus.split("\n").find(entry => /(?:drain|burn-rate) fact:/.test(entry)) ?? "";
+    const line = view.activeFocus.split("\n").find(entry => /(?:drain|burn-rate) fact(?:\s+\([^)]+\))?:/.test(entry)) ?? "";
     assert.equal(line, expected, goalKind);
     assert.doesNotMatch(line, /~\d+m\b|\/10m\b/, `${goalKind} duration units must not collide with meter distances`);
   }
@@ -2297,7 +2297,7 @@ test("positive sub-minute consumption is visible in each applicable ledger", () 
   const rates = [{ resource: "fiber", kind: "count", consumed: 1, onlineWindowMs: 30_000, remainingCarried: 1 }] as const;
   for (const [goalKind, expected] of [
     ["exploration", "Exploration drain fact: fiber -1 (~20/10min, 1 left (~30sec at current drain))."],
-    ["gathering", "Gathering burn-rate fact: fiber -1 over ~30sec online (~20/10min, stock: 1 carried)."],
+    ["gathering", "Gathering burn-rate fact (session-wide): fiber -1 over ~30sec online (~20/10min, stock: 1 carried)."],
     ["general", "Recent consumption fact: fiber ~20/10min online."],
   ] as const) {
     const stage = workspaceOf({ goalKind, checklist: [{ id: "c", text: "Record result", status: "done", updatedAt: 1 }] });
@@ -2998,7 +2998,7 @@ test("split layout anchors slow macro facts in a byte-stable body while live obs
   });
   assert.match(churned.activeFocus, /Affect: Focused and curious/);
   assert.match(churned.activeFocus, /Stage duration fact: ~15min online/);
-  assert.match(churned.activeFocus, /Gathering burn-rate fact: fiber -4/);
+  assert.match(churned.activeFocus, /Gathering burn-rate fact \(session-wide\): fiber -4/);
   assert.ok(churned.activeFocus.length < (churned.body?.length ?? 0));
   // Non-split overview keeps orientation compaction for mature progressing stages.
   const matureOverview = renderWorkingContextOverview(stage, undefined, {
@@ -3261,7 +3261,7 @@ test("ResourceMetricCatalog aggregates interchangeable supplies in Declared need
         }],
       },
       expected: [
-        "Gathering burn-rate fact: fuel -20 MJ over ~10min online (~20 MJ/10min, stock: 32 MJ carried + 10 MJ remembered).",
+        "Gathering burn-rate fact (session-wide): fuel -20 MJ over ~10min online (~20 MJ/10min, stock: 32 MJ carried + 10 MJ remembered).",
       ],
     },
     {
@@ -4331,4 +4331,165 @@ test("open agenda ages render during next-stage planning and macro_retrospective
     isMacroRetrospective: true,
   });
   assert.ok(retroSplit.body?.includes("- ag_hours [idea, soon, age 3h]: Hours old"));
+});
+
+test("stage duration, gathering commute, and cache-safe pre-stage agenda tags disambiguate multi-step and multi-space scopes", () => {
+  const MIN = 60_000;
+  const HOUR = 60 * MIN;
+  const now = 100 * HOUR;
+  const multiStepStage = workspaceOf({
+    workspaceId: "ws_multi",
+    horizon: "stage",
+    goalKind: "gathering",
+    createdAt: now - 62 * MIN,
+    lastProgressAt: now - 12 * MIN,
+    checklist: [
+      { id: "chk_1", text: "Prepare rations", status: "done", updatedAt: now - 25 * MIN },
+      { id: "chk_2", text: "Repair chestplate", status: "done", updatedAt: now - 12 * MIN },
+      { id: "chk_3", text: "Scout lower realm", status: "active", updatedAt: now - 12 * MIN },
+      { id: "chk_4", text: "Return and review", status: "pending", updatedAt: now - 62 * MIN },
+    ],
+  });
+  const singleStepStage = workspaceOf({
+    workspaceId: "ws_single",
+    horizon: "stage",
+    goalKind: "gathering",
+    createdAt: now - 15 * MIN,
+    lastProgressAt: now - 15 * MIN,
+    checklist: [{ id: "chk_1", text: "Gather iron", status: "active", updatedAt: now - 15 * MIN }],
+  });
+  const route = { cumulativePathM: 94, netDisplacementM: 48, maxFrontierRadiusM: 53, revisitedSectors: 1 };
+
+  const durationCases = [
+    {
+      label: "multi-step + multi-space stage surfaces both since-completed and current-space durations",
+      stage: multiStepStage,
+      facts: {
+        stageWorkspaceId: multiStepStage.workspaceId,
+        stageOnlineMs: 62 * MIN,
+        stageRuns: 114,
+        onlineNowMs: now,
+        stageSpaceOnlineMs: 2 * MIN,
+        currentSpace: "the_nether",
+        stageMovementExecutions: 65,
+        stageMovementOnlineMs: 13 * MIN,
+        stageRouteFacts: route,
+      },
+      expectedDuration:
+        "Stage duration fact: ~62min online across 114 runs with tool activity in this workspace (~12min since last completed item; ~2min in the_nether).",
+      expectedCommute:
+        "Gathering commute fact: ~13min across 65 movement executions in this stage (~94m travelled in the_nether, furthest site ~53m from start).",
+    },
+    {
+      label: "sub-minute progress and sub-minute space entry render <1min qualifiers cleanly",
+      stage: multiStepStage,
+      facts: {
+        stageWorkspaceId: multiStepStage.workspaceId,
+        stageOnlineMs: 10 * MIN,
+        stageRuns: 20,
+        onlineNowMs: now - 12 * MIN + 25_000,
+        stageSpaceOnlineMs: 18_000,
+        currentSpace: "the_nether",
+        stageMovementExecutions: 4,
+        stageMovementOnlineMs: 60_000,
+        stageRouteFacts: { ...route, space: "lower_zone" },
+      },
+      expectedDuration:
+        "Stage duration fact: ~10min online across 20 runs with tool activity in this workspace (<1min since last completed item; <1min in lower_zone).",
+      expectedCommute:
+        "Gathering commute fact: ~1min across 4 movement executions in this stage (~94m travelled in lower_zone, furthest site ~53m from start).",
+    },
+    {
+      label: "multi-step single-space stage omits redundant space clause",
+      stage: multiStepStage,
+      facts: {
+        stageWorkspaceId: multiStepStage.workspaceId,
+        stageOnlineMs: 62 * MIN,
+        stageRuns: 114,
+        onlineNowMs: now,
+        stageSpaceOnlineMs: 62 * MIN,
+        currentSpace: "overworld",
+      },
+      expectedDuration:
+        "Stage duration fact: ~62min online across 114 runs with tool activity in this workspace (~12min since last completed item).",
+      expectedCommute: undefined,
+    },
+    {
+      label: "single-step multi-space stage shows only current-space clause",
+      stage: singleStepStage,
+      facts: {
+        stageWorkspaceId: singleStepStage.workspaceId,
+        stageOnlineMs: 15 * MIN,
+        stageRuns: 10,
+        onlineNowMs: now,
+        stageSpaceOnlineMs: 2 * MIN,
+        currentSpace: "the_nether",
+      },
+      expectedDuration:
+        "Stage duration fact: ~15min online across 10 runs with tool activity in this workspace (~2min in the_nether).",
+      expectedCommute: undefined,
+    },
+    {
+      label: "single-step single-space stage stays concise without extra parenthetical",
+      stage: singleStepStage,
+      facts: {
+        stageWorkspaceId: singleStepStage.workspaceId,
+        stageOnlineMs: 15 * MIN,
+        stageRuns: 10,
+        onlineNowMs: now,
+        stageSpaceOnlineMs: 15 * MIN,
+        currentSpace: "overworld",
+      },
+      expectedDuration:
+        "Stage duration fact: ~15min online across 10 runs with tool activity in this workspace.",
+      expectedCommute: undefined,
+    },
+  ] as const;
+
+  for (const row of durationCases) {
+    const view = renderWorkingContextSplit(row.stage, undefined, row.facts);
+    const durationLine = view.activeFocus.split("\n").find((line) => line.startsWith("Stage duration fact:"));
+    const commuteLine = view.activeFocus.split("\n").find((line) => line.startsWith("Gathering commute fact:"));
+    assert.equal(durationLine, row.expectedDuration, `${row.label}: duration`);
+    assert.equal(commuteLine, row.expectedCommute, `${row.label}: commute`);
+  }
+
+  // Cache-safe pre-stage agenda tags: depend only on stage.createdAt - item.updatedAt, never live `now`.
+  const stageCreatedAt = 100 * HOUR;
+  const stageWithOldAgendas = workspaceOf({
+    workspaceId: "ws_agenda_cache",
+    horizon: "stage",
+    createdAt: stageCreatedAt,
+    checklist: [{ id: "chk_1", text: "Advance objective", status: "active", updatedAt: stageCreatedAt }],
+  });
+  const openAgendas = [
+    { id: "ag_day", kind: "goal" as const, horizon: "soon" as const, status: "open" as const, text: "Day-old item", attempts: 0, updatedAt: stageCreatedAt - 26 * HOUR },
+    { id: "ag_old", kind: "goal" as const, horizon: "soon" as const, status: "open" as const, text: "Two-hour stale snapshot", attempts: 0, updatedAt: stageCreatedAt - (2 * HOUR + 26 * MIN) },
+    { id: "ag_pre_min", kind: "idea" as const, horizon: "later" as const, status: "open" as const, text: "Pre-stage minutes", attempts: 0, updatedAt: stageCreatedAt - 24 * MIN },
+    { id: "ag_near", kind: "idea" as const, horizon: "later" as const, status: "open" as const, text: "Just before stage", attempts: 0, updatedAt: stageCreatedAt - 5 * MIN },
+    { id: "ag_in_stage", kind: "goal" as const, horizon: "soon" as const, status: "open" as const, text: "Recorded during stage", attempts: 0, updatedAt: stageCreatedAt + 10 * MIN },
+  ];
+  const t1 = renderWorkingContextSplit(stageWithOldAgendas, undefined, {
+    openAgendas,
+    openAgendaCount: openAgendas.length,
+    maxOpenAgendas: 12,
+    now: stageCreatedAt + 15 * MIN,
+  });
+  const t2 = renderWorkingContextSplit(stageWithOldAgendas, undefined, {
+    openAgendas,
+    openAgendaCount: openAgendas.length,
+    maxOpenAgendas: 12,
+    now: stageCreatedAt + 3 * HOUR,
+  });
+  assert.equal(t2.body, t1.body, "cached body must stay byte-identical as wall-clock now advances");
+  for (const [label, expected] of [
+    ["day pre-stage bucket", "- ag_day [goal, soon, pre-stage 1d]: Day-old item"],
+    ["hour pre-stage bucket", "- ag_old [goal, soon, pre-stage 2h]: Two-hour stale snapshot"],
+    ["minute pre-stage bucket", "- ag_pre_min [idea, later, pre-stage 24m]: Pre-stage minutes"],
+    ["<15m before stage omits tag", "- ag_near [idea, later]: Just before stage"],
+    ["in-stage update omits tag", "- ag_in_stage [goal, soon]: Recorded during stage"],
+  ] as const) {
+    assert.ok(t1.body?.includes(expected), `${label}: expected "${expected}" in:\n${t1.body}`);
+  }
+  assert.doesNotMatch(t1.body ?? "", /, age \d+[mhd]\]/, "active-stage body never mixes live age into cached prefix");
 });
