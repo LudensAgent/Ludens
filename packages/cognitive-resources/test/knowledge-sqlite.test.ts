@@ -2716,3 +2716,59 @@ test("multi-term search falls back to BM25-ranked OR matching with pagination wh
     assert.equal(multi2.diagnostics.truncated, false);
   });
 });
+
+test("mixed-language OR fallback ranks curated English search_terms above incidental English tokens in unrelated body links", async () => {
+  await withProvider(async (provider) => {
+    for (const [id, title, body] of [
+      ["repo:crops.md", "作物种植", "小麦与胡萝卜在耕地上生长。"],
+      ["repo:tools.md", "工具与采集", "镐与斧加快对应方块的破坏速度。"],
+      ["repo:armor.md", "护甲与耐久", "铁甲与钻石甲提供不同的护甲值。"],
+    ] as const) {
+      await provider.ingest(
+        ingestionInput(`# ${title}\n\n## overview\n\n${body}`, {
+          source: { ...SOURCE, canonicalId: id },
+        }),
+        CONTEXT,
+      );
+    }
+    await provider.ingest(
+      ingestionInput(
+        [
+          "# 水源、流水与熔岩反应",
+          "## Search terms",
+          "水源 · 熔岩 · fluid · lava",
+          "## fluid-reactions | 水与熔岩的反应",
+          "原版 Java 1.20.1 的熔岩生成高度（Y=-54）见[黑曜石](knowledge:obsidian-and-portal-building)与[熔岩生成](knowledge:lava-generation-and-mechanics)。",
+        ].join("\n\n"),
+        { source: { ...SOURCE, canonicalId: "repo:fluid.md" } },
+      ),
+      CONTEXT,
+    );
+    await provider.ingest(
+      ingestionInput(
+        [
+          "# 要塞结构、末影之眼定位与末地门",
+          "## Search terms",
+          "要塞 · 末影之眼 · stronghold · eye_of_ender · end_portal_frame · y range · vertical · depth",
+          "## eye-direction | 末影之眼方向与三角定位",
+          "末影之眼指向要塞起始楼梯所在区块原点，不直接指向末地门房。",
+        ].join("\n\n"),
+        { source: { ...SOURCE, canonicalId: "repo:stronghold.md" } },
+      ),
+      CONTEXT,
+    );
+
+    const result = await provider.search(
+      {
+        query: "stronghold generation vertical y range end portal room depth overworld 1.20",
+        limit: 3,
+      },
+      CONTEXT,
+    );
+    assert.ok(result.items.length >= 1);
+    assert.deepEqual(result.items[0]?.headingPath, [
+      "要塞结构、末影之眼定位与末地门",
+      "eye-direction | 末影之眼方向与三角定位",
+    ]);
+  });
+});
