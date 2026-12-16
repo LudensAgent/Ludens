@@ -1056,3 +1056,137 @@ test("multi-label and non-resource spatial anchor queries prioritize nearest per
     });
   }
 });
+
+test("nonStandableMaterials excludes non-standable floors from walkable frontiers, room exits, and passages", async (t) => {
+  const bounds = { min: [-3, -1, -3], max: [3, 2, 3] } as const;
+  const cases = [
+    {
+      label: "non-standable fluid floor is excluded from walkable frontiers while solid stone stays standable",
+      feet: [[1, 0, 0], [0, 0, -1]] as const,
+      missing: ["2,0,0", "0,0,-2"],
+      materials: { "1,-1,0": "domain:liquid_hazard", "0,-1,-1": "stone_slab" },
+      nonStandableMaterials: ["liquid_hazard"],
+      expectedWalkable: "walkable frontiers (standable adjacent to unknown): N(1 cell, y=0, near (0,0,-1)[on stone_slab])",
+    },
+    {
+      label: "all non-standable floors produce no walkable frontiers or walkable passages",
+      feet: [[1, 0, 0], [2, 0, 0], [3, 0, 0], [0, 0, 0]] as const,
+      missing: ["0,0,-1"],
+      materials: {
+        "0,-1,0": "liquid_hazard",
+        "1,-1,0": "liquid_hazard",
+        "2,-1,0": "liquid_hazard",
+        "3,-1,0": "liquid_hazard",
+      },
+      nonStandableMaterials: ["liquid_hazard"],
+      expectedWalkable: undefined,
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    await t.test(tc.label, async () => {
+      const cells = observedVoxelWindow(bounds, tc.feet);
+      const materials: Readonly<Record<string, string | undefined>> = tc.materials;
+      const missing: readonly string[] = tc.missing;
+      const elements = [...cells].flatMap(([key, cell]) => {
+        if (missing.includes(key)) return [];
+        const material = materials[key];
+        return [material === undefined ? cell : { ...cell, material }];
+      });
+      const providerId = "spatial:standability";
+      const frameRef = resourceRef(providerId, "spatial-frame", "frame-1", "f1");
+      const voxel = createFakeVoxelProvider({ providerId, frameRef });
+      const scope = makeScope({ providerId, spaceId: voxel.spaceId, representation: "voxel-3d", frameRef });
+      const facts = createSpatialFactsBridge({
+        binding: makeBinding({ providerId }),
+        port: {
+          ...voxel,
+          async readWindow(request, context) {
+            const result = await voxel.readWindow(request, context);
+            return { ...result, snapshot: { ...result.snapshot, elements } };
+          },
+        },
+      });
+      const spatial = createSpatialResourceProvider({
+        provider: createSpatialCognitionProvider({ facts }),
+        facts,
+        scope,
+        resourceScope: { type: "world", worldId: scope.worldId },
+        target: { kind: "metric-window", bounds: { kind: "bounds-3d", frameRef, ...bounds } },
+        limits: SPATIAL_DEFAULT_LIMITS,
+        nonStandableMaterials: tc.nonStandableMaterials,
+      });
+      const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([spatial]) });
+      const result = await service.query({ source: "spatial", query: "overview" }, service.createCallContext());
+      const lines = result.entries[0]?.content.split("\n") ?? [];
+      assert.equal(lines.find((line) => line.startsWith("walkable frontiers ")), tc.expectedWalkable);
+      assert.equal(
+        lines.some((line) => line.includes("on domain:liquid_hazard") || line.includes("on liquid_hazard")),
+        false,
+        lines.join("\n"),
+      );
+      if (tc.expectedWalkable === undefined) {
+        assert.equal(lines.some((line) => line.startsWith("local room/junction")), false, lines.join("\n"));
+      }
+    });
+  }
+});
+
+test("macro coverage queries surface a game-agnostic local-window scope note and optional adapter note", async (t) => {
+  const bounds = { min: [-12, -4, -12], max: [12, 4, 12] } as const;
+  const providerId = "spatial:scope-note";
+  const frameRef = resourceRef(providerId, "spatial-frame", "frame-1", "f1");
+  const voxel = createFakeVoxelProvider({ providerId, frameRef });
+  const scope = makeScope({ providerId, spaceId: voxel.spaceId, representation: "voxel-3d", frameRef });
+  const facts = createSpatialFactsBridge({ binding: makeBinding({ providerId }), port: voxel });
+
+  const cases = [
+    {
+      label: "English coverage query emits scope note with window radius and adapter note",
+      query: "unvisited coverage map",
+      coverageQueryNote: "Use macro coverage tool for global gaps.",
+      withFacts: true,
+      expectNote: "Scope note: this spatial query only inspects the local spatial window (R<=12m around center) and remembered anchors, not global unexplored-region coverage. Use macro coverage tool for global gaps.",
+    },
+    {
+      label: "CJK blank-region query emits base scope note without adapter note",
+      query: "查询未探区域空白覆盖",
+      coverageQueryNote: undefined,
+      withFacts: true,
+      expectNote: "Scope note: this spatial query only inspects the local spatial window (R<=12m around center) and remembered anchors, not global unexplored-region coverage.",
+    },
+    {
+      label: "ordinary landmark query omits coverage scope note",
+      query: "storage vault",
+      coverageQueryNote: "Use macro coverage tool for global gaps.",
+      withFacts: true,
+      expectNote: undefined,
+    },
+    {
+      label: "coverage query without facts port still emits local-window scope note",
+      query: "blank gaps",
+      coverageQueryNote: "Use macro coverage tool for global gaps.",
+      withFacts: false,
+      expectNote: "Scope note: this spatial query only inspects the local spatial window (R<=12m around center) and remembered anchors, not global unexplored-region coverage. Use macro coverage tool for global gaps.",
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    await t.test(tc.label, async () => {
+      const spatial = createSpatialResourceProvider({
+        provider: createSpatialCognitionProvider({ facts }),
+        ...(tc.withFacts ? { facts } : {}),
+        scope,
+        resourceScope: { type: "world", worldId: scope.worldId },
+        target: { kind: "metric-window", bounds: { kind: "bounds-3d", frameRef, ...bounds } },
+        limits: SPATIAL_DEFAULT_LIMITS,
+        ...(tc.coverageQueryNote === undefined ? {} : { coverageQueryNote: tc.coverageQueryNote }),
+      });
+      const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([spatial]) });
+      const result = await service.query({ source: "spatial", query: tc.query }, service.createCallContext());
+      const lines = result.entries[0]?.content.split("\n") ?? [];
+      const found = lines.find((line) => line.startsWith("Scope note:"));
+      assert.equal(found, tc.expectNote, lines.join("\n"));
+    });
+  }
+});

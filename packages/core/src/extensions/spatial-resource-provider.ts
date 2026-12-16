@@ -57,6 +57,10 @@ export interface ResolvedSpatialResourceContext {
   readonly visitedCells?: ReadonlyArray<readonly number[]>;
   /** Optional declarative domain concepts translating query terms into recall predicates. */
   readonly recallVocabulary?: readonly SpatialRecallConcept[];
+  /** Optional occupied material names that cannot support a standing actor (e.g. fluids or hazards). */
+  readonly nonStandableMaterials?: readonly string[];
+  /** Optional concise factual note surfaced when a spatial query asks about macro blank-region coverage. */
+  readonly coverageQueryNote?: string;
 }
 
 export interface SpatialResourceProviderOptions extends ResolvedSpatialResourceContext {
@@ -403,12 +407,65 @@ function summarizeLocalRoom(
   ].filter(Boolean).join(" | ");
 }
 
+const MACRO_COVERAGE_QUERY_PATTERN = /\b(?:coverage|unvisited|unexplored|blank|gaps?)\b|未探|空白|覆盖/iu;
+
+function normalizeMaterialKey(material: string): string {
+  const lower = material.trim().toLowerCase();
+  const sep = lower.indexOf(":");
+  return sep >= 0 ? lower.slice(sep + 1) : lower;
+}
+
+function buildNonStandableSet(
+  materials: readonly string[] | undefined,
+): ReadonlySet<string> | undefined {
+  if (materials === undefined || materials.length === 0) return undefined;
+  const set = new Set<string>();
+  for (const material of materials) {
+    const trimmed = material.trim().toLowerCase();
+    if (trimmed.length === 0) continue;
+    set.add(trimmed);
+    const bare = normalizeMaterialKey(trimmed);
+    if (bare.length > 0) set.add(bare);
+  }
+  return set.size > 0 ? set : undefined;
+}
+
+function isNonStandableMaterial(
+  material: string | undefined,
+  nonStandable: ReadonlySet<string> | undefined,
+): boolean {
+  if (material === undefined || nonStandable === undefined) return false;
+  const lower = material.trim().toLowerCase();
+  return nonStandable.has(lower) || nonStandable.has(normalizeMaterialKey(lower));
+}
+
+function formatMacroCoverageScopeNote(
+  query: string | undefined,
+  target: SpatialReadTarget,
+  coverageQueryNote: string | undefined,
+): string | undefined {
+  if (query === undefined || !MACRO_COVERAGE_QUERY_PATTERN.test(query)) return undefined;
+  let windowDesc = "the local spatial window";
+  if (target.kind === "metric-window") {
+    const { min, max } = target.bounds;
+    const spanX = Math.max(0, max[0]! - min[0]!);
+    const spanZ = target.bounds.kind === "bounds-3d"
+      ? Math.max(0, max[2]! - min[2]!)
+      : Math.max(0, max[1]! - min[1]!);
+    const radius = Math.max(1, Math.ceil(Math.max(spanX, spanZ) / 2));
+    windowDesc = `the local spatial window (R<=${radius}m around center)`;
+  }
+  const extra = coverageQueryNote?.trim();
+  return `Scope note: this spatial query only inspects ${windowDesc} and remembered anchors, not global unexplored-region coverage.${extra ? ` ${extra}` : ""}`;
+}
+
 function summarizeOpenFrontiers(
   emptyByY: ReadonlyMap<number, readonly OpenCell[]>,
   observed: ReadonlyMap<string, SpatialElementFact["state"]>,
   occupiedMaterials: ReadonlyMap<string, string>,
   bounds: SpatialBounds3,
   visitedCells: ResolvedSpatialResourceContext["visitedCells"],
+  nonStandableMaterials?: ReadonlySet<string>,
 ) {
   const { min, max } = bounds;
   const centerX = (min[0] + max[0]) / 2;
@@ -439,8 +496,10 @@ function summarizeOpenFrontiers(
     for (const { x, z } of cells) {
       if (!inVoxelWindow(bounds, x, y, z)) continue;
       const face = VOXEL_FACES.find(([nx, ny, nz]) => isUnknown(x + nx, y + ny, z + nz));
+      const belowKey = `${x},${y - 1},${z}`;
       const canStand = y - 1 >= min[1] && y + 1 <= max[1] &&
-        observed.get(`${x},${y - 1},${z}`) === "occupied" &&
+        observed.get(belowKey) === "occupied" &&
+        !isNonStandableMaterial(occupiedMaterials.get(belowKey), nonStandableMaterials) &&
         observed.get(`${x},${y + 1},${z}`) === "empty";
       if (!face && !canStand) continue;
       const dx = x - centerX;
@@ -777,6 +836,7 @@ function summarizeObservedOpenSpace(
   parsed: ParsedSliceQuery,
   supplement: SliceReadSupplement = {},
   visitedCells?: ResolvedSpatialResourceContext["visitedCells"],
+  nonStandableMaterials?: ReadonlySet<string>,
 ) {
   if (target.bounds.kind !== "bounds-3d") return undefined;
   const { min, max } = target.bounds;
@@ -893,7 +953,14 @@ function summarizeObservedOpenSpace(
     const closest = layersByDistance.slice(0, MAX_OPEN_LAYERS);
     // Preserve primary frontier ties by sorting the same layers as the nearest-only summary.
     for (const [, cells] of closest) cells.sort(compareOpenCells);
-    const frontiers = summarizeOpenFrontiers(emptyByY, observed, occupiedMaterials, target.bounds, visitedCells);
+    const frontiers = summarizeOpenFrontiers(
+      emptyByY,
+      observed,
+      occupiedMaterials,
+      target.bounds,
+      visitedCells,
+      nonStandableMaterials,
+    );
     walkablePassages = frontiers.walkablePassages;
     let nearLayers = closest;
     let elevationSpan = "";
@@ -1977,6 +2044,8 @@ export function createSpatialResourceProvider(
       facts: live?.facts ?? options.facts,
       visitedCells: (live ?? options).visitedCells,
       recallVocabulary: live?.recallVocabulary ?? options.recallVocabulary,
+      nonStandableMaterials: live?.nonStandableMaterials ?? options.nonStandableMaterials,
+      coverageQueryNote: live?.coverageQueryNote ?? options.coverageQueryNote,
       callContext: {
         scope: options.resourceScope,
         spatialScope: scope,
@@ -2006,8 +2075,16 @@ export function createSpatialResourceProvider(
       request: ResourceSearchRequest,
       call: ResourceCallContext,
     ): Promise<ResourceQueryResult> {
-      const { provider, target: liveTarget, facts, visitedCells, recallVocabulary, callContext } =
-        resolveLiveCall ? await resolveLiveCall(call) : bindCall(call);
+      const {
+        provider,
+        target: liveTarget,
+        facts,
+        visitedCells,
+        recallVocabulary,
+        nonStandableMaterials,
+        coverageQueryNote,
+        callContext,
+      } = resolveLiveCall ? await resolveLiveCall(call) : bindCall(call);
       const scope = callContext.spatialScope;
       const providerId = provider.identity.providerId;
       let target: SpatialReadTarget;
@@ -2261,6 +2338,7 @@ export function createSpatialResourceProvider(
                 ...(sliceCompleteByY === undefined ? {} : { sliceCompleteByY }),
               },
               visitedCells,
+              buildNonStandableSet(nonStandableMaterials),
             );
             cavitySummary = summarizeObservedCavities(snapshotResult.snapshot.elements, target);
           }
@@ -2379,10 +2457,11 @@ export function createSpatialResourceProvider(
           await runBroadRecall(resolveTagFallbackRecall(effectiveQueryText, queryReference), false);
         }
 
+        const coverageScopeNote = formatMacroCoverageScopeNote(trimmedRequestQuery, target, coverageQueryNote);
         const entryContent = entry.content;
         const prioritizedRecall = recallMatched;
         const prioritizeLeads = prioritizedRecall || matchedQueryAnchors;
-        const anchorPrefixLength = () => [entryContent, recallSummary, ...beforeAnchors, anchorSummary]
+        const anchorPrefixLength = () => [entryContent, coverageScopeNote, recallSummary, ...beforeAnchors, anchorSummary]
           .filter(section => section !== undefined).join("\n").length;
         if ((recallSummary !== undefined || anchorSummary !== undefined) && anchorPrefixLength() > factsMaxChars) {
           for (const [index, minimumLines] of [[1, 2], [2, 2], [3, 3]] as const) {
@@ -2421,6 +2500,7 @@ export function createSpatialResourceProvider(
         }
 
         const extraSections = [
+          coverageScopeNote,
           recallSummary,
           ...beforeAnchors,
           anchorSummary,
@@ -2441,8 +2521,10 @@ export function createSpatialResourceProvider(
         if (recallSummary === undefined && conceptRecall === null && effectiveQueryText !== undefined) {
           await runBroadRecall(resolveTagFallbackRecall(effectiveQueryText, queryReference), false);
         }
-        if (recallSummary !== undefined) {
-          const combined = `${entry.content}\n${recallSummary}`;
+        const coverageScopeNote = formatMacroCoverageScopeNote(trimmedRequestQuery, target, coverageQueryNote);
+        const fallbackSections = [coverageScopeNote, recallSummary].filter(section => section !== undefined);
+        if (fallbackSections.length > 0) {
+          const combined = `${entry.content}\n${fallbackSections.join("\n")}`;
           const bounded = boundedDetail(combined, options.maxContentChars ?? factsMaxChars);
           if (bounded.truncated) factsTruncated = true;
           entry = { ...entry, content: bounded.content };

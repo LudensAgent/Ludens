@@ -3595,12 +3595,145 @@ test("renders cumulative space frontier envelope in exploration stages and macro
       { spaceFrontierEnvelope: envelope },
       undefined,
     ],
+    [
+      "combat stage with surveyed 0-new-sector retread surfaces envelope",
+      workspaceOf({ horizon: "stage", goalKind: "combat" }),
+      {
+        stageWorkspaceId: "ws_1",
+        stageRouteFacts: {
+          cumulativePathM: 162,
+          netDisplacementM: 28,
+          maxFrontierRadiusM: 64,
+          revisitedSectors: 5,
+          unvisitedSectors: 0,
+          knownCommuteM: 162,
+          priorVisitedSectors: 8,
+        },
+        spaceFrontierEnvelope: envelope,
+      },
+      expectedLine,
+    ],
+    [
+      "combat stage with inferred exploration activity surfaces envelope",
+      workspaceOf({ horizon: "stage", goalKind: "combat" }),
+      {
+        stageWorkspaceId: "ws_1",
+        inferredGoalKind: "exploration" as const,
+        stageRouteFacts: {
+          cumulativePathM: 48,
+          netDisplacementM: 22,
+          maxFrontierRadiusM: 36,
+          revisitedSectors: 1,
+        },
+        spaceFrontierEnvelope: envelope,
+      },
+      expectedLine,
+    ],
+    [
+      "general stage with cross-sector expansion surfaces envelope",
+      workspaceOf({ horizon: "stage", goalKind: "general" }),
+      {
+        stageWorkspaceId: "ws_1",
+        stageRouteFacts: {
+          cumulativePathM: 88,
+          netDisplacementM: 60,
+          maxFrontierRadiusM: 72,
+          revisitedSectors: 0,
+          unvisitedSectors: 3,
+          unvisitedHorizontalSectors: 3,
+          priorVisitedSectors: 2,
+        },
+        spaceFrontierEnvelope: envelope,
+      },
+      expectedLine,
+    ],
   ] as const) {
     const split = renderWorkingContextSplit(ws, undefined, facts);
     const focusLines = split.activeFocus.split("\n");
     const found = focusLines.find((line) => line.startsWith("Space explored envelope"));
     assert.equal(found, expected, label);
     assert.doesNotMatch(split.body ?? "", /Space explored envelope/, label);
+  }
+
+  // Non-exploration stages with macro route activity also surface route & stagnation facts
+  // without leaking onto stationary local combat or gathering stages.
+  const stagnation = {
+    space: "sector_alpha",
+    zeroNewSectorStages: 3,
+    cumulativeKnownPathM: 240,
+    totalVisitedSectors: 18,
+  };
+  for (const [label, ws, facts, expectedRoutePrefix, expectedFrontier] of [
+    [
+      "combat stage with surveyed retread emits route fact and focus stagnation",
+      workspaceOf({ horizon: "stage", goalKind: "combat" }),
+      {
+        stageWorkspaceId: "ws_1",
+        stageRouteFacts: {
+          cumulativePathM: 162,
+          netDisplacementM: 28,
+          maxFrontierRadiusM: 64,
+          revisitedSectors: 5,
+          unvisitedSectors: 0,
+          knownCommuteM: 162,
+          priorVisitedSectors: 8,
+        },
+        spaceFrontierStagnation: stagnation,
+      },
+      "Exploration route fact: 0m in unvisited area (~162m travelled across 8 previously visited 16m sectors",
+      true,
+    ],
+    [
+      "gathering commute stage with surveyed retread notes 0m in unvisited area",
+      workspaceOf({ horizon: "stage", goalKind: "gathering" }),
+      {
+        stageWorkspaceId: "ws_1",
+        stageMovementExecutions: 2,
+        stageMovementOnlineMs: 60_000,
+        stageRouteFacts: {
+          cumulativePathM: 120,
+          netDisplacementM: 30,
+          maxFrontierRadiusM: 52,
+          revisitedSectors: 3,
+          unvisitedSectors: 0,
+          knownCommuteM: 120,
+          priorVisitedSectors: 5,
+        },
+        spaceFrontierStagnation: stagnation,
+      },
+      "Gathering commute fact: ~1min across 2 movement executions in this stage (~120m travelled, furthest site ~52m from start, 0m in unvisited area).",
+      true,
+    ],
+    [
+      "local combat stage below retread threshold keeps route and stagnation hidden",
+      workspaceOf({ horizon: "stage", goalKind: "combat" }),
+      {
+        stageWorkspaceId: "ws_1",
+        stageRouteFacts: {
+          cumulativePathM: 40,
+          netDisplacementM: 10,
+          maxFrontierRadiusM: 18,
+          revisitedSectors: 1,
+          unvisitedSectors: 0,
+          knownCommuteM: 40,
+          priorVisitedSectors: 2,
+        },
+        spaceFrontierStagnation: stagnation,
+      },
+      undefined,
+      false,
+    ],
+  ] as const) {
+    const split = renderWorkingContextSplit(ws, undefined, facts);
+    const focusLines = split.activeFocus.split("\n");
+    const routeLine = focusLines.find((line) => /^(?:Exploration route|Gathering commute) fact:/.test(line));
+    if (expectedRoutePrefix === undefined) {
+      assert.equal(routeLine, undefined, label);
+    } else {
+      assert.ok(routeLine?.startsWith(expectedRoutePrefix), `${label}: got ${routeLine}`);
+    }
+    const frontierLine = focusLines.find((line) => line.startsWith("Space frontier fact (sector_alpha):"));
+    assert.equal(frontierLine !== undefined, expectedFrontier, label);
   }
 
   const overrunLedger: ApproachExpenditureLedgerFact = {

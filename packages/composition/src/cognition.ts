@@ -171,6 +171,10 @@ export interface CognitionSpatialOptions {
   readonly sourceProviderId: string;
   /** Optional declarative domain concepts mapping query terms to generic recall predicates. */
   readonly recallVocabulary?: readonly SpatialRecallConcept[];
+  /** Optional occupied material names that cannot support a standing actor. */
+  readonly nonStandableMaterials?: readonly string[];
+  /** Optional concise factual note surfaced when a spatial query asks about macro blank-region coverage. */
+  readonly coverageQueryNote?: string;
   /**
    * Adapter-owned scope identity, when the adapter exposes one. It carries
    * the adapter's own session/epoch fields that composition cannot derive
@@ -626,6 +630,12 @@ export async function createCognitionLayer(
         resourceScope: options.scope,
         target: spatial.target,
         ...(spatial.recallVocabulary === undefined ? {} : { recallVocabulary: spatial.recallVocabulary }),
+        ...(spatial.nonStandableMaterials === undefined
+          ? {}
+          : { nonStandableMaterials: spatial.nonStandableMaterials }),
+        ...(spatial.coverageQueryNote === undefined
+          ? {}
+          : { coverageQueryNote: spatial.coverageQueryNote }),
         ...(spatial.readVisitedCells === undefined ? {} : { visitedCells: spatial.readVisitedCells(cached.scope.spaceId) }),
         resolveContext: async () => {
           const { bridge, provider, scope } = resolveContext(await spatial.resolveSpaceId?.());

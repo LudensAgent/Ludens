@@ -1036,6 +1036,44 @@ describe("resolveAdapterSpatialOptions", () => {
     );
   });
 
+  it("normalizes nonStandableMaterials and coverageQueryNote and rejects malformed values", () => {
+    const accepted = resolveAdapterSpatialOptions({
+      module: {
+        spatialFor: () =>
+          ({
+            ...OPTIONS,
+            nonStandableMaterials: [" Fluid_A ", "hazard_b"],
+            coverageQueryNote: "  Use macro coverage inspection for full-map gaps.  ",
+          }) as never,
+      },
+      host: HOST,
+      environment: ENVIRONMENT,
+      world: WORLD,
+    });
+    assert.deepEqual(accepted?.nonStandableMaterials, ["fluid_a", "hazard_b"]);
+    assert.equal(accepted?.coverageQueryNote, "Use macro coverage inspection for full-map gaps.");
+
+    for (const [label, extra, pattern] of [
+      ["non-array nonStandableMaterials", { nonStandableMaterials: "fluid_a" }, /nonStandableMaterials/],
+      ["empty material entry", { nonStandableMaterials: ["  "] }, /nonStandableMaterials\[0\]/],
+      ["too many materials", { nonStandableMaterials: Array.from({ length: 65 }, (_, i) => `m_${i}`) }, /at most 64/],
+      ["blank coverageQueryNote", { coverageQueryNote: "   " }, /coverageQueryNote/],
+      ["oversized coverageQueryNote", { coverageQueryNote: "x".repeat(241) }, /coverageQueryNote/],
+    ] as const) {
+      assert.throws(
+        () =>
+          resolveAdapterSpatialOptions({
+            module: { spatialFor: () => ({ ...OPTIONS, ...extra }) as never },
+            host: HOST,
+            environment: ENVIRONMENT,
+            world: WORLD,
+          }),
+        pattern,
+        label,
+      );
+    }
+  });
+
   it("does not call the module hook without host facts", () => {
     let called = false;
     assert.equal(
