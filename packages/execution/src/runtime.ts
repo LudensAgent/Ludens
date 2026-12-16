@@ -570,7 +570,7 @@ function formatMultiStepSummaries(
 ): string {
   const shown = calls
     .slice(0, 6)
-    .map((call) => `${call.callId}: ${boundedText(call.summary, 80)}`);
+    .map((call) => `${call.callId}: ${boundedText(call.summary, 200)}`);
   if (calls.length > 6) {
     shown.push(`+${calls.length - 6} more`);
   }
