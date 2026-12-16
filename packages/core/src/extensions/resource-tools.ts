@@ -1,3 +1,5 @@
+import { isContextArtifactHandle } from "@ludensagent/core/context-state/artifact-access.ts";
+import { CONTEXT_ARTIFACT_PREFIX } from "@ludensagent/core/context-state/types.ts";
 import { isExtensionError } from "@ludensagent/core/extensions/errors.ts";
 import type { ResourceService } from "@ludensagent/core/extensions/resources.ts";
 import type { SkillUsageLedger } from "@ludensagent/core/extensions/skill-usage.ts";
@@ -215,11 +217,15 @@ function refFromArgs(
   if (handleArg !== undefined) {
     const resolved = handles.resolveDocumentRef(handleArg);
     if (resolved === undefined) {
-      const message = isSkillHandle(handleArg)
-        ? `Handle ${bounded(handleArg)} is a skill execution handle for skill__execute, not a document handle for resource__read; pass ref (doc_...) from capability__list or resource__query.`
-        : isCursorHandle(handleArg)
-          ? `Handle ${bounded(handleArg)} is a pagination cursor, not a document handle for resource__read; pass ref (doc_...) from capability__list or resource__query.`
-          : `Unknown or expired document handle ${bounded(handleArg)} (handles reset across restarts); query or list resources again to obtain a current handle.`;
+      const message =
+        isContextArtifactHandle(handleArg) ||
+        handleArg.startsWith(CONTEXT_ARTIFACT_PREFIX)
+          ? `Handle ${bounded(handleArg)} is a context artifact reference for context__read, not a document handle for resource__read; use context__read({ artifactRef: "${bounded(handleArg)}" }) instead.`
+          : isSkillHandle(handleArg)
+            ? `Handle ${bounded(handleArg)} is a skill execution handle for skill__execute, not a document handle for resource__read; pass ref (doc_...) from capability__list or resource__query.`
+            : isCursorHandle(handleArg)
+              ? `Handle ${bounded(handleArg)} is a pagination cursor, not a document handle for resource__read; pass ref (doc_...) from capability__list or resource__query.`
+              : `Unknown or expired document handle ${bounded(handleArg)} (handles reset across restarts); query or list resources again to obtain a current handle.`;
       return {
         error: invalidInputResult(message, "resource__read"),
       };
@@ -552,7 +558,7 @@ const QUERY_PARAMETERS: Record<string, unknown> = {
 const READ_PARAMETERS: Record<string, unknown> = {
   type: "object",
   properties: {
-    ref: { type: "string", maxLength: 64 },
+    ref: { type: "string", maxLength: 512 },
     providerId: { type: "string", maxLength: 2_000 },
     documentId: { type: "string", maxLength: 2_000 },
     documentRef: {

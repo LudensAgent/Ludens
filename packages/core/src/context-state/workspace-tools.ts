@@ -295,7 +295,9 @@ function optionalChecklistOps(
       const text = op === "activate" ? optionalString(rec, "text") : undefined;
       return { op, id, ...(note === undefined ? {} : { note }), ...(text === undefined ? {} : { text }) };
     }
-    throw invalid(`${key}[${index}].op is invalid`);
+    throw invalid(
+      `${key}[${index}].op is invalid (got "${String(op)}"; expected one of: add, activate, mark_done, mark_blocked, reopen, drop)`
+    );
   });
 }
 
@@ -462,7 +464,9 @@ function optionalMilestoneOps(
       const note = optionalString(rec, "note");
       return { op, id, ...(note === undefined ? {} : { note }) };
     }
-    throw invalid(`${key}[${index}].op is invalid`);
+    throw invalid(
+      `${key}[${index}].op is invalid (got "${String(op)}"; expected one of: add, activate, mark_done, defer, drop)`
+    );
   });
 }
 
@@ -680,9 +684,9 @@ function workspaceParameters(resourceMetrics?: ResourceMetricCatalog): Record<st
         description: "Optional mutually exclusive stage activity kind (exploration, gathering, construction, production, combat, general) selecting one runtime ledger: use exploration for discovering unknown regions, landmarks, structures, or routes; use gathering (with needs) when prospecting for or harvesting raw materials, even at new sites.",
       },
       exitCriterion: { type: "string" },
-      approach: { ...approach, description: "Declare a project approach on create." },
-      setApproach: { oneOf: [approach, { type: "null" }], description: "Replace the project approach on update, or clear it with null." },
-      reaffirmApproach: { type: "boolean", description: "Record when the current project approach was last reaffirmed." },
+      approach: { ...approach, description: "Declare a project approach on create (horizon:'project' workspaces only)." },
+      setApproach: { oneOf: [approach, { type: "null" }], description: "Replace the project approach on update (horizon:'project' workspaceId only, not stage workspaces), or clear it with null." },
+      reaffirmApproach: { type: "boolean", description: "Record when the current project approach was last reaffirmed (horizon:'project' workspaceId only, not stage workspaces)." },
       switchKind: {
         type: "string",
         enum: ["survival_urgent", "prerequisite", "blocked", "reprioritize"],
@@ -1026,7 +1030,13 @@ export function createWorkspaceTools(
             lastDeferredCreateRunId = undefined;
             lastDeferredClose = undefined;
           }
-          const operation = requiredString(args, "operation");
+          const rawOperation = args.operation;
+          if (typeof rawOperation !== "string" || rawOperation.length === 0) {
+            throw invalid(
+              "operation is required; expected one of: create, select, read, update, suspend, close, list"
+            );
+          }
+          const operation = rawOperation;
           if (args.approach !== undefined && operation !== "create") {
             throw invalid("Use approach on create and setApproach on update.");
           }
@@ -1494,7 +1504,9 @@ export function createWorkspaceTools(
               );
             }
             default:
-              throw invalid(`unknown workspace operation: ${operation}`);
+              throw invalid(
+                `unknown workspace operation "${operation}"; expected one of: create, select, read, update, suspend, close, list`
+              );
           }
         } catch (error) {
           return toolFailure(error, {
@@ -1525,12 +1537,12 @@ export function createContextManagementPackage({ workspace = true, agenda = fals
       quickGuide: [
         ...(agenda ? ["context__agenda records future stage goals, ideas, and open questions."] : []),
         ...(workspace ? [
-          "context__workspace projects active project/stage goals, milestones, checklist, detour, anchors, needs, and findings into runtime context.",
-          "Horizons: horizon:'project' (select:false if background) holds milestones; horizon:'stage' (parentWorkspaceId, null to unlink) scopes a current-stage objective or project slice (3-6 steps, or multi-leg exploration via anchors) — close the workspace when that stage finishes.",
-          "update requires workspaceId + expectedRevision; use milestoneOps/checklistOps (revisionReason required to change goal or drop open items).",
-          "Side work: use anchors + setDetour/clearDetour for brief detours; for multi-step prerequisites, create a horizon:'stage' workspace with switchKind, switchReason, and exitCriterion (suspends up to 3 stages; close when done and select prior workspace with reopen:true).",
-          "Leaving an unfinished stage via create/select/suspend requires switchKind + switchReason; suspend/close never complete a goal.",
-          "context__commit stages findings/constraints with read-verified evidence ranges; on revision_conflict, read and retry.",
+          "context__workspace projects project/stage goals, milestones, checklist, detour, anchors, needs, and findings into runtime context.",
+          "Horizons: horizon:'project' (select:false if background) holds milestones; horizon:'stage' (parentWorkspaceId, null to unlink) scopes a current-stage objective or project slice (3-6 steps or anchors) — close the workspace when that stage finishes.",
+          "update takes workspaceId + expectedRevision; use milestoneOps/checklistOps (revisionReason to change goal or drop open items).",
+          "Side work: anchors + setDetour/clearDetour for brief detours; multi-step prerequisites use a stage with switchKind, switchReason, exitCriterion (suspends <=3; reopen:true to resume).",
+          "Leaving an unfinished stage needs switchKind + switchReason; in fast mode, non-urgent stage close/create defers to deliberate (end turn, do not retry).",
+          "context__commit stages findings/constraints with read-verified evidence; on revision_conflict, read and retry.",
         ] : []),
       ].join("\n"),
       documents: [],

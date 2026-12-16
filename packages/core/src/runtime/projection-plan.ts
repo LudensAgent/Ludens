@@ -12,7 +12,10 @@ import {
   encodeArtifactId,
 } from "@ludensagent/core/context-state/artifact-access.ts";
 import { retainedConclusionIssue } from "@ludensagent/core/context-state/projection-conclusions.ts";
-import { CONTEXT_STATE_TOOL_NAMES } from "@ludensagent/core/context-state/types.ts";
+import {
+  CONTEXT_STATE_TOOL_NAMES,
+  type ContextArtifactAccess,
+} from "@ludensagent/core/context-state/types.ts";
 import type {
   WorkingContext,
   WorkingContextStore,
@@ -138,6 +141,7 @@ export interface ProjectionPlanDeps {
     WorkingContextStore,
     "getActive" | "hasPublishedOperation"
   >;
+  artifactAccess?: Pick<ContextArtifactAccess, "projectHandle">;
   options: ProjectionPlanOptions;
 
   /**
@@ -524,6 +528,8 @@ export async function buildProjectionPlan(
     }
   }
   const entries: ContextProjectionEntry[] = [];
+  const artifactHandleOf = (artifactRef: string): string | undefined =>
+    deps.artifactAccess?.projectHandle?.(artifactRef, { sessionId });
   const recordDecision = (
     messageId: string,
     sourceContentHash: string,
@@ -589,11 +595,13 @@ export async function buildProjectionPlan(
         // full at least once; a later commit may consume it.
         continue;
       }
+      const artifactHandle = artifactHandleOf(artifactRef);
       const base: Omit<ContextProjectionEntry, "presentation"> = {
         sourceMessageId: message.id,
         sourceSequence: entry.sequence,
         sourceContentHash: contentHashOf(content),
         artifactRef,
+        ...(artifactHandle === undefined ? {} : { artifactHandle }),
         artifactContentHash,
         pageRange: { offset: pageOffset, endOffset: pageEndOffset },
         consumedAfterSequence,
@@ -635,11 +643,13 @@ export async function buildProjectionPlan(
     }
     const contentHash = contentHashOf(content);
     const artifactRef = encodeArtifactId(sessionId, message.id, contentHash);
+    const artifactHandle = artifactHandleOf(artifactRef);
     const base: Omit<ContextProjectionEntry, "presentation"> = {
       sourceMessageId: message.id,
       sourceSequence: entry.sequence,
       sourceContentHash: contentHash,
       artifactRef,
+      ...(artifactHandle === undefined ? {} : { artifactHandle }),
       readTool: CONTEXT_STATE_TOOL_NAMES.read,
     };
     let projected: ContextProjectionEntry | undefined;

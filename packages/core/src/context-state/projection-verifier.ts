@@ -16,7 +16,7 @@ import type {
 } from "@ludensagent/core/context-state/workspace-types.ts";
 
 export interface ProjectionVerifierDeps {
-  readonly access: Pick<ContextArtifactAccess, "describe">;
+  readonly access: Pick<ContextArtifactAccess, "describe" | "resolveHandle">;
   readonly workspace?: {
     readonly store: Pick<WorkingContextStore, "getActive">;
   };
@@ -68,6 +68,17 @@ export function createProjectionVerifier(
           },
           context
         );
+        if (
+          entry.artifactHandle !== undefined &&
+          deps.access.resolveHandle !== undefined &&
+          deps.access.resolveHandle(entry.artifactHandle, context) !==
+            entry.artifactRef
+        ) {
+          throw artifactError(
+            "artifact_unavailable",
+            "projection artifactHandle does not resolve to the referenced artifact"
+          );
+        }
         if (isPage) {
           if (
             entry.consumedAfterSequence === undefined ||

@@ -297,6 +297,7 @@ function parseAssemblerEntry(
  * the model.
  */
 const OPAQUE_MACHINE_TOKEN_RE = /(?:^|:)res_[A-Za-z0-9_-]{32,}$/;
+const MEMORY_DOC_HANDLE_RE = /^doc_(?:[0-9a-z]{2,8}_)?[1-9]\d*$/;
 
 function isOpaqueMachineToken(value: string): boolean {
   return OPAQUE_MACHINE_TOKEN_RE.test(value);
@@ -319,7 +320,14 @@ function renderEntry(entry: ContextEntry): string {
       (reference) => !isOpaqueMachineToken(reference)
     );
     if (readableRefs.length > 0) {
-      lines.push(`Refs: ${readableRefs.join(", ")}`);
+      const hasMemoryDocHandle =
+        entry.source === "memory" &&
+        readableRefs.some((reference) => MEMORY_DOC_HANDLE_RE.test(reference));
+      lines.push(
+        hasMemoryDocHandle
+          ? `Refs: ${readableRefs.join(", ")} (use with memory__retire or memory__record.supersedes)`
+          : `Refs: ${readableRefs.join(", ")}`
+      );
     }
   }
   return lines.join("\n");

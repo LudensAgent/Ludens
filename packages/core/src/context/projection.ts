@@ -14,6 +14,7 @@ import type {
 
 const CONTENT_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
 const TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]*$/;
+const ARTIFACT_HANDLE_PATTERN = /^art_[1-9]\d*$/;
 
 /** Bounds for one trusted projection entry. */
 export const MAX_PROJECTION_ENTRIES = 512;
@@ -151,6 +152,13 @@ function validateEntry(
     raw.artifactRef.length > MAX_PROJECTION_REF_CHARS
   ) {
     throw invalidRequest(`${label}.artifactRef is invalid`);
+  }
+  if (
+    raw.artifactHandle !== undefined &&
+    (typeof raw.artifactHandle !== "string" ||
+      !ARTIFACT_HANDLE_PATTERN.test(raw.artifactHandle))
+  ) {
+    throw invalidRequest(`${label}.artifactHandle is invalid`);
   }
   if (raw.presentation !== "original") {
     if (
@@ -496,6 +504,7 @@ export function renderProjectedToolContent(
   const artifactContentHash = isPage
     ? entry.artifactContentHash!
     : entry.sourceContentHash;
+  const renderedArtifactRef = entry.artifactHandle ?? entry.artifactRef;
   if (entry.presentation === "reference") {
     const preview = isPage
       ? undefined
@@ -504,7 +513,7 @@ export function renderProjectedToolContent(
       status,
       ...(externalExecutionId === undefined ? {} : { externalExecutionId }),
       presentation: "reference",
-      artifactRef: entry.artifactRef,
+      artifactRef: renderedArtifactRef,
       contentHash: artifactContentHash,
       ...(isPage
         ? {
@@ -525,7 +534,7 @@ export function renderProjectedToolContent(
     status,
     ...(externalExecutionId === undefined ? {} : { externalExecutionId }),
     presentation: "distilled",
-    artifactRef: entry.artifactRef,
+    artifactRef: renderedArtifactRef,
     contentHash: artifactContentHash,
     ...(isPage
       ? { pageRange: entry.pageRange, consumed: true }

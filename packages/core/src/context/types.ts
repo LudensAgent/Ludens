@@ -411,6 +411,12 @@ export interface ContextProjectionEntry {
   presentation: ContextProjectionPresentation;
   artifactRef: string;
 
+  /**
+   * Optional short session-scoped handle (e.g. `art_1`) rendered to the model
+   * in place of the verbose canonical `artifactRef`.
+   */
+  artifactHandle?: string;
+
   /** Tool that re-reads the source body; required for reduced views. */
   readTool?: string;
 

@@ -6606,6 +6606,7 @@ export function createMindRuntimeInst(
                   buildProjectionPlan(
                     {
                       sessions,
+                      artifactAccess: composition.artifacts!.access,
                       ...(composition.workspace === undefined
                         ? {}
                         : { workspace: composition.workspace.store }),

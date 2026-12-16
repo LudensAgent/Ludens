@@ -176,6 +176,7 @@ const ALLOWED_RECORD_KEYS = new Set([
 function readOptionalSupersedes(
   value: unknown,
   options: MemoryToolsOptions,
+  fieldName: "supersedes" | "target" = "supersedes",
 ): MemoryExactRef | undefined {
   if (value === undefined) {
     return undefined;
@@ -184,7 +185,7 @@ function readOptionalSupersedes(
     const trimmed = value.trim();
     if (!isDocumentHandle(trimmed)) {
       throw new Error(
-        "supersedes string must be a current memory handle (doc_...) from resource__query, or an anchored memory ref object",
+        `${fieldName} string must be a current memory handle (doc_...) from recalled [memory] Refs or resource__query, or an anchored memory ref object`,
       );
     }
     const resolved = options.handles?.resolveDocumentRef(trimmed);
@@ -218,9 +219,9 @@ function readOptionalSupersedes(
         : { contentHash: resolved.contentHash }),
     } as MemoryExactRef;
   }
-  const ref = readResourceRefArgument(value, "supersedes", true);
+  const ref = readResourceRefArgument(value, fieldName, true);
   if (ref.resourceType !== "memory") {
-    throw new Error("supersedes.resourceType must be memory");
+    throw new Error(`${fieldName}.resourceType must be memory`);
   }
   return ref as MemoryExactRef;
 }
@@ -283,7 +284,7 @@ const RECORD_PARAMETERS: Record<string, unknown> = {
         },
       ],
       description:
-        "Ref handle (doc_... from resource__query) or anchored memory ref of an outdated memory to retire and replace.",
+        "Ref handle (doc_... from recalled [memory] Refs or resource__query) or anchored memory ref of an outdated memory to retire and replace.",
     },
     idempotencyKey: { type: "string" },
   },
@@ -313,7 +314,7 @@ const RETIRE_PARAMETERS: Record<string, unknown> = {
         },
       ],
       description:
-        "Ref handle (doc_... from resource__query) or anchored memory ref of an outdated, disproved, or superseded memory to soft-retire from active recall.",
+        "Ref handle (doc_... from recalled [memory] Refs or resource__query) or anchored memory ref of an outdated, disproved, or superseded memory to soft-retire from active recall.",
     },
     reason: {
       type: "string",
@@ -616,7 +617,7 @@ export function createMemoryTools(
               throw new Error(`unsupported argument: ${key}`);
             }
           }
-          const resolved = readOptionalSupersedes(args.target, options);
+          const resolved = readOptionalSupersedes(args.target, options, "target");
           if (resolved === undefined) {
             throw new Error("target is required");
           }

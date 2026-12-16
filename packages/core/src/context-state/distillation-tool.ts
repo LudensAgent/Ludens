@@ -8,6 +8,7 @@ import {
 import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
 import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
+import { isContextArtifactHandle } from "@ludensagent/core/context-state/artifact-access.ts";
 import type { ContextArtifactAccess } from "@ludensagent/core/context-state/types.ts";
 import {
   CONTEXT_ARTIFACT_PREFIX,
@@ -298,11 +299,64 @@ function rangeCovered(
   return cursor >= range.endOffset;
 }
 
+function normalizeArtifactHandles(
+  draft: DistillationDraft,
+  sessionId: SessionId,
+  options: DistillationToolOptions
+): void {
+  const readContext = {
+    sessionId,
+    ...(options.worldBindingKey === undefined
+      ? {}
+      : { worldBindingKey: options.worldBindingKey }),
+  };
+  const resolveRequired = (
+    ref: string,
+    errorCode: "unread_evidence" | "release_not_eligible"
+  ): string => {
+    if (!isContextArtifactHandle(ref)) {
+      return ref;
+    }
+    const resolved = options.access.resolveHandle?.(ref, readContext);
+    if (resolved === undefined) {
+      throw new WorkingContextError(
+        errorCode,
+        `artifact handle "${ref}" is unknown or expired in this Session`
+      );
+    }
+    return resolved;
+  };
+  for (const finding of draft.findings) {
+    for (const ref of finding.evidenceRefs) {
+      ref.ref = resolveRequired(ref.ref, "unread_evidence");
+    }
+  }
+  for (const constraint of draft.constraints) {
+    for (const ref of constraint.evidenceRefs) {
+      ref.ref = resolveRequired(ref.ref, "unread_evidence");
+    }
+  }
+  for (const ref of draft.coverage.reviewedRefs) {
+    ref.ref = resolveRequired(ref.ref, "unread_evidence");
+  }
+  draft.coverage.omittedRefs = draft.coverage.omittedRefs.map((ref) =>
+    isContextArtifactHandle(ref)
+      ? (options.access.resolveHandle?.(ref, readContext) ?? ref)
+      : ref
+  );
+  if (draft.releaseCandidates !== undefined) {
+    draft.releaseCandidates = draft.releaseCandidates.map((ref) =>
+      resolveRequired(ref, "release_not_eligible")
+    );
+  }
+}
+
 async function verifyEvidence(
   draft: DistillationDraft,
   sessionId: SessionId,
   options: DistillationToolOptions
 ): Promise<{ partialRefs: string[]; unverifiedRefs: string[] }> {
+  normalizeArtifactHandles(draft, sessionId, options);
   const evidence = await collectReadEvidence(
     options.sessions,
     sessionId
