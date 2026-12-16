@@ -106,7 +106,7 @@ function readSkillRef(
       }
       if (trimmed.includes("__")) {
         return {
-          error: `"${trimmed}" looks like a tool name, not a Skill identifier; skill__queue_next stages at most one single discovered Skill from capability__list (or sk_... handle / full SkillRef).`,
+          error: `"${trimmed}" looks like a tool name, not a Skill identifier; skill__queue_next stages at most one single discovered Skill from capability__list (or sk_... handle / full SkillRef). Call "${trimmed}" directly instead of passing it to skill__queue_next.`,
         };
       }
       return {
@@ -218,7 +218,7 @@ export function createQueueNextTool(
         },
         inputs: {
           type: "object",
-          description: "Skill inputs. Required for operation 'set' unless 'input' is provided.",
+          description: "Skill inputs object (defaults to {} when omitted for zero-argument Skills).",
         },
         input: {
           type: "object",
@@ -306,7 +306,12 @@ export function createQueueNextTool(
           metadata: { errorCode: "invalid_input" },
         };
       }
-      const rawInputs = args.inputs ?? args.input;
+      const rawInputs =
+        args.inputs === undefined && args.input === undefined
+          ? {}
+          : args.inputs !== undefined
+            ? args.inputs
+            : args.input;
       if (!isRecord(rawInputs)) {
         return {
           status: "failed",

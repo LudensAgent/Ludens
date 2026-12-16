@@ -23,6 +23,9 @@ export const CONTEXT_STATE_TOOL_NAMES = {
 /** Opaque artifact reference prefix. */
 export const CONTEXT_ARTIFACT_PREFIX = "ctx-artifact:";
 
+/** Short session-scoped artifact handle prefix rendered to models. */
+export const CONTEXT_ARTIFACT_HANDLE_PREFIX = "art_";
+
 /**
  * F5.1 produces transcript-backed tool results only. Resource snapshots and
  * research reports are introduced by later batches with their own producers.
@@ -80,6 +83,8 @@ export interface ContextArtifactReadRequest {
 
 export interface ContextArtifactPage {
   artifactRef: string;
+  /** Optional short session-scoped handle (e.g. `art_1`) when projected. */
+  artifactHandle?: string;
   contentHash: string;
   mediaType: string;
   byteLength: number;
@@ -181,6 +186,26 @@ export interface ContextArtifactAccess {
     request: ContextArtifactReadRequest,
     context: ContextArtifactReadContext
   ): Promise<ContextArtifactPage>;
+
+  /**
+   * Returns a stable, session-scoped short handle (`art_N`) for a canonical
+   * `ctx-artifact:...` reference. Deterministic and idempotent while retained.
+   */
+  projectHandle?(
+    artifactRef: string,
+    context: ContextArtifactReadContext
+  ): string;
+
+  /**
+   * Resolves a session-scoped short handle (`art_N`) back to its canonical
+   * `ctx-artifact:...` reference for `context.sessionId`, or returns
+   * `undefined` when unknown, evicted, or bound to another session. Canonical
+   * `ctx-artifact:...` references pass through unchanged.
+   */
+  resolveHandle?(
+    artifactRef: string,
+    context: ContextArtifactReadContext
+  ): string | undefined;
 }
 
 export interface ContextArtifactLimits {

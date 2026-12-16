@@ -158,7 +158,7 @@ test("a 512-entry window projects large completed results by reference", async (
   assert.equal(parsed.presentation, "reference");
   assert.equal(parsed.status, "completed");
   assert.equal(parsed.contentHash, BULK_HASH);
-  assert.match(String(parsed.artifactRef), /^ctx-artifact:/);
+  assert.match(String(parsed.artifactRef), /^art_[1-9]\d*$/);
   assert.equal(parsed.readWith, "context__read");
   assert.equal(
     parsed.preview,

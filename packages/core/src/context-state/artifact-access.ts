@@ -17,6 +17,7 @@ import type { SessionManager } from "@ludensagent/core/session/session-manager.t
 import type { TranscriptEntry } from "@ludensagent/core/session/types.ts";
 import { ContextArtifactError } from "@ludensagent/core/context-state/errors.ts";
 import {
+  CONTEXT_ARTIFACT_HANDLE_PREFIX,
   CONTEXT_ARTIFACT_PREFIX,
   DEFAULT_CONTEXT_ARTIFACT_LIMITS,
   type ContextArtifactAccess,
@@ -34,11 +35,20 @@ import {
 
 const MEDIA_TYPE = "text/plain; charset=utf-8";
 const CONTENT_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
+const ARTIFACT_HANDLE_PATTERN = /^art_[1-9]\d*$/;
+const DOC_HANDLE_PATTERN = /^doc_(?:[0-9a-z]{2,8}_)?[1-9]\d*$/;
+const SKILL_HANDLE_PATTERN = /^sk_(?:[0-9a-z]{2,8}_)?[1-9]\d*$/;
+const CURSOR_HANDLE_PATTERN = /^cur_(?:[0-9a-z]{2,8}_)?[1-9]\d*$/;
 const CURSOR_VERSION = 1;
 const CURSOR_UNIT = "codepoint";
 const MAX_CURSOR_CHARS = 512;
 const MAX_PAGE_CACHE_ENTRIES = 32;
+const MAX_HANDLE_SESSIONS = 64;
 const SEQUENCE_KEY_SEPARATOR = "\u0000";
+
+export function isContextArtifactHandle(value: string): boolean {
+  return ARTIFACT_HANDLE_PATTERN.test(value);
+}
 
 interface ArtifactIdPayload {
   v: 1;
@@ -327,11 +337,115 @@ export function createContextArtifactAccess(
   >();
   const sequenceCache = new Map<string, number>();
   const pageCache = new Map<string, ContextArtifactPage>();
+  const handlesBySession = new Map<
+    SessionId,
+    {
+      nextId: number;
+      refToHandle: Map<string, string>;
+      handleToRef: Map<string, string>;
+    }
+  >();
+
+  const getOrCreateSessionHandles = (sessionId: SessionId) => {
+    const existing = handlesBySession.get(sessionId);
+    if (existing !== undefined) {
+      handlesBySession.delete(sessionId);
+      handlesBySession.set(sessionId, existing);
+      return existing;
+    }
+    while (handlesBySession.size >= MAX_HANDLE_SESSIONS) {
+      const oldest = handlesBySession.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      handlesBySession.delete(oldest);
+    }
+    const created = {
+      nextId: 1,
+      refToHandle: new Map<string, string>(),
+      handleToRef: new Map<string, string>(),
+    };
+    handlesBySession.set(sessionId, created);
+    return created;
+  };
+
+  const peekHandle = (
+    sessionId: SessionId,
+    canonicalRef: string
+  ): string | undefined =>
+    handlesBySession.get(sessionId)?.refToHandle.get(canonicalRef);
+
+  const projectHandle = (
+    artifactRef: string,
+    context: ContextArtifactReadContext
+  ): string => {
+    validateReadContext(context);
+    if (!isNonEmptyString(artifactRef) || artifactRef.length > limits.maxRefChars) {
+      throw invalidRequest("artifactRef is invalid");
+    }
+    const payload = decodeArtifactId(artifactRef);
+    if (payload.s !== context.sessionId) {
+      throw contextArtifactError(
+        "access_denied",
+        "artifact does not belong to the current Session"
+      );
+    }
+    const state = getOrCreateSessionHandles(context.sessionId);
+    const existing = state.refToHandle.get(artifactRef);
+    if (existing !== undefined) {
+      // Refresh LRU position without changing the handle string.
+      state.handleToRef.delete(existing);
+      state.handleToRef.set(existing, artifactRef);
+      return existing;
+    }
+    while (state.handleToRef.size >= limits.maxArtifacts) {
+      const oldestHandle = state.handleToRef.keys().next().value;
+      if (oldestHandle === undefined) {
+        break;
+      }
+      const evictedRef = state.handleToRef.get(oldestHandle);
+      state.handleToRef.delete(oldestHandle);
+      if (evictedRef !== undefined) {
+        state.refToHandle.delete(evictedRef);
+      }
+    }
+    const handle = `${CONTEXT_ARTIFACT_HANDLE_PREFIX}${state.nextId}`;
+    state.nextId += 1;
+    state.refToHandle.set(artifactRef, handle);
+    state.handleToRef.set(handle, artifactRef);
+    return handle;
+  };
+
+  const resolveHandle = (
+    artifactRef: string,
+    context: ContextArtifactReadContext
+  ): string | undefined => {
+    validateReadContext(context);
+    if (!isNonEmptyString(artifactRef)) {
+      return undefined;
+    }
+    if (isContextArtifactHandle(artifactRef)) {
+      const state = handlesBySession.get(context.sessionId);
+      const canonical = state?.handleToRef.get(artifactRef);
+      if (canonical === undefined || state === undefined) {
+        return undefined;
+      }
+      // Refresh recency on active use.
+      state.handleToRef.delete(artifactRef);
+      state.handleToRef.set(artifactRef, canonical);
+      return canonical;
+    }
+    if (artifactRef.startsWith(CONTEXT_ARTIFACT_PREFIX)) {
+      return artifactRef;
+    }
+    return undefined;
+  };
 
   const effectivePageChars = (requested: number | undefined): number =>
     Math.min(requested ?? limits.maxPageChars, limits.maxPageChars);
 
   const pageCacheKey = (
+    canonicalRef: string,
     request: ContextArtifactReadRequest,
     context: ContextArtifactReadContext
   ): string | undefined => {
@@ -341,7 +455,7 @@ export function createContextArtifactAccess(
     return JSON.stringify([
       context.sessionId,
       context.worldBindingKey ?? "",
-      request.artifactRef,
+      canonicalRef,
       request.contentHash ?? "",
       request.offset ?? 0,
       effectivePageChars(request.maxChars),
@@ -508,12 +622,38 @@ export function createContextArtifactAccess(
     )[0];
 
   const resolveArtifact = async (
-    artifactRef: string,
+    rawArtifactRef: string,
     context: ContextArtifactReadContext,
     expectedHash: string | undefined
   ): Promise<ResolvedArtifact> => {
-    if (artifactRef.length > limits.maxRefChars) {
+    if (rawArtifactRef.length > limits.maxRefChars) {
       throw invalidRequest("artifactRef is too long");
+    }
+    if (DOC_HANDLE_PATTERN.test(rawArtifactRef)) {
+      throw invalidRequest(
+        `artifactRef "${rawArtifactRef}" is a document handle (doc_...), not a context artifact handle; use resource__read({ ref: "${rawArtifactRef}" }) instead.`
+      );
+    }
+    if (SKILL_HANDLE_PATTERN.test(rawArtifactRef)) {
+      throw invalidRequest(
+        `artifactRef "${rawArtifactRef}" is a skill handle (sk_...), not a context artifact handle; use skill__execute({ skill: "${rawArtifactRef}", inputs }) instead.`
+      );
+    }
+    if (CURSOR_HANDLE_PATTERN.test(rawArtifactRef)) {
+      throw invalidRequest(
+        `artifactRef "${rawArtifactRef}" is a pagination cursor handle (cur_...), not a context artifact handle.`
+      );
+    }
+    let artifactRef = rawArtifactRef;
+    if (isContextArtifactHandle(rawArtifactRef)) {
+      const resolved = resolveHandle(rawArtifactRef, context);
+      if (resolved === undefined) {
+        throw contextArtifactError(
+          "artifact_not_found",
+          `unknown or expired context artifact handle "${rawArtifactRef}" in this Session (handles reset across restarts)`
+        );
+      }
+      artifactRef = resolved;
     }
     const payload = decodeArtifactId(artifactRef);
     if (payload.s !== context.sessionId) {
@@ -822,14 +962,28 @@ export function createContextArtifactAccess(
       throw invalidRequest("maxChars must be a positive integer");
     }
 
-    const cacheKey = pageCacheKey(request, context);
+    const cacheLookupRef = isContextArtifactHandle(request.artifactRef)
+      ? resolveHandle(request.artifactRef, context)
+      : request.artifactRef;
+    const cacheKey =
+      cacheLookupRef === undefined
+        ? undefined
+        : pageCacheKey(cacheLookupRef, request, context);
     if (cacheKey !== undefined) {
       const cached = pageCache.get(cacheKey);
       if (cached !== undefined) {
         pageCache.delete(cacheKey);
         if (await cachedPageIsCurrent(cached, context)) {
           rememberPage(cacheKey, cached);
-          return { ...clonePage(cached), cacheHit: true };
+          const currentHandle = peekHandle(context.sessionId, cached.artifactRef);
+          const { artifactHandle: _staleHandle, ...cloned } = clonePage(cached);
+          return {
+            ...cloned,
+            ...(currentHandle === undefined
+              ? {}
+              : { artifactHandle: currentHandle }),
+            cacheHit: true,
+          };
         }
       }
     }
@@ -839,6 +993,7 @@ export function createContextArtifactAccess(
       context,
       request.contentHash
     );
+    const assignedHandle = peekHandle(context.sessionId, descriptor.id);
     const codePoints = Array.from(content);
     const contentLength = codePoints.length;
 
@@ -871,6 +1026,9 @@ export function createContextArtifactAccess(
       const source = descriptor.source;
       return {
         artifactRef: descriptor.id,
+        ...(assignedHandle === undefined
+          ? {}
+          : { artifactHandle: assignedHandle }),
         contentHash: descriptor.contentHash,
         mediaType: descriptor.mediaType,
         byteLength: descriptor.byteLength,
@@ -970,5 +1128,7 @@ export function createContextArtifactAccess(
     admit,
     describe,
     read,
+    projectHandle,
+    resolveHandle,
   };
 }

@@ -67,7 +67,7 @@ describe("continuation queue and skill__queue_next", () => {
         skill: "skill__execute",
         inputs: { skill: "action.step", inputs: { dir: "N" } },
         expected:
-          '"skill__execute" looks like a tool name, not a Skill identifier; skill__queue_next stages at most one single discovered Skill from capability__list (or sk_... handle / full SkillRef).',
+          '"skill__execute" looks like a tool name, not a Skill identifier; skill__queue_next stages at most one single discovered Skill from capability__list (or sk_... handle / full SkillRef). Call "skill__execute" directly instead of passing it to skill__queue_next.',
       },
     ] as const) {
       const res = await tool.handler(
@@ -139,9 +139,28 @@ describe("continuation queue and skill__queue_next", () => {
         expected: { status: "completed", queued: null, dispatched: [{ dir: "E" }] },
       },
       {
-        label: "rejects missing inputs",
+        label: "omitting inputs defaults to {} for zero-argument skills",
         active: true,
         args: {},
+        expected: { status: "completed", queued: {}, dispatched: [] },
+      },
+      {
+        label: "omitting inputs still fails contract validation when required fields are missing",
+        active: true,
+        args: {},
+        requireDir: true,
+        expected: {
+          status: "failed",
+          message: "contract_mismatch at inputs.dir: required",
+          errorCode: "invalid_input",
+          queued: null,
+          dispatched: [],
+        },
+      },
+      {
+        label: "rejects explicit null inputs",
+        active: true,
+        args: { inputs: null },
         expected: {
           status: "failed",
           message: "skill__queue_next 'set' requires an inputs object",
@@ -182,7 +201,10 @@ describe("continuation queue and skill__queue_next", () => {
         queue,
         sessionKey: "s1",
         resolveHandle: (handle) => (handle === "sk_1" ? SAMPLE_SKILL : undefined),
-        validateSkill: async () => ({ ok: true }),
+        validateSkill: async (_skill, inputs) =>
+          "requireDir" in row && row.requireDir === true && typeof inputs.dir !== "string"
+            ? { ok: false, message: "contract_mismatch at inputs.dir: required" }
+            : { ok: true },
         currentScopeEpoch: () => "epoch-1",
         hasActiveExecution: async () => row.active,
         dispatchImmediately: async (item) => {

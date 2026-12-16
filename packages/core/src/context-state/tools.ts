@@ -41,6 +41,8 @@ export function createContextStateTools(
         type: "string",
         minLength: 1,
         maxLength: maxRefChars,
+        description:
+          "Short artifact handle (art_N) or canonical ctx-artifact:... reference from a projected tool result.",
       },
       contentHash: { type: "string", maxLength: 80 },
       offset: { type: "integer", minimum: 0 },
@@ -59,7 +61,7 @@ export function createContextStateTools(
     {
       name: CONTEXT_STATE_TOOL_NAMES.read,
       description:
-        "Read a bounded page from an existing context artifact reference. Returns the source message, status, hash, coverage, and an inline page; it does not execute or re-fetch the original tool.",
+        "Read a bounded page from an existing context artifact reference (short art_N handle or ctx-artifact:... ref from a projected tool result). Returns the source message, status, hash, coverage, and an inline page; it does not execute or re-fetch the original tool.",
       parameters: readParameters,
       category: "information",
       executionMode: "immediate",
@@ -104,9 +106,14 @@ export function createContextStateTools(
                 : { worldBindingKey }),
             }
           );
+          const { artifactHandle, ...restPage } = page;
+          const modelPage =
+            artifactHandle === undefined
+              ? restPage
+              : { ...restPage, artifactRef: artifactHandle };
           return completedToolResult(
             CONTEXT_STATE_TOOL_NAMES.read,
-            page,
+            modelPage,
             {
               artifactId: page.artifactRef,
               contentHash: page.contentHash,
@@ -115,7 +122,7 @@ export function createContextStateTools(
               pageReachedEnd: !page.page.truncated,
               truncated: page.page.truncated,
               truncatedByBudget: page.page.truncatedByBudget,
-              responseChars: JSON.stringify(page).length,
+              responseChars: JSON.stringify(modelPage).length,
               ...(page.cacheHit === undefined
                 ? {}
                 : { cacheHit: page.cacheHit }),

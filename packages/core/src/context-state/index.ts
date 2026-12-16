@@ -7,6 +7,7 @@ export { createAgendaTools } from "@ludensagent/core/context-state/agenda-tools.
 export * from "@ludensagent/core/context-state/errors.ts";
 export {
   createContextArtifactAccess,
+  isContextArtifactHandle,
   type ContextArtifactAccessDeps,
 } from "@ludensagent/core/context-state/artifact-access.ts";
 export {

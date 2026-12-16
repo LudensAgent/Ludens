@@ -48,7 +48,10 @@ function parseAgendaBatchOp(value: unknown, limits: AgendaLimits): AgendaBatchOp
     }
     return { op, id, ...(note && { note }) };
   }
-  throw new WorkingContextError("invalid_request", "unknown agenda batch op");
+  throw new WorkingContextError(
+    "invalid_request",
+    `unknown agenda batch op "${String(op)}"; expected one of: add, update, done, drop`,
+  );
 }
 
 function formatAgendaRelativeAge(now: number, timestamp: number): string | undefined {
@@ -111,11 +114,26 @@ export function createAgendaTools(options: { store: AgendaStore; limits?: Partia
     async handler(args, context) {
       try {
         context.signal.throwIfAborted();
+        if ("operations" in args || "batch" in args) {
+          throw new WorkingContextError(
+            "invalid_request",
+            'context__agenda does not accept "operations" or "batch"; use operation: "batch" with ops: [{ op: "add"|"update"|"done"|"drop", ... }]',
+          );
+        }
         const { operation, id } = args;
+        if (typeof operation !== "string" || operation.length === 0) {
+          throw new WorkingContextError(
+            "invalid_request",
+            "operation is required; expected one of: add, update, done, drop, batch, list",
+          );
+        }
         if (operation === "add") {
           const inputs = args.items === undefined ? [args] : args.items;
           if (!Array.isArray(inputs) || !inputs.length || inputs.length > limits.maxBatchAdd) {
-            throw new WorkingContextError("invalid_request", "invalid agenda batch size");
+            throw new WorkingContextError(
+              "invalid_request",
+              `invalid agenda batch size (expected 1..${limits.maxBatchAdd} items)`,
+            );
           }
           const items = inputs.map((value: unknown) => {
             assertAgendaFields(value, limits);
@@ -135,7 +153,10 @@ export function createAgendaTools(options: { store: AgendaStore; limits?: Partia
         }
         if (operation === "batch") {
           if (!Array.isArray(args.ops) || !args.ops.length || args.ops.length > limits.maxBatchAdd) {
-            throw new WorkingContextError("invalid_request", "invalid agenda batch size");
+            throw new WorkingContextError(
+              "invalid_request",
+              `operation "batch" requires a non-empty ops array (1..${limits.maxBatchAdd} entries with op: "add"|"update"|"done"|"drop")`,
+            );
           }
           const parsedOps = args.ops.map((entry: unknown) => parseAgendaBatchOp(entry, limits));
           return completedToolResult(name, { items: await runAgendaBatch(store, parsedOps) }, { operation });
@@ -182,7 +203,10 @@ export function createAgendaTools(options: { store: AgendaStore; limits?: Partia
           const item = await store.setStatus(id, operation === "done" ? "done" : "dropped", note === undefined ? {} : { note });
           return completedToolResult(name, { item }, { operation });
         }
-        throw new WorkingContextError("invalid_request", "unknown agenda operation");
+        throw new WorkingContextError(
+          "invalid_request",
+          `unknown agenda operation "${operation}"; expected one of: add, update, done, drop, batch, list`,
+        );
       } catch (error) {
         return toolFailure(error, { toolName: name, failureLabel: "agenda request failed", cancelledMessage: "agenda request cancelled" });
       }
