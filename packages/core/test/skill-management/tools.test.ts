@@ -248,6 +248,7 @@ async function fixture(resolveSkillName?: (identifier: string) => Promise<SkillR
       publish: publisherContext,
       lifecycle: lifecycleContext,
     },
+    allowedDerivedFormats: ["ludens.skill-js", "ludens.skill-ir"],
   });
   return { registry, tool, materialStore };
 }
@@ -1019,6 +1020,7 @@ test("an unexpected reader failure is reported without leaking details", async (
       publish: publisherContext,
       lifecycle: lifecycleContext,
     },
+    allowedDerivedFormats: ["ludens.skill-js", "ludens.skill-ir"],
   });
   assert.ok(tool !== undefined);
   const result = await tool.handler(
@@ -1122,6 +1124,7 @@ test("record_trial uses the tool-context session, not the payload session", asyn
       publish: publisherContext,
       lifecycle: lifecycleContext,
     },
+    allowedDerivedFormats: ["ludens.skill-js", "ludens.skill-ir"],
   });
   assert.ok(tool !== undefined);
   const result = await tool.handler(
@@ -1325,6 +1328,7 @@ test("skill__manage defaults omitted namespace in single-namespace sessions and 
       publish: publisherContext,
       lifecycle: lifecycleContext,
     },
+    allowedDerivedFormats: ["ludens.skill-js", "ludens.skill-ir"],
   });
   assert.ok(scopedTool !== undefined);
 

@@ -268,6 +268,7 @@ describe("createSkillLayer", () => {
         gameVersion: { scheme: "test.semver", value: "1.0.0" },
         executionBindings: [workBinding],
         onSkillRefMutated: (ref) => mutatedRefs.push(ref),
+        allowedDerivedFormats: ["ludens.skill-js", "ludens.skill-ir"],
         clock: () => 1_000,
       });
       const manage = layer.managementTools.find(
@@ -698,6 +699,7 @@ describe("createSkillLayer", () => {
         contracts: CONTRACTS,
         materialStore,
         gameVersion: { scheme: "test.semver", value: "1.0.0" },
+        allowedDerivedFormats: ["ludens.skill-js", "ludens.skill-ir"],
         clock: () => 2_000,
       });
       const manage = layer.managementTools[0]!;
@@ -1096,11 +1098,11 @@ describe("createSkillLayer", () => {
       assert.match(badDerive.content, /schema-1 Skill IR/i);
       assert.match(badDerive.content, /ir\.inputSchema\.type/);
 
-      // 8) Authoring guide documents full Schema-1 IR node types and conditions.
+      // 8) Authoring guide documents schema-1 JS authoring and directs reflexes to reflex__design.
       const pkg = createSkillToolPackage();
       const guideDoc = pkg.documents.find((doc) => doc.id === "skill-authoring-guide");
       const guideText = guideDoc?.sections.map((s) => s.content).join("\n") ?? "";
-      for (const token of ["`call`", "`sequence`", "`if`", "`foreach`", "`repeat`", '"compare"', '"exists"']) {
+      for (const token of ["ludens.skill-js", "api.call", "inputSchema", "outputSchema", "verify", "reflex__design"]) {
         assert.ok(guideText.includes(token), `skill-authoring-guide must document ${token}`);
       }
     } finally {
@@ -1179,19 +1181,14 @@ describe("createSkillLayer", () => {
               dependencies: { work: "work" },
               code: "await api.call('work', {value:inputs.label}); return {skill:'work_revised'};",
             } : {
-              format: "ludens.skill-ir",
+              format: "ludens.skill-js",
               schemaVersion: 1,
               inputSchema: {
                 type: "object",
                 fields: { label: { type: "string" } },
               },
-              root: {
-                type: "call",
-                callId: "s1",
-                target: "work",
-                inputs: { value: { type: "literal", value: literal } },
-              },
-              outputs: { skill: { type: "literal", value: "work_revised" } },
+              dependencies: { work: "work" },
+              code: `await api.call('work', {value:${JSON.stringify(literal)}}); return {skill:'work_revised'};`,
             },
           },
         },

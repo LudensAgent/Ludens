@@ -18,6 +18,7 @@ export {
   createSkillEvidenceRecorder,
 } from "@ludensagent/core/skill-management/evidence.ts";
 export type {
+  DerivedSkillArtifactFormat,
   SkillManageOperation,
   SkillManagementContexts,
   SkillManagementToolOptions,

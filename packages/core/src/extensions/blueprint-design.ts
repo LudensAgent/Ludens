@@ -1582,6 +1582,8 @@ export function createBlueprintDesignSubagent(
   const activeControllers = new Map<string, ActiveDesignJob>();
   const activeWorkers = new Set<Promise<void>>();
   const recentFailedDrafts = new Map<string, RecentFailedDraft>();
+  let lastStatusPollTurnId: string | null = null;
+  const runningStatusPolledInTurn = new Set<string>();
   let disposed = false;
   let persistenceLock = Promise.resolve();
 
@@ -1743,7 +1745,9 @@ export function createBlueprintDesignSubagent(
         };
       }
       try {
-        const result = await withJobLock(() => handleOperation(args));
+        const result = await withJobLock(() =>
+          handleOperation(args, context.turnId)
+        );
         if ("worker" in result) {
           // The worker needs the persistence lock to record its terminal state.
           await result.worker;
@@ -1770,7 +1774,10 @@ export function createBlueprintDesignSubagent(
     },
   };
 
-  async function handleOperation(args: Record<string, unknown>): Promise<ToolHandlerResult | ActiveDesignJob> {
+  async function handleOperation(
+    args: Record<string, unknown>,
+    rawTurnId?: string
+  ): Promise<ToolHandlerResult | ActiveDesignJob> {
     if (disposed) {
       return {
         status: "failed", content: "Blueprint design subagent is disposed",
@@ -1832,7 +1839,40 @@ export function createBlueprintDesignSubagent(
           },
         };
       }
-      if (operation === "status") return jobResponse("status", found);
+      if (operation === "status") {
+        const turnId =
+          typeof rawTurnId === "string" && rawTurnId.length > 0
+            ? rawTurnId
+            : null;
+        if (turnId !== null && turnId !== lastStatusPollTurnId) {
+          lastStatusPollTurnId = turnId;
+          runningStatusPolledInTurn.clear();
+        }
+        if (found.status === "running") {
+          if (turnId !== null && runningStatusPolledInTurn.has(found.jobId)) {
+            return {
+              status: "failed",
+              content: boundedMessage(
+                `Blueprint design job ${found.jobId} (blueprint "${found.blueprintId}") was already checked as running in this turn. ${DESIGN_NOTIFICATION_GUIDANCE} End your turn now or continue other work.`
+              ),
+              metadata: {
+                toolName: BLUEPRINT_TOOL_NAMES.design,
+                errorCode: "redundant_status_poll",
+                operation: "status",
+                jobId: found.jobId,
+                jobStatus: found.status,
+                blueprintId: found.blueprintId,
+              },
+            };
+          }
+          if (turnId !== null) {
+            runningStatusPolledInTurn.add(found.jobId);
+          }
+        } else if (turnId !== null) {
+          runningStatusPolledInTurn.delete(found.jobId);
+        }
+        return jobResponse("status", found);
+      }
       recentFailedDrafts.delete(found.blueprintId);
       const active = activeControllers.get(found.jobId);
       if (active === undefined) return jobResponse("cancel", found, false);
@@ -2579,6 +2619,8 @@ export function createBlueprintDesignSubagent(
     async dispose() {
       disposed = true;
       recentFailedDrafts.clear();
+      runningStatusPolledInTurn.clear();
+      lastStatusPollTurnId = null;
       for (const { controller } of activeControllers.values()) {
         controller.abort(new Error("runtime disconnected"));
       }

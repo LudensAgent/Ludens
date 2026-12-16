@@ -4,8 +4,8 @@
  * The Main Agent decides *when* and *what* derived Skill to author, revise,
  * merge, or review for retirement. Invoking `skill__author` starts an isolated
  * background worker and returns immediately (`status: "running"`) so the live
- * gameplay loop is never blocked by multi-turn Schema-1 IR authoring or static
- * validation retries.
+ * gameplay loop is never blocked by multi-turn derived Skill authoring or
+ * static validation retries.
  *
  * Security & autonomy boundaries:
  * - The isolated subagent has access ONLY to read-only Skill discovery
@@ -651,7 +651,7 @@ function buildSystemPrompt(
     "Your job is to inspect existing Skills/contracts and author, revise, merge, or review derived Skills WITHOUT blocking the parent Agent's live gameplay.",
     "Hard rules:",
     "1. You CANNOT execute game actions, publish Skills, record trials, or retire releases. Only produce and validate a candidate (or produce an analysis report for `retire_review`).",
-    "2. Before calling `skill__manage({ op: 'derive' | 'revise' })`, use the pre-fetched authoritative input contracts when complete. Inspect missing or partial contracts via `capability__list` and `resource__read({ documentId, section: 'inputContract' })` so every IR/JS call input matches the real contract. One unfiltered `capability__list({ limit: 50 })` returning `hasMore: false` gives the COMPLETE authorized Skill catalog — do NOT repeat keyword searches for missing capabilities once `hasMore: false` on an unfiltered list.",
+    "2. Before calling `skill__manage({ op: 'derive' | 'revise' })`, use the pre-fetched authoritative input contracts when complete. Inspect missing or partial contracts via `capability__list` and `resource__read({ documentId, section: 'inputContract' })` so every JS `api.call` input matches the real contract. One unfiltered `capability__list({ limit: 50 })` returning `hasMore: false` gives the COMPLETE authorized Skill catalog — do NOT repeat keyword searches for missing capabilities once `hasMore: false` on an unfiltered list.",
     "The parent Agent observes live runtime state. If no read-only Base Skill exposes the self-state, vitals, position, or target context the intent needs, declare those values as typed caller inputs in the candidate's inputContract (using `inputSchema`).",
     "Author derived Skills in `ludens.skill-js` (supporting arithmetic, array filtering/sorting, dynamic branching, settling waits, and read-only `verify` post-checks). Event-triggered reactive reflexes belong in `reflex__design` (IR), not derived Skills.",
     "JS documents contain format, schemaVersion: 1, inputSchema, outputSchema, dependencies (alias to skill), code, optional verify and limits.",
@@ -1098,6 +1098,10 @@ export function createSkillAuthorSubagent(
 
   const jobsByScope = new Map<string, SkillAuthorJobRecord[]>();
   const scopeLocks = new Map<string, Promise<void>>();
+  const runningStatusPolledByScope = new Map<
+    string,
+    { readonly turnId: string; readonly jobIds: Set<string> }
+  >();
   const activeControllers = new Map<
     string,
     { readonly scopeKey: string; readonly controller: AbortController }
@@ -2664,6 +2668,28 @@ export function createSkillAuthorSubagent(
                 : `skill authoring job "${jobId}" not found`,
             );
           }
+          const turnId =
+            typeof context.turnId === "string" && context.turnId.length > 0
+              ? context.turnId
+              : null;
+          if (turnId !== null) {
+            let turnState = runningStatusPolledByScope.get(scopeKey);
+            if (turnState === undefined || turnState.turnId !== turnId) {
+              turnState = { turnId, jobIds: new Set<string>() };
+              runningStatusPolledByScope.set(scopeKey, turnState);
+            }
+            if (found.status === "running") {
+              if (turnState.jobIds.has(found.jobId)) {
+                return failTool(
+                  "redundant_status_poll",
+                  `skill authoring job "${found.jobId}" was already checked as running in this turn. ${AUTHOR_NOTIFICATION_GUIDANCE}`,
+                );
+              }
+              turnState.jobIds.add(found.jobId);
+            } else {
+              turnState.jobIds.delete(found.jobId);
+            }
+          }
           return okTool({ job: found });
         }
 
@@ -2841,6 +2867,7 @@ export function createSkillAuthorSubagent(
     },
     async dispose() {
       disposed = true;
+      runningStatusPolledByScope.clear();
       for (const { controller } of activeControllers.values()) {
         controller.abort(new Error("session disposed"));
       }

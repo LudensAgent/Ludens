@@ -200,7 +200,8 @@ function defersWhileOtherExecutionRunning(event: MindEvent): boolean {
   }
   if (
     event.category === "learning" &&
-    (event.type === "ludens.skill_author.completed" ||
+    (event.type === "ludens.learning.opportunity" ||
+      event.type === "ludens.skill_author.completed" ||
       event.type === "ludens.skill_author.failed")
   ) {
     return true;

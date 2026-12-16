@@ -1890,6 +1890,101 @@ function resolveSessionTemplates(models: AgentProfileModels): {
   return { fast: fastTemplate, deliberate: deliberateTemplate };
 }
 
+export type SameModelCacheIssueCode =
+  | "window_geometry_mismatch"
+  | "reasoning_cache_split";
+
+export interface SameModelCacheIssue {
+  readonly code: SameModelCacheIssueCode;
+  readonly message: string;
+  readonly modes: Readonly<Record<string, string>>;
+}
+
+/**
+ * Inspects a session's configured reasoning profiles for same-model KV-cache
+ * hazards without mutating explicit operator overrides.
+ *
+ * Returns an empty list for heterogeneous multi-model setups. For same-model
+ * profiles (`models.fast === models.deliberate`), reports:
+ * - `window_geometry_mismatch`: differing `(maxHistoryMessages, historyRetainMessages)`
+ *   across fast / deliberate / retrospective profiles, which shifts the sliding
+ *   window head on mode switches and invalidates history prefix reuse.
+ * - `reasoning_cache_split`: differing `(reasoning.enabled, reasoning.effort)`
+ *   across fast / deliberate / retrospective profiles, which partitions
+ *   `cacheModelKey` and provider-side KV trees (e.g. DeepSeek effort trees).
+ */
+export function inspectSameModelCacheCompatibility(
+  models: AgentProfileModels
+): readonly SameModelCacheIssue[] {
+  if (models.fast !== models.deliberate) {
+    return [];
+  }
+  const templates = resolveSessionTemplates(models);
+  const retrospective = buildSessionRetrospectiveProfile(models);
+  const entries: readonly {
+    readonly name: "fast" | "deliberate" | "retrospective";
+    readonly maxHistoryMessages: number;
+    readonly historyRetainMessages: number | undefined;
+    readonly reasoningEnabled: boolean;
+    readonly reasoningEffort: string | null;
+  }[] = [
+    {
+      name: "fast",
+      maxHistoryMessages: templates.fast.context.maxHistoryMessages,
+      historyRetainMessages: templates.fast.context.historyRetainMessages,
+      reasoningEnabled: templates.fast.reasoning?.enabled ?? false,
+      reasoningEffort: templates.fast.reasoning?.effort ?? null,
+    },
+    {
+      name: "deliberate",
+      maxHistoryMessages: templates.deliberate.context.maxHistoryMessages,
+      historyRetainMessages: templates.deliberate.context.historyRetainMessages,
+      reasoningEnabled: templates.deliberate.reasoning?.enabled ?? false,
+      reasoningEffort: templates.deliberate.reasoning?.effort ?? null,
+    },
+    ...(retrospective === undefined
+      ? []
+      : [
+          {
+            name: "retrospective" as const,
+            maxHistoryMessages: retrospective.context.maxHistoryMessages,
+            historyRetainMessages: retrospective.context.historyRetainMessages,
+            reasoningEnabled: retrospective.reasoning?.enabled ?? false,
+            reasoningEffort: retrospective.reasoning?.effort ?? null,
+          },
+        ]),
+  ];
+
+  const issues: SameModelCacheIssue[] = [];
+  const windowSignatures = entries.map((entry) => [
+    entry.name,
+    `${entry.maxHistoryMessages}/${entry.historyRetainMessages ?? "default"}`,
+  ] as const);
+  if (new Set(windowSignatures.map(([, sig]) => sig)).size > 1) {
+    const modes = Object.fromEntries(windowSignatures);
+    issues.push({
+      code: "window_geometry_mismatch",
+      message: `Same-model profiles (${models.fast}) use different history window watermarks (${windowSignatures.map(([k, v]) => `${k}=${v}`).join(", ")}), which shifts the sliding window head across mode switches and breaks prefix KV-cache reuse.`,
+      modes,
+    });
+  }
+
+  const reasoningSignatures = entries.map((entry) => [
+    entry.name,
+    `${entry.reasoningEnabled ? "on" : "off"}:${entry.reasoningEffort ?? "default"}`,
+  ] as const);
+  if (new Set(reasoningSignatures.map(([, sig]) => sig)).size > 1) {
+    const modes = Object.fromEntries(reasoningSignatures);
+    issues.push({
+      code: "reasoning_cache_split",
+      message: `Same-model profiles (${models.fast}) use different reasoning settings (${reasoningSignatures.map(([k, v]) => `${k}=${v}`).join(", ")}), which partitions ContextEngine cacheModelKey and provider-side KV-cache trees across mode switches.`,
+      modes,
+    });
+  }
+
+  return issues;
+}
+
 export function buildSessionReasoningProfiles(
   models: AgentProfileModels
 ): ReturnType<typeof buildReasoningProfiles> {
