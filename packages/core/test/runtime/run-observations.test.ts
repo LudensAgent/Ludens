@@ -88,10 +88,10 @@ test("dynamic observations reach every manual and wakeup Run once", async (t) =>
     textResponse("manual fast"),
     textResponse("wakeup"),
   ]);
-  const calls: string[] = [];
+  const calls: Array<{ sessionId: string; reasoningMode?: string }> = [];
   const observations: MindRuntimeRunObservationSource = {
     read(context) {
-      calls.push(context.sessionId);
+      calls.push({ sessionId: context.sessionId, reasoningMode: context.reasoningMode });
       return [entitySignal(), soundSignal()];
     },
   };
@@ -186,6 +186,11 @@ test("dynamic observations reach every manual and wakeup Run once", async (t) =>
   );
   // Exactly one read per Model Call: deliberate, fast, and the P5 wakeup.
   assert.equal(calls.length, 3, "one observation read per Model Call");
+  assert.deepEqual(
+    calls.map((entry) => entry.reasoningMode),
+    ["deliberate", "fast", "fast"],
+    "runObservations.read receives each Run's resolved reasoningMode"
+  );
 
   await runtime.closeSession(session.id);
 });

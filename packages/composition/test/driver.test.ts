@@ -4671,4 +4671,101 @@ describe("Session Driver", () => {
       await boundaryDriver.stop("s-boundary");
     }
   });
+
+  it("driver passes reasoningMode='fast' to drainSignals for fast-locked wakeups and preserves stage_review until a non-fast turn", async () => {
+    const drainCalls: Array<{ readonly reasoningMode?: string } | undefined> = [];
+    const deliveredSources: string[][] = [];
+    const queue = [
+      { id: "sr-1", kind: "observation" as const, source: "stage_review", summary: "review", createdAt: 1_000 },
+      { id: "other-1", kind: "event" as const, source: "reflex_result", summary: "reflex", createdAt: 1_001 },
+    ];
+    let now = 10_000;
+    let wakeup: { id: string; at: number; reason: string; mode?: "fast" | "deliberate" } | null = null;
+    const service = {
+      async get() {
+        return { sessionKey: "s-fast-drain", phase: "running", briefDelivered: true, updatedAt: now };
+      },
+      async spec() {
+        return {
+          driver: { idleHeartbeatSeconds: 60, maxIdleHeartbeatSeconds: 300 },
+          limits: { maxRunsPerHour: 100, maxConsecutiveFailedRuns: 5 },
+        };
+      },
+      async driverPort() {
+        return {
+          sessionId: "ses-fast-drain",
+          observer: { subscribe: () => () => undefined },
+          drainSignals: (opts?: { readonly reasoningMode?: string }) => {
+            drainCalls.push(opts);
+            if (opts?.reasoningMode === "fast") {
+              const out = queue.filter((s) => s.source !== "stage_review");
+              queue.splice(0, queue.length, ...queue.filter((s) => s.source === "stage_review"));
+              return out;
+            }
+            return queue.splice(0);
+          },
+          runtime: {
+            async getSessionStatus() {
+              return { activeRun: undefined, openExecutionIds: [] };
+            },
+            async getPendingEventCount() {
+              return 0;
+            },
+            async run(input: { signals?: ReadonlyArray<{ source?: string }> }) {
+              deliveredSources.push((input.signals ?? []).map((s) => s.source ?? "unknown"));
+              return { runId: "run-1", status: "completed", endReason: "final_response" };
+            },
+          },
+        };
+      },
+      async openingRunInput() {
+        return null;
+      },
+      async markOpeningDelivered() {},
+      async recordRunFinished() {},
+      subscribeReflexTriggers() {
+        return () => undefined;
+      },
+      adapterHealth() {
+        return null;
+      },
+    };
+    const driver = createSessionDriver({
+      service: service as never,
+      wakeups: {
+        async read() {
+          return wakeup;
+        },
+        async clear() {
+          wakeup = null;
+        },
+        subscribe() {
+          return () => undefined;
+        },
+      } as never,
+      clock: () => now,
+      timer: { schedule: () => () => undefined },
+    });
+    try {
+      await driver.start("s-fast-drain");
+      // 1. Fast-locked reflex_result wakeup passes reasoningMode: "fast" and withholds stage_review.
+      await driver.notifyReflexResult("s-fast-drain");
+      assert.deepEqual(drainCalls.at(-1), { reasoningMode: "fast" });
+      assert.deepEqual(deliveredSources.at(-1), ["reflex_result"]);
+
+      // 2. Fast-locked agent_wakeup(mode: "fast") also withholds stage_review.
+      wakeup = { id: "w-fast", at: now, reason: "quick check", mode: "fast" };
+      await driver.tick("s-fast-drain");
+      assert.deepEqual(drainCalls.at(-1), { reasoningMode: "fast" });
+      assert.deepEqual(deliveredSources.at(-1), []);
+
+      // 3. Standard agent_wakeup (mode: undefined) drains stage_review cleanly.
+      wakeup = { id: "w-normal", at: now, reason: "plan next" };
+      await driver.tick("s-fast-drain");
+      assert.equal(drainCalls.at(-1), undefined);
+      assert.deepEqual(deliveredSources.at(-1), ["stage_review"]);
+    } finally {
+      await driver.stop("s-fast-drain");
+    }
+  });
 });

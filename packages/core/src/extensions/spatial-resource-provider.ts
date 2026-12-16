@@ -1494,20 +1494,45 @@ function summarizeSpatialAnchors(
   if (clusters.length > maxEntries) {
     const clusterUnits = (cluster: (typeof clusters)[number]) =>
       Math.max(cluster.length, cluster[0].observedCount ?? 1);
+    const clusterMinDistance = (cluster: (typeof clusters)[number]): number => {
+      if (center === undefined) return Infinity;
+      let best = Infinity;
+      for (const member of cluster) {
+        if (member.coordinates.length !== center.length) continue;
+        const d = coordinateDistance(member.coordinates, center);
+        if (d < best) best = d;
+      }
+      return best;
+    };
     const bySize = [...clusters].sort((a, b) => clusterUnits(b) - clusterUnits(a));
     const largestByLabel = new Map<string, (typeof clusters)[number]>();
     for (const cluster of bySize) {
       const { label } = cluster[0];
       if (!largestByLabel.has(label)) largestByLabel.set(label, cluster);
     }
-    const nearestByLabel = new Map<string, (typeof clusters)[number]>();
+    const nearestByLabel = new Map<string, { cluster: (typeof clusters)[number]; dist: number }>();
     for (const cluster of clusters) {
       const { label } = cluster[0];
-      if (!nearestByLabel.has(label)) nearestByLabel.set(label, cluster);
+      const dist = clusterMinDistance(cluster);
+      const existing = nearestByLabel.get(label);
+      if (existing === undefined || dist < existing.dist) {
+        nearestByLabel.set(label, { cluster, dist });
+      }
     }
     const representatives = clusters.filter((cluster) => largestByLabel.get(cluster[0].label) === cluster);
-    const nearest = clusters.filter((cluster) => nearestByLabel.get(cluster[0].label) === cluster);
-    displayed = [...new Set([...representatives, ...nearest, ...bySize])].slice(0, maxEntries);
+    const nearest = [...nearestByLabel.values()]
+      .sort((left, right) => left.dist - right.dist)
+      .map((entry) => entry.cluster);
+    const singleResourceLabel =
+      largestByLabel.size === 1 && clusters[0]![0].category === "resource";
+    // Preserve caller fallback priority on unmatched queries and richest-vein
+    // ordering on single-label resource queries; otherwise rank nearest-per-label
+    // first so distant larger clusters never evict nearby matches.
+    displayed = (
+      unmatchedQuery !== undefined || singleResourceLabel
+        ? [...new Set([...representatives, ...nearest, ...bySize])]
+        : [...new Set([...nearest, ...representatives, ...bySize])]
+    ).slice(0, maxEntries);
   }
   const seenNoteTails = new Set<string>();
   for (const cluster of displayed) {

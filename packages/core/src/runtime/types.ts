@@ -261,6 +261,7 @@ export interface MindRuntimeRunObservationSource {
    */
   read(context: {
     readonly sessionId: SessionId;
+    readonly reasoningMode?: ReasoningMode;
   }): readonly unknown[];
 }
 
@@ -340,6 +341,12 @@ export interface MindRuntimeReasoningOptions {
 
   /** Observes committed mode changes (audit and test seam). */
   onModeChange?: (record: ModeChangeRecord) => void;
+
+  /**
+   * Optional classifier identifying completed read-only observation executions
+   * that should not reset the consecutive operational failure streak.
+   */
+  isReadOnlyExecution?: (executionId: string) => boolean;
 }
 
 export interface MindRuntimeEventSourceOptions {

@@ -7834,7 +7834,7 @@ describe("SessionService", () => {
         expectedConsumed: 0,
       },
       {
-        name: "game_event execution_failed does not consume",
+        name: "game_event execution_failed consumes pending escalation when not in emergency",
         currentMode: "fast" as const,
         trigger: {
           type: "game_event" as const,
@@ -7844,11 +7844,11 @@ describe("SessionService", () => {
         suggestedMode: "fast" as const,
         suggestionSource: "event" as const,
         consumeResult: true,
-        expectedMode: "fast" as const,
-        expectedConsumed: 0,
+        expectedMode: "deliberate" as const,
+        expectedConsumed: 1,
       },
       {
-        name: "execution_failed trigger does not consume",
+        name: "execution_failed trigger consumes pending escalation when not in emergency",
         currentMode: "fast" as const,
         trigger: {
           type: "execution_failed" as const,
@@ -7858,6 +7858,36 @@ describe("SessionService", () => {
         suggestedMode: "fast" as const,
         suggestionSource: "event" as const,
         consumeResult: true,
+        expectedMode: "deliberate" as const,
+        expectedConsumed: 1,
+      },
+      {
+        name: "game_event execution_failed does not consume during acute emergency",
+        currentMode: "fast" as const,
+        trigger: {
+          type: "game_event" as const,
+          event: "execution_failed",
+          payload: {},
+        },
+        suggestedMode: "fast" as const,
+        suggestionSource: "event" as const,
+        consumeResult: true,
+        emergencyActive: true,
+        expectedMode: "fast" as const,
+        expectedConsumed: 0,
+      },
+      {
+        name: "execution_failed trigger does not consume during acute emergency",
+        currentMode: "fast" as const,
+        trigger: {
+          type: "execution_failed" as const,
+          externalExecutionId: "exec_2_emg",
+          error: {},
+        },
+        suggestedMode: "fast" as const,
+        suggestionSource: "event" as const,
+        consumeResult: true,
+        emergencyActive: true,
         expectedMode: "fast" as const,
         expectedConsumed: 0,
       },
@@ -7977,7 +8007,11 @@ describe("SessionService", () => {
 
     for (const c of cases) {
       let consumed = 0;
+      const emergencyActive = "emergencyActive" in c ? c.emergencyActive : undefined;
       const policy = createLearningAwareModePolicy(new Set(), {
+        ...(emergencyActive === undefined
+          ? {}
+          : { isEmergencyActive: () => emergencyActive }),
         consumeEscalation: () => {
           consumed += 1;
           return c.consumeResult;
@@ -10260,5 +10294,146 @@ describe("Unified non-urgent completion escalation", () => {
     await port.runtime.run({ trigger: { type: "game_event", event: "execution_failed", payload: {} } });
     assert.deepEqual(modelsSeen, ["deliberate-model", "deliberate-model"]);
     assert.equal((await store.getActive(port.sessionId))?.goal, "Deliberately verified stage");
+  });
+
+  it("drainSignals withholds stage_review on fast mode and recordRunFinished preserves escalation until deliberate delivery", async (t) => {
+    const modelsSeen: string[] = [];
+    const tailsSeen: string[] = [];
+    let toolCallsToEmit: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
+    const fx = await fixture({
+      modelFor: () => ({
+        id: "fake",
+        async generate(request) {
+          modelsSeen.push(request.model);
+          tailsSeen.push(
+            request.messages
+              .filter((message) => message.role === "user")
+              .map((message) => message.content)
+              .join("\n")
+          );
+          if (toolCallsToEmit.length > 0) {
+            const batch = toolCallsToEmit;
+            toolCallsToEmit = [];
+            return {
+              finishReason: "tool_calls" as const,
+              toolCalls: batch,
+              metadata: { providerId: "fake", model: request.model },
+            };
+          }
+          return stopResponse();
+        },
+      }),
+    });
+    t.after(() => fx.cleanup());
+    await seedProfile(fx);
+    const key = "session-stage-review-fast-hold";
+    await fx.service.createSession(
+      spec({
+        sessionKey: key,
+        affect: { enabled: true, stallRuns: 2, boredomReviewThreshold: 0.1, reviewCooldownRuns: 1 },
+      })
+    );
+    const { coreSessionId: sessionId } = await fx.service.start(key);
+    assert.ok(sessionId);
+    const port = await fx.service.driverPort(key);
+    assert.ok(port);
+
+    // Open a stage and run two stalled tool-using runs so recordRunFinished emits stage_review.
+    const store = createWorkingContextStore({
+      persistence: createFileWorkingContextPersistence({
+        dataDir: join(fx.dataDir, "sessions", key, "workspace"),
+      }),
+    });
+    await store.create({
+      sessionId,
+      horizon: "stage",
+      summary: "Harvest wheat",
+      checklist: ["Harvest mature crop"],
+    });
+    for (let i = 0; i < 2; i += 1) {
+      toolCallsToEmit = [
+        {
+          id: `agenda-add-${i}`,
+          name: "context__agenda",
+          arguments: { operation: "add", text: `Observe wheat ${i}` },
+        },
+      ];
+      await port.runtime.run({ trigger: { type: "user_input", content: `Observe ${i}` } });
+      await fx.service.recordRunFinished(key);
+      fx.now.value += 1;
+    }
+
+    // 1. A fast-mode drain (e.g., peer_chat / fast agent_wakeup / fast P6 turn) must withhold stage_review.
+    const fastDrained = fx.service.drainSignals(key, { reasoningMode: "fast" });
+    assert.equal(
+      fastDrained.some((signal) => signal.source === "stage_review"),
+      false,
+      "fast drain must withhold stage_review"
+    );
+
+    // 2. Finishing that fast run must keep stage_review queued (deduplicated) and preserve stageReviewEscalation.pending.
+    await fx.service.recordRunFinished(key);
+    const afterSecondFinish = fx.service.drainSignals(key, { reasoningMode: "fast" });
+    assert.equal(
+      afterSecondFinish.some((signal) => signal.source === "stage_review"),
+      false,
+      "second fast drain still withholds stage_review"
+    );
+
+    // 3. A fast-only non-strategic trigger (e.g. peer_chat) stays fast and does not see stage_review.
+    modelsSeen.length = 0;
+    tailsSeen.length = 0;
+    await port.runtime.run({
+      trigger: { type: "scheduled", reason: "peer_chat" },
+      signals: [...port.drainSignals({ reasoningMode: "fast" })],
+    });
+    assert.deepEqual(modelsSeen, ["fast-model"]);
+    assert.doesNotMatch(tailsSeen[0] ?? "", /stage_review/);
+    await fx.service.recordRunFinished(key);
+
+    // 4. The next P5 execution_failed wakeup must escalate to deliberate AND receive the withheld stage_review once.
+    modelsSeen.length = 0;
+    tailsSeen.length = 0;
+    const wakeupDone = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for wakeup_run_finished")), 5_000);
+      const stop = port.observer.subscribe((event) => {
+        if (event.kind === "wakeup_run_finished") {
+          clearTimeout(timer);
+          stop();
+          resolve();
+        }
+      });
+    });
+    const published = await port.runtime.publishEvent({
+      signal: {
+        id: "evt-stage-review-exec-failed",
+        sessionId: port.sessionId,
+        gameId: "gridworld",
+        source: "execution",
+        category: "execution",
+        type: "execution_failed",
+        urgency: "high",
+        handlingHint: "fast_wakeup",
+        summary: "Execution exec_wheat_1 failed: immature crop.",
+        timestamp: fx.now.value,
+        payload: { executionId: "exec_wheat_1" },
+      },
+    });
+    assert.equal(published.wakeup?.started, true);
+    await wakeupDone;
+    assert.deepEqual(modelsSeen, ["deliberate-model"], "preserved escalation promotes P5 execution_failed wakeup to deliberate");
+    const reviewMatches = (tailsSeen[0] ?? "").match(/stage_review/g) ?? [];
+    assert.ok(reviewMatches.length >= 1, "deliberate turn receives withheld stage_review");
+    assert.equal(
+      (tailsSeen[0] ?? "").match(/\[signal:session:[^:\]]+:stage-review:/g)?.length ?? 0,
+      1,
+      "deduplicated stage_review appears exactly once"
+    );
+
+    // 5. After deliberate delivery, stage_review is consumed and no longer queued.
+    assert.deepEqual(
+      fx.service.drainSignals(key).filter((signal) => signal.source === "stage_review"),
+      []
+    );
   });
 });

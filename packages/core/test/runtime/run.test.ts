@@ -1914,3 +1914,101 @@ test("getActiveRunTrigger exposes the active Run trigger scoped by session and c
 
   await runtime.closeSession(session.id);
 });
+
+test("reasoning.isReadOnlyExecution skips completed read-only probes when counting consecutiveExecutionFailures", async (t) => {
+  const cases = [
+    {
+      label: "completed read-only probes interleaved via tool result and runtime_notice do not reset failure streak",
+      readOnlyIds: new Set(["exec_ro_tool", "exec_ro_notice"]),
+      expectedFinalMode: "deliberate" as const,
+    },
+    {
+      label: "completed mutating execution resets failure streak and stays fast",
+      readOnlyIds: new Set(["exec_ro_tool"]),
+      expectedFinalMode: "fast" as const,
+    },
+  ];
+
+  for (const tc of cases) {
+    await t.test(tc.label, async () => {
+      const provider = createFakeProvider([
+        // Run 1: fail exec_1, then complete exec_ro_tool (via tool message)
+        toolResponse([
+          { id: "c1", name: "skill__execute", arguments: { value: "exec_1:failed" } },
+          { id: "c2", name: "skill__execute", arguments: { value: "exec_ro_tool:completed" } },
+        ]),
+        textResponse("run 1 done"),
+        // Run 2: fail exec_2
+        toolResponse([
+          { id: "c3", name: "skill__execute", arguments: { value: "exec_2:failed" } },
+        ]),
+        textResponse("run 2 done"),
+        // Run 3: execution_completed event writes runtime_notice for exec_ro_notice
+        textResponse("observed completion notice"),
+        // Run 4: fail exec_3
+        toolResponse([
+          { id: "c4", name: "skill__execute", arguments: { value: "exec_3:failed" } },
+        ]),
+        textResponse("run 4 done"),
+        // Run 5: evaluate escalation based on consecutiveExecutionFailures (default threshold = 3)
+        textResponse("run 5 decision"),
+      ]);
+      const harness = await createRuntimeHarness(provider, profiles, {
+        tools: {
+          initial: [
+            testTool({
+              name: "skill__execute",
+              handler: async ({ value }) => {
+                const [id, executionStatus] = String(value).split(":");
+                return {
+                  status: executionStatus === "failed" ? ("failed" as const) : ("completed" as const),
+                  content: `${id}:${executionStatus}`,
+                  externalExecutionId: id,
+                  metadata: { executionStatus },
+                };
+              },
+            }),
+          ],
+        },
+        reasoning: {
+          isReadOnlyExecution: (executionId) => tc.readOnlyIds.has(executionId),
+        },
+      });
+      t.after(harness.cleanup);
+      const runtime = createMindRuntimeInst(harness.options);
+      t.after(() => runtime.shutdown());
+
+      const session = await runtime.createSession({
+        worldSessionId: `world_ro_failures_${tc.expectedFinalMode}`,
+      });
+      await runtime.run({ trigger: { type: "user_input", content: "step 1" } });
+      await runtime.run({ trigger: { type: "user_input", content: "step 2" } });
+      const published = await runtime.publishEvent({
+        signal: {
+          id: `evt_ro_notice_${tc.expectedFinalMode}`,
+          sessionId: session.id,
+          gameId: "test",
+          source: "execution",
+          category: "execution",
+          type: "execution_completed",
+          urgency: "high",
+          summary: "Execution exec_ro_notice completed: read-only probe finished.",
+          timestamp: 1_000,
+          payload: { executionId: "exec_ro_notice" },
+        },
+      });
+      assert.equal(published.wakeup?.started, true, tc.label);
+      await waitFor(
+        async () => (await readSessionRecords(harness.storage, session.id)).runs.length >= 3 &&
+          (await readSessionRecords(harness.storage, session.id)).runs[2]?.status === "completed",
+        "execution_completed wakeup run"
+      );
+      await runtime.run({ trigger: { type: "user_input", content: "step 4" } });
+      await runtime.run({ trigger: { type: "user_input", content: "step 5" } });
+
+      const { runs } = await readSessionRecords(harness.storage, session.id);
+      assert.equal(runs.at(-1)?.reasoningMode, tc.expectedFinalMode, tc.label);
+      await runtime.closeSession(session.id);
+    });
+  }
+});

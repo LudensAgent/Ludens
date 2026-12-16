@@ -83,8 +83,10 @@ import type {
 } from "@ludensagent/cognitive-resources/world";
 import type {
   FixedBaseExecution,
+  FixedExecutionDescription,
   TrustedResolveEnvironment,
 } from "@ludensagent/capabilities/resolution";
+import type { ReasoningMode } from "@ludensagent/core/session";
 import type { ResourceScope } from "@ludensagent/cognitive-resources/contracts";
 import type {
   ContextPromptSource,
@@ -502,7 +504,9 @@ export interface CreateSessionRuntimeInput {
    * Model Call of a P5 event-wakeup Run so event-driven gameplay receives the
    * same signals as Driver-scheduled Runs.
    */
-  readonly drainWakeupSignals?: () => readonly ContextSignal[];
+  readonly drainWakeupSignals?: (
+    reasoningMode?: ReasoningMode
+  ) => readonly ContextSignal[];
   /**
    * Optional async hook run after a P5 wakeup Run finishes so passive learning
    * signals are flushed before the next event-driven wakeup Run begins.
@@ -960,6 +964,65 @@ function mergePeerChatSignal(
 }
 
 const PARTIAL_PROGRESS_DISPLACEMENT_M = 16;
+const MAX_SEQUENCE_SIGNATURE_STEPS = 4;
+
+/**
+ * Derives a stable, argument-independent Skill identifier for repetition
+ * tracking, affect streaks, and handoff summaries. For one-shot
+ * `ludens.sequence` plans (whose `root.skillId` is a per-argument hash
+ * `seq-<hex>`), summarizes the ordered step `skillId`s instead so repeated
+ * invocations of the same step pattern collapse under one key.
+ */
+export function sequenceStepSignature(
+  description: FixedExecutionDescription
+): string {
+  if (description.root.namespace !== "ludens.sequence") {
+    return description.root.skillId;
+  }
+  const stepIds: string[] = [];
+  const rootNode = description.nodes.find(
+    (node) =>
+      node.kind === "derived" &&
+      node.ref.namespace === "ludens.sequence" &&
+      node.ref.skillId === description.root.skillId
+  );
+  if (rootNode?.kind === "derived" && "ir" in rootNode.derived) {
+    const collect = (irNode: typeof rootNode.derived.ir.root): void => {
+      switch (irNode.type) {
+        case "call":
+          stepIds.push(irNode.target.skillId);
+          return;
+        case "sequence":
+          for (const step of irNode.steps) collect(step);
+          return;
+        case "if":
+          collect(irNode.then);
+          if (irNode.else !== undefined) collect(irNode.else);
+          if (irNode.unknown !== undefined) collect(irNode.unknown);
+          return;
+        case "foreach":
+        case "repeat":
+          collect(irNode.body);
+          return;
+      }
+    };
+    collect(rootNode.derived.ir.root);
+  }
+  if (stepIds.length === 0) {
+    for (const node of description.nodes) {
+      if (node.ref.namespace !== "ludens.sequence") {
+        stepIds.push(node.ref.skillId);
+      }
+    }
+  }
+  if (stepIds.length === 0) {
+    return description.root.skillId;
+  }
+  const head = stepIds.slice(0, MAX_SEQUENCE_SIGNATURE_STEPS).join("+");
+  return stepIds.length > MAX_SEQUENCE_SIGNATURE_STEPS
+    ? `seq(${head},+${stepIds.length - MAX_SEQUENCE_SIGNATURE_STEPS})`
+    : `seq(${head})`;
+}
 
 export interface ExecutionRepetitionSample {
   readonly skillId: string;
@@ -1881,6 +1944,9 @@ export async function createSessionRuntime(
     };
   }
   const activeExecMeta = new Map<string, ActiveExecutionMeta>();
+  // Bounded history of read-only execution IDs consulted by core's consecutive
+  // failure counter so read-only probes never mask a mutating failure streak.
+  const readOnlyExecutionIds = new Set<string>();
   // The L4 observer consumes repetition metadata independently of P6 completion delivery.
   const trialRoots = new Map<string, SkillRef>();
   let runningSkill: { executionId: string; skillLabel: string } | undefined;
@@ -2546,7 +2612,7 @@ export async function createSessionRuntime(
   const PLAN_CHURN_FAILURE_WINDOW_MS = 60_000;
   const FOCUS_DRIFT_TTL_MS = 300_000;
   const READ_ONLY_PROBE_SKILL_PATTERN =
-    /(?:^|[._-])(?:status|observe|inspect(?:[._-]box)?|query|list|read|find|facts|look)$/i;
+    /(?:^|[._-])(?:status|observe|inspect(?:[._-]box)?|query|list|read|find(?:[._-]item)?|facts|look)$/i;
   const isReadOnlyProbeSkillId = (skillId: string): boolean =>
     READ_ONLY_PROBE_SKILL_PATTERN.test(skillId);
   const IDLE_WAKEUP_WINDOW_MS = 15 * 60_000;
@@ -3128,6 +3194,13 @@ export async function createSessionRuntime(
       executionId,
       startPosition === undefined ? meta : { ...meta, startPosition }
     );
+    if (meta.readOnlyOnly === true || isReadOnlyProbeSkillId(meta.skillId)) {
+      if (readOnlyExecutionIds.size >= MAX_TRACKED_EXECUTIONS) {
+        const oldest = readOnlyExecutionIds.values().next().value;
+        if (oldest !== undefined) readOnlyExecutionIds.delete(oldest);
+      }
+      readOnlyExecutionIds.add(executionId);
+    }
     if (!meta.standingOrder && activeRunTrace !== undefined) {
       if (activeRunTrace.actions.length >= 8) {
         activeRunTrace.actions.shift();
@@ -3183,7 +3256,7 @@ export async function createSessionRuntime(
     const meta = activeExecMeta.get(executionId);
     if (meta === undefined) return;
     activeExecMeta.delete(executionId);
-    const { includesChatSend, originRunId, standingOrder, startPosition, ...sampleMeta } = meta;
+    const { includesChatSend, readOnlyOnly, originRunId, standingOrder, startPosition, ...sampleMeta } = meta;
     const position = lastActorPosition;
     const displacementM =
       startPosition !== undefined &&
@@ -3216,7 +3289,7 @@ export async function createSessionRuntime(
       });
       spatialDwellTracker.record({
         ...sample, status, position, spaceId: position.spaceId, insideActiveBlueprint,
-        readOnly: isReadOnlyProbeSkillId(meta.skillId),
+        readOnly: readOnlyOnly === true || isReadOnlyProbeSkillId(meta.skillId),
       });
     }
     if (
@@ -3353,10 +3426,15 @@ export async function createSessionRuntime(
         material?.description.nodes.some((node) =>
           isChatSendSkillId(node.ref.skillId)
         ) === true;
+      const effectiveNodes =
+        material === null
+          ? []
+          : material.description.nodes.filter(
+              (node) => node.ref.namespace !== "ludens.sequence"
+            );
       const readOnlyOnly =
-        material !== null &&
-        material.description.nodes.length > 0 &&
-        material.description.nodes.every((node) =>
+        effectiveNodes.length > 0 &&
+        effectiveNodes.every((node) =>
           isReadOnlyProbeSkillId(node.ref.skillId)
         );
       const originRunId = material?.origin?.runId;
@@ -3364,7 +3442,7 @@ export async function createSessionRuntime(
         material === null
           ? undefined
           : {
-              skillId: material.description.root.skillId,
+              skillId: sequenceStepSignature(material.description),
               ...(targetKey === undefined ? {} : { targetKey }),
               ...(includesChatSend ? { includesChatSend: true } : {}),
               ...(readOnlyOnly ? { readOnlyOnly: true } : {}),
@@ -3380,12 +3458,14 @@ export async function createSessionRuntime(
         reply = await rawExecutionPort.start(request, signal);
       } catch (error) {
         activeExecMeta.delete(request.executionId);
+        readOnlyExecutionIds.delete(request.executionId);
         trialRoots.delete(request.executionId);
         discardRunActionSample(request.executionId);
         throw error;
       }
       if (reply.kind === "rejected") {
         activeExecMeta.delete(request.executionId);
+        readOnlyExecutionIds.delete(request.executionId);
         trialRoots.delete(request.executionId);
         discardRunActionSample(request.executionId);
         if (
@@ -4087,9 +4167,12 @@ export async function createSessionRuntime(
         if (material === null || material.sessionId !== sessionId) {
           return;
         }
+        const materialEffectiveNodes = material.description.nodes.filter(
+          (node) => node.ref.namespace !== "ludens.sequence"
+        );
         const materialReadOnlyOnly =
-          material.description.nodes.length > 0 &&
-          material.description.nodes.every((node) =>
+          materialEffectiveNodes.length > 0 &&
+          materialEffectiveNodes.every((node) =>
             isReadOnlyProbeSkillId(node.ref.skillId)
           );
         const completedMutatingSkill =
@@ -4151,7 +4234,7 @@ export async function createSessionRuntime(
     profiles: input.profiles,
     // Repetition and spatial dwell observations are available in the runtime context tail.
     runObservations: {
-      read: ({ sessionId }): readonly ContextSignal[] => {
+      read: ({ sessionId, reasoningMode }): readonly ContextSignal[] => {
         const ready = input.host.readHealth().state === "ready";
         if (ready) {
           void cognition.patrolCompletedBlueprints({ anchors: readNearbyPatrolAnchors(sessionId) }).catch(() => undefined);
@@ -4569,7 +4652,8 @@ export async function createSessionRuntime(
           }
         }
         if (activeWakeupSignals !== undefined) {
-          activeWakeupSignals.drained ??= input.drainWakeupSignals?.() ?? [];
+          activeWakeupSignals.drained ??=
+            input.drainWakeupSignals?.(reasoningMode) ?? [];
           for (const signal of activeWakeupSignals.drained) {
             out.push(signal);
           }
@@ -5014,62 +5098,62 @@ export async function createSessionRuntime(
         },
       };
     })(),
-    ...(input.reasoning === undefined
-      ? {}
-      : {
-          reasoning:
-            input.reasoning.modeDefaults === undefined
-              ? input.reasoning
-              : {
-                  ...input.reasoning,
-                  modeDefaults: (trigger) => {
-                    const baseDefault = input.reasoning!.modeDefaults!(trigger);
-                    const idleWindow = readWindowIdleWait(clock());
-                    if (
-                      hasScheduleWakeupTool &&
-                      trigger.type === "scheduled" &&
-                      trigger.reason === "agent_wakeup" &&
-                      baseDefault?.mode === "fast" &&
-                      shouldEscalateIdleWakeup(idleWindow.seconds, idleWindow.count)
-                    ) {
-                      return {
-                        mode: "deliberate",
-                        reason: "runtime escalation: repeated idle wakeup review",
-                        source: "runtime",
-                      };
-                    }
-                    if (
-                      (trigger.type === "execution_completed" ||
-                        trigger.type === "execution_failed" ||
-                        trigger.type === "game_event") &&
-                      baseDefault?.mode === "fast"
-                    ) {
-                      const now = clock();
-                      const cooldownClear =
-                        lastPlanChurnEscalationAt === undefined ||
-                        now - lastPlanChurnEscalationAt >= PLAN_CHURN_ESCALATION_COOLDOWN_MS;
-                      const activeDrift =
-                        pendingFocusDrift !== undefined &&
-                        now - pendingFocusDrift.at <= FOCUS_DRIFT_TTL_MS;
-                      const churnAfterFailure =
-                        cachedUnfinishedRevisions >= PLAN_CHURN_REVISIONS_THRESHOLD &&
-                        recentExecutionFailureAt !== undefined &&
-                        now - recentExecutionFailureAt <= PLAN_CHURN_FAILURE_WINDOW_MS;
-                      if (cooldownClear && (activeDrift || churnAfterFailure)) {
-                        lastPlanChurnEscalationAt = now;
-                        return {
-                          mode: "deliberate",
-                          reason: activeDrift
-                            ? "runtime escalation: action targeted blocked checklist item"
-                            : "runtime escalation: high plan churn after failure",
-                          source: "runtime",
-                        };
-                      }
-                    }
-                    return baseDefault;
-                  },
-                },
-        }),
+    reasoning: {
+      ...(input.reasoning ?? {}),
+      isReadOnlyExecution: (executionId: string): boolean =>
+        readOnlyExecutionIds.has(executionId) ||
+        input.reasoning?.isReadOnlyExecution?.(executionId) === true,
+      ...(input.reasoning?.modeDefaults === undefined
+        ? {}
+        : {
+            modeDefaults: (trigger) => {
+              const baseDefault = input.reasoning!.modeDefaults!(trigger);
+              const idleWindow = readWindowIdleWait(clock());
+              if (
+                hasScheduleWakeupTool &&
+                trigger.type === "scheduled" &&
+                trigger.reason === "agent_wakeup" &&
+                baseDefault?.mode === "fast" &&
+                shouldEscalateIdleWakeup(idleWindow.seconds, idleWindow.count)
+              ) {
+                return {
+                  mode: "deliberate",
+                  reason: "runtime escalation: repeated idle wakeup review",
+                  source: "runtime",
+                };
+              }
+              if (
+                (trigger.type === "execution_completed" ||
+                  trigger.type === "execution_failed" ||
+                  trigger.type === "game_event") &&
+                baseDefault?.mode === "fast"
+              ) {
+                const now = clock();
+                const cooldownClear =
+                  lastPlanChurnEscalationAt === undefined ||
+                  now - lastPlanChurnEscalationAt >= PLAN_CHURN_ESCALATION_COOLDOWN_MS;
+                const activeDrift =
+                  pendingFocusDrift !== undefined &&
+                  now - pendingFocusDrift.at <= FOCUS_DRIFT_TTL_MS;
+                const churnAfterFailure =
+                  cachedUnfinishedRevisions >= PLAN_CHURN_REVISIONS_THRESHOLD &&
+                  recentExecutionFailureAt !== undefined &&
+                  now - recentExecutionFailureAt <= PLAN_CHURN_FAILURE_WINDOW_MS;
+                if (cooldownClear && (activeDrift || churnAfterFailure)) {
+                  lastPlanChurnEscalationAt = now;
+                  return {
+                    mode: "deliberate",
+                    reason: activeDrift
+                      ? "runtime escalation: action targeted blocked checklist item"
+                      : "runtime escalation: high plan churn after failure",
+                    source: "runtime",
+                  };
+                }
+              }
+              return baseDefault;
+            },
+          }),
+    },
     ...(input.lease === undefined ? {} : { lease: input.lease }),
     observability: { hooks: observer.hooks },
     clock,
@@ -5249,10 +5333,12 @@ export async function createSessionRuntime(
         grantAuthority,
       }).catch(error => {
         activeExecMeta.delete(executionId);
+        readOnlyExecutionIds.delete(executionId);
         throw error;
       });
       if (outcome.kind === "rejected") {
         activeExecMeta.delete(executionId);
+        readOnlyExecutionIds.delete(executionId);
         if (
           input.skillMetrics !== undefined &&
           markMetricExecutionRecorded(executionId)
@@ -5518,12 +5604,14 @@ export async function createSessionRuntime(
         });
       } catch (error) {
         activeExecMeta.delete(executionId);
+        readOnlyExecutionIds.delete(executionId);
         discardRunActionSample(executionId);
         queuedExecSource.delete(executionId);
         throw error;
       }
       if (outcome.kind === "rejected") {
         activeExecMeta.delete(executionId);
+        readOnlyExecutionIds.delete(executionId);
         discardRunActionSample(executionId);
         queuedExecSource.delete(executionId);
         if (
@@ -5771,6 +5859,7 @@ export async function createSessionRuntime(
           standingOrderListeners.clear();
           queuedResultListeners.clear();
           activeExecMeta.clear();
+          readOnlyExecutionIds.clear();
           trialRoots.clear();
           if (pendingMetricReads.size > 0) {
             await Promise.allSettled([...pendingMetricReads.values()]);
@@ -5791,6 +5880,7 @@ export async function createSessionRuntime(
     stopObservations?.();
     stopExecution?.();
     activeExecMeta.clear();
+    readOnlyExecutionIds.clear();
     trialRoots.clear();
     if (runtime !== undefined) {
       await runtime.shutdown().catch(() => undefined);

@@ -29,6 +29,7 @@ import {
   formatCompactInputParams,
   hasActiveSpatialBlueprintWork,
   normalizeRunObservationIds,
+  sequenceStepSignature,
   type CreateSessionRuntimeInput,
   type SessionObserverEvent,
   type SpatialDwellSample,
@@ -6241,7 +6242,7 @@ describe("createSessionRuntime", () => {
           fast: {
             ...input.profiles.fast,
             maxModelCalls: 8,
-            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 32_000, maxOutputTokens: 2_048 } },
+            context: { ...input.profiles.fast.context, budget: { maxInputTokens: 64_000, maxOutputTokens: 2_048 } },
           },
           // The scripted retry runs can enter deliberate mode after repeated failures.
           deliberate: { ...input.profiles.deliberate, maxModelCalls: 8 },
@@ -6286,7 +6287,7 @@ describe("createSessionRuntime", () => {
           /session\.last-run-handoff/,
           "Step 2 of the same Run must not re-send the handoff seen on Step 1"
         );
-        assert.match(handoff, /trigger=user_input; outcome=completed; skillActions=seq-[a-f0-9]{8}->failed:blocked, grid\.move_step@east->failed:blocked x2; note="East route blocked\."/, `${handoff.length} chars: ${handoff}`);
+        assert.match(handoff, /trigger=user_input; outcome=completed; skillActions=seq\(grid\.move_step\)->failed:blocked, grid\.move_step@east->failed:blocked x2; note="East route blocked\."/, `${handoff.length} chars: ${handoff}`);
 
         failureCode = "route_geometry_invalid_at_selected_point";
         for (const reason of ["survey", "resurvey"]) {
@@ -7892,6 +7893,285 @@ describe("createSessionRuntime", () => {
         assert.doesNotMatch(perimeterLine, /apron_batch/);
       } finally {
         unsubscribe();
+        await handle.close();
+      }
+    });
+  });
+
+  it("sequenceStepSignature derives stable argument-independent signatures and ignores ludens.sequence root for readOnlyOnly", async () => {
+    const makeRef = (skillId: string, namespace = "gridworld"): SkillRef => ({
+      namespace,
+      skillId,
+      version: "1.0.0",
+      contentHash: `sha256:${skillId}`,
+    });
+    const makeSequenceDescription = (
+      planId: string,
+      irRoot: unknown,
+      extraNodes: readonly SkillRef[] = []
+    ) => ({
+      root: { namespace: "ludens.sequence", skillId: planId, version: "1", contentHash: `sha256:${planId}` },
+      nodes: [
+        ...(irRoot === null
+          ? []
+          : [
+              {
+                ref: { namespace: "ludens.sequence", skillId: planId, version: "1", contentHash: `sha256:${planId}` },
+                kind: "derived" as const,
+                derived: { ir: { format: "ludens.skill-ir", schemaVersion: 1, root: irRoot, outputs: {} } },
+              },
+            ]),
+        ...extraNodes.map((ref) => ({ ref, kind: "base" as const })),
+      ],
+    });
+
+    const cases = [
+      {
+        label: "non-sequence root returns raw skillId",
+        description: { root: makeRef("block.mine"), nodes: [] },
+        expected: "block.mine",
+      },
+      {
+        label: "2-step sequence collapses different plan hashes into identical signature",
+        description: makeSequenceDescription("seq-aaaa", {
+          type: "sequence",
+          steps: [
+            { type: "call", callId: "s1", target: makeRef("item.hold"), inputs: {} },
+            { type: "call", callId: "s2", target: makeRef("world.inspect_box"), inputs: {} },
+          ],
+        }),
+        expected: "seq(item.hold+world.inspect_box)",
+      },
+      {
+        label: "5-step sequence caps at 4 steps with +1 suffix",
+        description: makeSequenceDescription("seq-bbbb", {
+          type: "sequence",
+          steps: ["a", "b", "c", "d", "e"].map((id, i) => ({
+            type: "call",
+            callId: `s${i}`,
+            target: makeRef(id),
+            inputs: {},
+          })),
+        }),
+        expected: "seq(a+b+c+d,+1)",
+      },
+      {
+        label: "nested if/foreach/repeat IR walks call targets",
+        description: makeSequenceDescription("seq-nested", {
+          type: "if",
+          condition: { op: "exists", value: { type: "literal", value: true } },
+          then: { type: "repeat", maxIterations: 2, body: { type: "call", callId: "r", target: makeRef("step.one"), inputs: {} } },
+          else: { type: "foreach", over: { type: "array", items: [] }, itemAs: "x", maxItems: 1, body: { type: "call", callId: "f", target: makeRef("step.two"), inputs: {} } },
+          unknown: { type: "call", callId: "u", target: makeRef("step.three"), inputs: {} },
+        }),
+        expected: "seq(step.one+step.two+step.three)",
+      },
+      {
+        label: "sequence without derived IR falls back to non-sequence nodes",
+        description: makeSequenceDescription("seq-nodes-fallback", null, [makeRef("item.find_item"), makeRef("world.inspect_box")]),
+        expected: "seq(item.find_item+world.inspect_box)",
+      },
+      {
+        label: "sequence with no step nodes falls back to root skillId",
+        description: makeSequenceDescription("seq-empty-fallback", null, []),
+        expected: "seq-empty-fallback",
+      },
+    ];
+    for (const tc of cases) {
+      assert.equal(sequenceStepSignature(tc.description as never), tc.expected, tc.label);
+    }
+
+    await withRuntime(async (input) => {
+      const moveSkill = await registerMoveStep(input.stores);
+      const base = GRIDWORLD_BASE_SKILLS[0];
+      const baseDef = gridworldBaseDefinitionFor(base.skillId);
+      const register = async (skillId: string) =>
+        (
+          await input.stores.registry.registerBase(
+            {
+              definition: { ...baseDef, skillId },
+              providerRegistrationRevision: "r1",
+              contract: baseDef.execution.contract,
+              implementation: {
+                bindingKey: base.bindingKey,
+                implementationId: base.implementationId,
+                implementationVersion: base.implementationVersion,
+              },
+              mutationId: `m-${skillId}-seq-test`,
+              expectedRevision: 0,
+            },
+            {
+              actorId: "installer",
+              source: "test",
+              providerId: "gridworld-package",
+              permissions: ["registry.read", "registry.base.register"],
+              readableNamespaces: ["gridworld"],
+            }
+          )
+        ).ref;
+      const findItemSkill = await register("item.find_item");
+      const inspectBoxSkill = await register("world.inspect_box");
+
+      const outcomes: Array<{ skillId: string; status: string }> = [];
+      const drainedModes: Array<string | undefined> = [];
+      let callCount = 0;
+      const handle = await createSessionRuntime({
+        ...input,
+        profiles: {
+          ...input.profiles,
+          fast: {
+            ...input.profiles.fast,
+            maxModelCalls: 8,
+            context: {
+              ...input.profiles.fast.context,
+              budget: { ...input.profiles.fast.context.budget, maxInputTokens: 64_000 },
+            },
+          },
+          deliberate: { ...input.profiles.deliberate, maxModelCalls: 8 },
+        },
+        shortActionWaitMs: 500,
+        stores: {
+          ...input.stores,
+          l4: {
+            ...input.stores.l4,
+            async start(request) {
+              return {
+                kind: "accepted",
+                executionId: request.executionId,
+                status: "completed",
+                summary: "step sequence completed",
+                revision: 1,
+              };
+            },
+          },
+        },
+        drainWakeupSignals: (mode) => {
+          drainedModes.push(mode);
+          return [];
+        },
+        onExecutionOutcome: (outcome) => outcomes.push({ skillId: outcome.skillId, status: outcome.status }),
+        model: {
+          id: "fake",
+          async generate(request) {
+            callCount += 1;
+            if (callCount === 1) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "seq-mut-1",
+                    name: "skill__sequence",
+                    arguments: {
+                      steps: [
+                        { id: "s1", skill: moveSkill, inputs: { target: "north" } },
+                        { id: "s2", skill: inspectBoxSkill, inputs: { target: "north" } },
+                      ],
+                    },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            if (callCount === 2) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "seq-mut-2",
+                    name: "skill__sequence",
+                    arguments: {
+                      steps: [
+                        { id: "s1", skill: moveSkill, inputs: { target: "south" } },
+                        { id: "s2", skill: inspectBoxSkill, inputs: { target: "south" } },
+                      ],
+                    },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            if (callCount === 3) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "seq-ro-1",
+                    name: "skill__sequence",
+                    arguments: {
+                      steps: [
+                        { id: "s1", skill: findItemSkill, inputs: { target: "east" } },
+                        { id: "s2", skill: inspectBoxSkill, inputs: { target: "east" } },
+                      ],
+                    },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            return { finishReason: "stop", content: "done", metadata: { providerId: "fake", model: request.model } };
+          },
+        },
+      });
+      try {
+        await handle.runtime.run({ trigger: { type: "user_input", content: "run sequences" } });
+        assert.deepEqual(
+          outcomes.map((o) => o.skillId),
+          [
+            "seq(grid.move_step+world.inspect_box)",
+            "seq(grid.move_step+world.inspect_box)",
+            "seq(item.find_item+world.inspect_box)",
+          ],
+          "repeated sequences with different inputs collapse under one step signature"
+        );
+
+        // Verify P5 wakeup signal drain forwards the resolved reasoningMode (fast vs deliberate).
+        const wakeupEvents = new EventEmitter();
+        const stopWakeupSub = handle.observer.subscribe((event) => {
+          if (event.kind === "wakeup_run_finished") wakeupEvents.emit("done");
+        });
+        try {
+          const fastDone = once(wakeupEvents, "done", { signal: AbortSignal.timeout(5_000) });
+          await handle.runtime.publishEvent({
+            signal: {
+              id: "evt-seq-fast-mode",
+              sessionId: handle.sessionId,
+              gameId: "gridworld",
+              source: "gridworld-events",
+              category: "world",
+              type: "world.tick",
+              urgency: "high",
+              handlingHint: "fast_wakeup",
+              summary: "fast wakeup",
+              timestamp: 2_000,
+              payload: {},
+            },
+          });
+          await fastDone;
+          assert.equal(drainedModes.at(-1), "fast");
+
+          await handle.runtime.setNextRunMode(handle.sessionId, "deliberate", "test");
+          const deliberateDone = once(wakeupEvents, "done", { signal: AbortSignal.timeout(5_000) });
+          await handle.runtime.publishEvent({
+            signal: {
+              id: "evt-seq-delib-mode",
+              sessionId: handle.sessionId,
+              gameId: "gridworld",
+              source: "gridworld-events",
+              category: "world",
+              type: "world.tick",
+              urgency: "high",
+              handlingHint: "fast_wakeup",
+              summary: "deliberate wakeup",
+              timestamp: 3_000,
+              payload: {},
+            },
+          });
+          await deliberateDone;
+          assert.equal(drainedModes.at(-1), "deliberate");
+        } finally {
+          stopWakeupSub();
+        }
+      } finally {
         await handle.close();
       }
     });

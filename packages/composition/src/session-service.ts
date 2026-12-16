@@ -217,7 +217,7 @@ import {
   isMindRuntimeError,
   type MindRuntimeRunInput,
 } from "@ludensagent/core/runtime";
-import type { MindTrigger } from "@ludensagent/core/session";
+import type { MindTrigger, ReasoningMode } from "@ludensagent/core/session";
 import {
   createDefaultModePolicy,
   type DefaultModePolicyOptions,
@@ -352,7 +352,7 @@ export interface SessionDriverPort {
   readonly sessionId: SessionId;
   readonly runtime: SessionRuntimeHandle["runtime"];
   readonly observer: SessionObserver;
-  drainSignals(): readonly ContextSignal[];
+  drainSignals(options?: { readonly reasoningMode?: ReasoningMode }): readonly ContextSignal[];
 }
 
 /**
@@ -417,7 +417,10 @@ export interface SessionService {
     options?: { readonly preserveCoreSession?: boolean }
   ): Promise<SessionStateRecord>;
   /** Facts collected while paused/offline; the next Run consumes them. */
-  drainSignals(sessionKey: string): readonly ContextSignal[];
+  drainSignals(
+    sessionKey: string,
+    options?: { readonly reasoningMode?: ReasoningMode }
+  ): readonly ContextSignal[];
   /**
    * First-Run input for the Driver. Returns null once the operator brief was
    * delivered, including after a process restart.
@@ -761,9 +764,9 @@ export interface LearningAwareModePolicyOptions extends DefaultModePolicyOptions
 }
 
 /**
- * Non-urgent completion triggers are routine wakeups that follow a finished
- * execution. Urgent game events, failures, operator input, and explicit
- * scheduled reasons keep their own fact-driven mode suggestion.
+ * Non-urgent completion triggers are routine wakeups that follow a finished or
+ * failed execution. Urgent game events, operator input, and explicit scheduled
+ * reasons keep their own fact-driven mode suggestion.
  */
 function isNonUrgentCompletionTrigger(
   trigger: MindTrigger | undefined
@@ -771,9 +774,13 @@ function isNonUrgentCompletionTrigger(
   if (trigger === undefined) return false;
   switch (trigger.type) {
     case "execution_completed":
+    case "execution_failed":
       return true;
     case "game_event":
-      return trigger.event === "execution_completed";
+      return (
+        trigger.event === "execution_completed" ||
+        trigger.event === "execution_failed"
+      );
     case "scheduled":
       return (
         trigger.reason === "continuation_result" && trigger.mode === undefined
@@ -843,6 +850,7 @@ export function createLearningAwareModePolicy(
       if (
         decision.mode === "fast" &&
         input.suggestedMode !== undefined &&
+        policyOptions?.isEmergencyActive?.() !== true &&
         policyOptions?.consumeEscalation !== undefined &&
         isNonUrgentCompletionTrigger(input.trigger) &&
         policyOptions.consumeEscalation()
@@ -3474,7 +3482,11 @@ export function createSessionService(
           CONTEXT_STATE_TOOL_NAMES.agenda,
           LEARNING_OPPORTUNITY_TOOL_NAMES.opportunities,
         ],
-        drainWakeupSignals: () => service.drainSignals(record.sessionKey),
+        drainWakeupSignals: (reasoningMode) =>
+          service.drainSignals(
+            record.sessionKey,
+            reasoningMode === undefined ? undefined : { reasoningMode }
+          ),
         onWakeupRunCompleted: async () => {
           await service.flushLearning?.(record.sessionKey);
         },
@@ -5324,10 +5336,24 @@ export function createSessionService(
       });
     },
 
-    drainSignals(sessionKey) {
+    drainSignals(sessionKey, drainOptions) {
       const session = live.get(sessionKey);
       if (session === undefined) {
         return [];
+      }
+      if (drainOptions?.reasoningMode === "fast") {
+        const deliverable: ContextSignal[] = [];
+        const retained: ContextSignal[] = [];
+        for (const signal of session.signals) {
+          if (signal.source === "stage_review") {
+            retained.push(signal);
+          } else {
+            deliverable.push(signal);
+          }
+        }
+        session.signals.length = 0;
+        session.signals.push(...retained);
+        return deliverable;
       }
       const signals = [...session.signals];
       session.signals.length = 0;
@@ -5872,7 +5898,7 @@ export function createSessionService(
         sessionId: session.handle.sessionId,
         runtime: session.handle.runtime,
         observer: session.handle.observer,
-        drainSignals: () => service.drainSignals(sessionKey),
+        drainSignals: (drainOptions) => service.drainSignals(sessionKey, drainOptions),
       };
     },
 
@@ -5982,7 +6008,10 @@ export function createSessionService(
             }).catch(() => undefined);
           }
           if (session.affectController) {
-            session.stageReviewEscalation.pending = false;
+            // Preserve escalation until a non-fast turn actually drains the stage_review signal.
+            session.stageReviewEscalation.pending = session.signals.some(
+              (signal) => signal.source === "stage_review"
+            );
             const [openAgendas, suspendedStages, wakeup] = await Promise.all([
               session.agendaStore.listOpen(6),
               resolveSuspendedStages(session.workspaceStore, sid),
@@ -6020,7 +6049,14 @@ export function createSessionService(
                 session.affectController.consumeEscalation();
                 await session.flushVisitedSectors({ force: true });
               } else {
-                session.signals.push(review);
+                const existingStageReviewIdx = session.signals.findIndex(
+                  (signal) => signal.source === "stage_review"
+                );
+                if (existingStageReviewIdx >= 0) {
+                  session.signals[existingStageReviewIdx] = review;
+                } else {
+                  session.signals.push(review);
+                }
                 session.stageReviewEscalation.pending = true;
               }
             }
