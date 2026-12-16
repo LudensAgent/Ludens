@@ -43,7 +43,7 @@ export interface WorkerSqliteWorldModelProviderOptions
  * Inputs and options sent to the worker must be structured-cloneable.
  * A custom clock runs on the caller thread when queried by the worker.
  * Cancellation can roll back a write until SQLite begins its commit.
- * By default, file-backed workers retain 20,000 changes and 5,000 revisions
+ * By default, file-backed workers retain 3,000 changes and 3,000 revisions
  * per partition and prune every 200 successful ingests, with up to 256 pages
  * vacuumed per pass. Explicit `retention: undefined` disables maintenance.
  * Close drains all submitted calls and waits for the worker to exit.
