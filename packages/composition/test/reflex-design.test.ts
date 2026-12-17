@@ -1906,4 +1906,82 @@ describe("reflex__design IR compiler subagent", () => {
       }
     });
   });
+
+  it("appends the concise 3-line thinking protocol to the user brief unless reasoning is explicitly disabled", async () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly reasoning: ModelRequest["reasoning"] | undefined;
+      readonly expectProtocol: boolean;
+    }> = [
+      { label: "reasoning omitted", reasoning: undefined, expectProtocol: true },
+      { label: "reasoning enabled", reasoning: { enabled: true }, expectProtocol: true },
+      { label: "reasoning disabled", reasoning: { enabled: false }, expectProtocol: false },
+    ];
+
+    for (const tc of cases) {
+      await withTempDir(async (dataDir) => {
+        const store = createReflexStore({ dataDir });
+        const captured: ModelRequest[] = [];
+        const completed: ReflexDesignJobRecord[] = [];
+        const subagent = createReflexDesignSubagent({
+          sessionKey: `sess-tp-${tc.label}`,
+          store,
+          model: {
+            id: "tp-fake",
+            async generate(request) {
+              captured.push(request);
+              return {
+                finishReason: "stop",
+                content: JSON.stringify({
+                  status: "ok",
+                  summary: "Guard on approach",
+                  orders: [
+                    {
+                      eventType: "entity.approached",
+                      conditions: [{ field: "payload.entityType", op: "eq", value: "hostile" }],
+                      program: {
+                        type: "call",
+                        id: "guard",
+                        skill: "combat.guard",
+                        inputs: { durationMs: 1_500 },
+                      },
+                    },
+                  ],
+                }),
+                metadata: { providerId: "fake", model: request.model },
+              };
+            },
+          },
+          modelName: "test-model",
+          domain: TEST_DOMAIN,
+          listSkillContracts: () => TEST_SKILLS,
+          ...(tc.reasoning === undefined ? {} : { reasoning: tc.reasoning }),
+          onJobCompleted: (job) => completed.push(job),
+        });
+        try {
+          const res = await subagent.tool.handler(
+            { intent: "Guard when hostile approaches" },
+            toolContext(`sess-tp-${tc.label}`),
+          );
+          assert.equal(res.status, "completed", tc.label);
+          const job = await waitForCompletion(completed, 1);
+          assert.equal(job.status, "completed", `${tc.label}: ${job.errorMessage ?? ""}`);
+          const userBrief = String(captured[0]?.messages.find((m) => m.role === "user")?.content ?? "");
+          const systemPrompt = String(captured[0]?.messages.find((m) => m.role === "system")?.content ?? "");
+          assert.doesNotMatch(systemPrompt, /Thinking protocol \(<=90 words/, `${tc.label}: keep static system prefix stable`);
+          if (tc.expectProtocol) {
+            assert.match(userBrief, /Thinking protocol \(<=90 words, single pass, fill 3 lines then emit JSON\):/, tc.label);
+            assert.match(userBrief, /- Prereqs & Reuse:/, tc.label);
+            assert.match(userBrief, /- Plan:/, tc.label);
+            assert.match(userBrief, /- Emit:/, tc.label);
+            assert.doesNotMatch(userBrief, /\b(wait|actually)\b/i, `${tc.label}: avoid pink-elephant trigger words`);
+          } else {
+            assert.doesNotMatch(userBrief, /Thinking protocol \(<=90 words/, tc.label);
+          }
+        } finally {
+          await subagent.dispose();
+        }
+      });
+    }
+  });
 });

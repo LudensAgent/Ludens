@@ -1349,6 +1349,13 @@ function buildStaticSystemPrompt(
   ].join("\n");
 }
 
+const DEFAULT_REFLEX_THINKING_PROTOCOL = [
+  "Thinking protocol (<=90 words, single pass, fill 3 lines then emit JSON):",
+  "- Prereqs & Reuse: <missing prerequisites/capability? any reusable order matches?>",
+  "- Plan: <eventType(s) + key filters + exact Skill input fields (skip redundant schema recap)>",
+  "- Emit: <output the single valid JSON immediately without pre-drafting JSON inside thinking>",
+].join("\n");
+
 function buildDynamicUserBrief(input: {
   readonly intent: string;
   readonly overrides: ReflexDesignOverrides;
@@ -1356,6 +1363,7 @@ function buildDynamicUserBrief(input: {
   readonly reusableOrders: readonly StandingOrder[];
   readonly derivedSkills: readonly ReflexDesignSkillContract[];
   readonly equipmentSummary?: string;
+  readonly includeThinkingProtocol: boolean;
 }): string {
   const overrideParts = [
     input.overrides.expiresInSeconds === undefined
@@ -1420,6 +1428,7 @@ function buildDynamicUserBrief(input: {
     `Currently Active Standing Orders:\n${existingLines.join("\n")}`,
     ...reusableLines,
     ...derivedLines,
+    ...(input.includeThinkingProtocol ? ["", DEFAULT_REFLEX_THINKING_PROTOCOL] : []),
   ].join("\n");
 }
 
@@ -1620,6 +1629,7 @@ export function createReflexDesignSubagent(
         reusableOrders,
         derivedSkills: derivedContracts,
         equipmentSummary,
+        includeThinkingProtocol: reasoning?.enabled !== false,
       });
 
       const messages: MindMessage[] = [
