@@ -2433,6 +2433,8 @@ it("conversationally authors a flat JSON draft in one pass with both contracts a
   assert.match(brief, /readOnly: true/);
   assert.match(brief, /lab\.observe/);
   assert.ok(brief.includes(DEFAULT_AUTHOR_THINKING_GUIDANCE));
+  assert.match(DEFAULT_AUTHOR_THINKING_GUIDANCE, /Thinking protocol \(<=120 words, single pass, fill 4 lines then emit JSON\):/);
+  assert.doesNotMatch(DEFAULT_AUTHOR_THINKING_GUIDANCE, /\b(wait|actually)\b/i);
 });
 
 it("conversationally repairs a failed validation with diagnostics, line-numbered code, and bumped revise version", async (t) => {

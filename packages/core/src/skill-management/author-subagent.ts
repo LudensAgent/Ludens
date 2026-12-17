@@ -267,8 +267,13 @@ const MAX_CATALOG_SUMMARY_LINES = 40;
 const MAX_CONVERSATIONAL_DRAFT_CHARS = 32_000;
 const RECENT_TAIL_WINDOW_MS = 2 * 60_000;
 
-export const DEFAULT_AUTHOR_THINKING_GUIDANCE =
-  "Thinking budget (STRICT): Keep your internal reasoning under ~140 words total (max 4 short bullets: inputs/outputs, step order & api.call contracts, error/hazard handling, limits/verify). Do NOT repeat contract fields already provided, do NOT do line-by-line dry-runs, and do NOT loop on 'Wait/Actually' self-debates. Pick the first clean, valid design and emit the single JSON object immediately.";
+export const DEFAULT_AUTHOR_THINKING_GUIDANCE = [
+  "Thinking protocol (<=120 words, single pass, fill 4 lines then emit JSON):",
+  "- Contract: <inputs/outputs + key caller-optional controls — skip repeating provided schemas>",
+  "- Steps: <step order + exact api.call contracts>",
+  "- Guards: <error/hazard handling + limits/verify>",
+  "- Emit: <pick the first clean, valid design and output the single JSON object immediately without pre-drafting JSON or dry-runs inside thinking>",
+].join("\n");
 export const DEFAULT_AUTHOR_REPAIR_THINKING_GUIDANCE =
   "Thinking budget (STRICT): Keep internal reasoning under ~100 words. Locate ONLY the exact lines/fields causing the reported validation errors, apply the minimal targeted fix without redesigning the rest of the skill, and output the complete repaired JSON object immediately.";
 const AUTHOR_NOTIFICATION_GUIDANCE =
