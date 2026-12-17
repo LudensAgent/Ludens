@@ -5,6 +5,7 @@ import type { SkillDataSchema } from "@ludensagent/capabilities/validation/contr
 import {
   describeDataSchema,
   describeSignature,
+  truncateSignature,
 } from "@ludensagent/capabilities/validation/schema-description";
 
 interface DescriptionCase {
@@ -386,5 +387,56 @@ test("describeSignature renders a compact one-line contract summary", () => {
   ];
   for (const entry of signatureCases) {
     assert.equal(describeSignature(entry.schema), entry.expected, entry.id);
+  }
+});
+
+test("truncateSignature snaps to top-level field boundaries and never splits enums or surrogate pairs", () => {
+  const suffix = " ...(truncated)";
+  const cases: readonly {
+    readonly id: string;
+    readonly text: string;
+    readonly maxChars: number;
+    readonly expected: string;
+  }[] = [
+    {
+      id: "returns text unchanged when within budget",
+      text: "op(a: string, b: number)",
+      maxChars: 40,
+      expected: "op(a: string, b: number)",
+    },
+    {
+      id: "snaps back to top-level comma instead of cutting inside an enum",
+      text: 'op(a: string, b: string {"alpha"|"beta"|"gamma"|"delta"}, c: number)',
+      maxChars: 52,
+      expected: "op(a: string ...(truncated)",
+    },
+    {
+      id: "ignores commas inside nested object braces when finding a top-level boundary",
+      text: "op(target: {x: number, y: number, z: number}, extra: string, more: boolean)",
+      maxChars: 70,
+      expected: "op(target: {x: number, y: number, z: number} ...(truncated)",
+    },
+    {
+      id: "snaps to semicolon boundary before require-one-of clause",
+      text: "retreat(fromEntityId?: string, fromPosition?: {x: number, y: number}; require one of (fromEntityId|fromPosition))",
+      maxChars: 100,
+      expected: "retreat(fromEntityId?: string, fromPosition?: {x: number, y: number} ...(truncated)",
+    },
+    {
+      id: "falls back safely without splitting a UTF-16 surrogate pair when no boundary fits",
+      text: `${"a".repeat(20)}🎯tail_segment_beyond_budget`,
+      maxChars: 36,
+      expected: `${"a".repeat(20)} ...(truncated)`,
+    },
+  ];
+  for (const entry of cases) {
+    const actual = truncateSignature(entry.text, entry.maxChars, suffix);
+    assert.equal(actual, entry.expected, entry.id);
+    assert.ok(actual.length <= entry.maxChars, `${entry.id}: length ${actual.length} > ${entry.maxChars}`);
+    assert.equal(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(actual),
+      false,
+      `${entry.id}: no lone surrogates`,
+    );
   }
 });

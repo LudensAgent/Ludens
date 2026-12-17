@@ -930,16 +930,16 @@ function workspaceWriteReceipt(
     ...(workspace.resumeWorkspaceId === undefined
       ? {}
       : { resumeWorkspaceId: workspace.resumeWorkspaceId }),
-    ...(milestones.length === 0
+    ...(activeMilestones.length === 0
       ? {}
       : {
-          milestoneIds: milestones.map((item) => item.id),
+          milestoneIds: activeMilestones.map((item) => item.id),
           milestoneProgress: `${doneMilestones}/${activeMilestones.length} done`,
         }),
-    ...(checklist.length === 0
+    ...(activeItems.length === 0
       ? {}
       : {
-          checklistIds: checklist.map((item) => item.id),
+          checklistIds: activeItems.map((item) => item.id),
           checklistProgress: `${doneCount}/${activeItems.length} done`,
         }),
     ...(anchors.length === 0

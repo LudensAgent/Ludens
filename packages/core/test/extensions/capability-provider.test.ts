@@ -987,8 +987,13 @@ test("P7 listing retries a failed contract resolution and bounds a long signatur
   const page = await truncated.service.listCapabilities({}, truncated.call);
   const move = descriptorNamed(page.items, "move");
   assert.ok(move.signature !== undefined);
-  assert.ok(move.signature.length <= 300);
+  assert.ok(move.signature.length <= 480);
   assert.match(move.signature, /\(truncated; read inputContract\)$/);
+  assert.doesNotMatch(
+    move.signature.replace(/ \.\.\.\(truncated; read inputContract\)$/, ""),
+    /: str(?:i(?:n)?)?$/,
+    "truncation snaps to a top-level field boundary rather than mid-type",
+  );
 });
 
 test("P7 input contract pages continue and reject bad cursors", async (t) => {

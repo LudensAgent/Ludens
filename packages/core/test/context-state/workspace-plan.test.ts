@@ -898,4 +898,57 @@ test("stage switching enforces commitment gate, 3-suspended-stage cap, atomic pr
   assert.equal(suspendResumed.status, "completed");
   const suspReceipt = JSON.parse(suspendResumed.content) as Record<string, unknown>;
   assert.equal(suspReceipt.switchReason, "Done inspecting mining stage for now");
+
+  // 9. Dropped checklist items and dropped milestones are excluded from receipt ID lists.
+  const dropProj = await tool!.handler(
+    {
+      operation: "create",
+      horizon: "project",
+      goal: "Drop ID filtering check",
+      milestones: ["Keep A", "Drop B"],
+    },
+    callCtx("tc_drop_proj")
+  );
+  const dropProjReceipt = JSON.parse(dropProj.content) as { workspaceId: string; revision: number; milestoneIds: string[] };
+  assert.deepEqual(dropProjReceipt.milestoneIds, ["ms_1", "ms_2"]);
+  const afterDropMs = await tool!.handler(
+    {
+      operation: "update",
+      workspaceId: dropProjReceipt.workspaceId,
+      expectedRevision: dropProjReceipt.revision,
+      revisionReason: "drop obsolete milestone",
+      milestoneOps: [{ op: "drop", id: "ms_2", note: "obsolete" }],
+    },
+    callCtx("tc_drop_ms")
+  );
+  assert.equal(afterDropMs.status, "completed", afterDropMs.content);
+  const afterDropMsReceipt = JSON.parse(afterDropMs.content) as { milestoneIds: string[] };
+  assert.deepEqual(afterDropMsReceipt.milestoneIds, ["ms_1"]);
+
+  const dropStage = await tool!.handler(
+    {
+      operation: "create",
+      horizon: "stage",
+      parentWorkspaceId: dropProjReceipt.workspaceId,
+      goal: "Stage drop check",
+      checklist: ["Step 1", "Step 2"],
+    },
+    callCtx("tc_drop_stage")
+  );
+  assert.equal(dropStage.status, "completed", dropStage.content);
+  const dropStageReceipt = JSON.parse(dropStage.content) as { workspaceId: string; revision: number; checklistIds: string[] };
+  assert.deepEqual(dropStageReceipt.checklistIds, ["chk_1", "chk_2"]);
+  const afterDropChk = await tool!.handler(
+    {
+      operation: "update",
+      workspaceId: dropStageReceipt.workspaceId,
+      expectedRevision: dropStageReceipt.revision,
+      revisionReason: "drop superseded step",
+      checklistOps: [{ op: "drop", id: "chk_2", note: "superseded" }],
+    },
+    callCtx("tc_drop_chk")
+  );
+  assert.equal(afterDropChk.status, "completed", afterDropChk.content);
+  const afterDropChkReceipt = JSON.parse(afterDropChk.content) as { checklistIds: string[] };
+  assert.deepEqual(afterDropChkReceipt.checklistIds, ["chk_1"]);
 });

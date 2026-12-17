@@ -951,9 +951,9 @@ test("resolver rejects budget overruns for nodes and calls", async (t) => {
 test("resolver bounds long inputSignature hints safely across UTF-16 surrogate pairs", async (t) => {
   const fixture = await createClosureFixture();
   t.after(() => fixture.registry.close());
-  // Build an inline-schema derived skill whose rendered signature exceeds 240
-  // UTF-16 code units and places a surrogate pair (🎯) right across index 204.
-  const prefix = "a".repeat(199);
+  // Build an inline-schema derived skill whose rendered signature exceeds 480
+  // UTF-16 code units and places a surrogate pair (🎯) right across the cutoff.
+  const prefix = "a".repeat(439);
   const wideDef: SkillDefinitionInput = {
     kind: "derived",
     namespace: "fixture.game",
@@ -1014,7 +1014,7 @@ test("resolver bounds long inputSignature hints safely across UTF-16 surrogate p
   expectFailure(rejected, "invalid", "contract_mismatch", "wide mismatch");
   if (rejected.status !== "resolved") {
     assert.ok(rejected.inputSignature !== undefined);
-    assert.ok(rejected.inputSignature.length <= 240);
+    assert.ok(rejected.inputSignature.length <= 480);
     assert.ok(
       rejected.inputSignature.endsWith(" ...(truncated; read inputContract)"),
     );
@@ -1022,7 +1022,7 @@ test("resolver bounds long inputSignature hints safely across UTF-16 surrogate p
     assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(rejected.inputSignature), false);
   }
 
-  // Also cover the pure-ASCII (>240 chars, non-surrogate cut) truncation path.
+  // Also cover the pure-ASCII (>480 chars, non-surrogate cut) truncation path.
   const asciiDef: SkillDefinitionInput = {
     ...wideDef,
     skillId: "wide-ascii",
@@ -1037,7 +1037,7 @@ test("resolver bounds long inputSignature hints safely across UTF-16 surrogate p
           inputSchema: {
             type: "object",
             fields: {
-              [`${"b".repeat(220)}_tail`]: { type: "string" },
+              [`${"b".repeat(460)}_tail`]: { type: "string" },
             },
             additional: false,
           },
@@ -1069,7 +1069,7 @@ test("resolver bounds long inputSignature hints safely across UTF-16 surrogate p
   const rejectedAscii = await resolver.resolve(asciiRef, { bogus: 1 }, trustedEnv());
   expectFailure(rejectedAscii, "invalid", "contract_mismatch", "wide ascii mismatch");
   if (rejectedAscii.status !== "resolved") {
-    assert.equal(rejectedAscii.inputSignature?.length, 240);
+    assert.equal(rejectedAscii.inputSignature?.length, 480);
     assert.ok(
       rejectedAscii.inputSignature?.endsWith(" ...(truncated; read inputContract)"),
     );

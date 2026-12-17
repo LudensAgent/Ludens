@@ -52,7 +52,10 @@ import {
   type ContractDefinition,
   type SkillDataSchema,
 } from "@ludensagent/capabilities/validation/contracts";
-import { describeSignature } from "@ludensagent/capabilities/validation/schema-description";
+import {
+  describeSignature,
+  truncateSignature,
+} from "@ludensagent/capabilities/validation/schema-description";
 import {
   validateIrDocument,
   type SkillCallContract,
@@ -183,7 +186,7 @@ export interface IrProgramPlan {
 export const MAX_SEQUENCE_STEPS = 16;
 const EMPTY_OBJECT_SCHEMA: SkillDataSchema = { type: "object", fields: {} };
 export const SEQUENCE_PLAN_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
-const MAX_RESOLVE_SIGNATURE_CHARS = 240;
+const MAX_RESOLVE_SIGNATURE_CHARS = 480;
 const RESOLVE_SIGNATURE_TRUNCATION = " ...(truncated; read inputContract)";
 const SEQUENCE_DIAGNOSTIC_STEP_RE =
   /^(?:ir\.root\.)?steps\[(\d+)\](?:\.then)?\.inputs(?:$|\.|\[)/;
@@ -192,21 +195,11 @@ function boundedInputSignature(
   skillId: string,
   schema: SkillDataSchema,
 ): string {
-  const text = `${skillId}(${describeSignature(schema)})`;
-  if (text.length <= MAX_RESOLVE_SIGNATURE_CHARS) {
-    return text;
-  }
-  const limit =
-    MAX_RESOLVE_SIGNATURE_CHARS - RESOLVE_SIGNATURE_TRUNCATION.length;
-  const insideSurrogatePair =
-    limit > 0 &&
-    limit < text.length &&
-    text.charCodeAt(limit) >= 0xdc00 &&
-    text.charCodeAt(limit) <= 0xdfff &&
-    text.charCodeAt(limit - 1) >= 0xd800 &&
-    text.charCodeAt(limit - 1) <= 0xdbff;
-  const end = insideSurrogatePair ? limit - 1 : limit;
-  return `${text.slice(0, end)}${RESOLVE_SIGNATURE_TRUNCATION}`;
+  return truncateSignature(
+    `${skillId}(${describeSignature(schema)})`,
+    MAX_RESOLVE_SIGNATURE_CHARS,
+    RESOLVE_SIGNATURE_TRUNCATION,
+  );
 }
 
 function skillClosureFailure(
