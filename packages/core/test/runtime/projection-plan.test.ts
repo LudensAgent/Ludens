@@ -1213,9 +1213,36 @@ test("boundary projection keeps medium tool results inline mid-window and folds 
     midBlock?.entries.map((item) => item.sourceMessageId).sort(),
     ["msg_3", "msg_4", "msg_5"]
   );
-  // Switching to a wider reasoning mode (high=20, low=14) whose window has NOT shifted
-  // keeps its own independent cutoff (0) so fast-mode shifts never invalidate deliberate cache prefixes.
-  assert.equal(await buildMid(7, 20, 14), undefined);
+  // Switching to a wider reasoning mode (high=20, low=14) whose window has NOT shifted:
+  // - with a shared session decision store, previously projected messages (msg_3..msg_5)
+  //   stay projected monotonically so cross-mode switches never un-fold them back to inline
+  //   and bust the shared KV-cache prefix, while unprojected messages (msg_1, msg_2, msg_6, msg_7)
+  //   remain inline under high=20's independent cutoff (0).
+  const widerShared = await buildMid(7, 20, 14);
+  assert.deepEqual(
+    widerShared?.entries.map((item) => item.sourceMessageId).sort(),
+    ["msg_3", "msg_4", "msg_5"]
+  );
+  // - with an independent decision store (e.g. separate model cache), high=20's own cutoff
+  //   remains 0 so fast-mode shifts never fold messages in an unrelated cache.
+  const widerIndependent = await buildProjectionPlan(
+    {
+      sessions: windowSessionsOf(pairEntries(7)),
+      options: {
+        minProjectedChars: 8_192,
+        boundary: {
+          minProjectedChars: 2_400,
+          keepRecentMessages: 2,
+          tracker: midTracker,
+        },
+        maxEntries: 64,
+        decisions: createProjectionDecisionStore(),
+      },
+      window: { maxHistoryMessages: 20, historyRetainMessages: 14 },
+    },
+    SESSION
+  );
+  assert.equal(widerIndependent, undefined);
   // Returning to fast (high=10, low=6) preserves its monotonic cutoff at 10.
   const backToFast = await buildMid(7, 10, 6);
   assert.deepEqual(
@@ -1365,4 +1392,50 @@ test("buildProjectionPlan forwards currentTurnId so tail rewind keeps current-tu
     SESSION
   );
   assert.equal(withoutTurn, undefined);
+});
+
+test("stored projections remain monotonic when effectiveMinChars rises unless verification fails", async () => {
+  const medium = "x".repeat(4_000);
+  const decisions = createProjectionDecisionStore();
+  const baseMsg = toolMessage("msg_keep", medium, { toolName: "spatial__query" });
+  const staleMsg = toolMessage("msg_stale", medium, { toolName: "spatial__query" });
+  const unprojectedMsg = toolMessage("msg_inline", "y".repeat(4_000), {
+    toolName: "spatial__query",
+  });
+
+  // First build projects msg_keep (and msg_stale) under a lower minProjectedChars threshold.
+  const first = await buildProjectionPlan(
+    {
+      sessions: sessionsOf([entry(1, baseMsg), entry(2, staleMsg)]),
+      options: { minProjectedChars: 1_000, maxEntries: 8, decisions },
+    },
+    SESSION
+  );
+  assert.deepEqual(
+    first?.entries.map((item) => item.sourceMessageId).sort(),
+    ["msg_keep", "msg_stale"]
+  );
+
+  // Subsequent build raises minProjectedChars above 4_000 (simulating mode switch
+  // without boundary cutoff): msg_keep stays projected, msg_stale (mutated hash)
+  // is not blindly reused, and never-projected msg_inline stays inline.
+  const mutatedStale = toolMessage("msg_stale", `${medium}!`, {
+    toolName: "spatial__query",
+  });
+  const second = await buildProjectionPlan(
+    {
+      sessions: sessionsOf([
+        entry(1, baseMsg),
+        entry(2, mutatedStale),
+        entry(3, unprojectedMsg),
+      ]),
+      options: { minProjectedChars: 16_384, maxEntries: 8, decisions },
+    },
+    SESSION
+  );
+  assert.deepEqual(
+    second?.entries.map((item) => item.sourceMessageId),
+    ["msg_keep"]
+  );
+  assert.equal(second?.entries[0]?.presentation, "reference");
 });

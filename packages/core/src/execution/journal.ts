@@ -38,6 +38,7 @@ import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
 
 const MAX_PENDING_PAGE = 100;
 const JOURNAL_FORMAT_VERSION = 1;
+const DEFAULT_JOURNAL_PRUNE_INTERVAL_MS = 60 * 60 * 1_000;
 
 export interface ListPendingInput {
   sessionId?: SessionId;
@@ -330,6 +331,13 @@ function afterCursor(
 interface JournalPersistence {
   load(): Promise<ExecutionControlRecord[]>;
   save(record: ExecutionControlRecord): Promise<void>;
+  remove?(executionId: string): Promise<void>;
+}
+
+interface JournalRetentionPolicy {
+  readonly retentionMs?: number;
+  readonly pruneIntervalMs?: number;
+  readonly clock?: () => number;
 }
 
 function cloneRecord(
@@ -339,13 +347,18 @@ function cloneRecord(
 }
 
 function createJournalWithPersistence(
-  persistence: JournalPersistence
+  persistence: JournalPersistence,
+  retention?: JournalRetentionPolicy
 ): ExecutionJournal {
   const records = new Map<string, ExecutionControlRecord>();
   const idsByOrigin = new Map<string, string>();
   const idsByKey = new Map<string, string>();
   const resourceHolders = new Map<string, Set<string>>();
   const pending = new Map<string, ExecutionControlRecord>();
+  const retentionMs = retention?.retentionMs ?? 0;
+  const pruneIntervalMs = retention?.pruneIntervalMs ?? DEFAULT_JOURNAL_PRUNE_INTERVAL_MS;
+  const clock = retention?.clock ?? Date.now;
+  let lastPrunedAtMs: number | undefined;
   let loaded = false;
   let lock: Promise<void> = Promise.resolve();
 
@@ -394,6 +407,44 @@ function createJournalWithPersistence(
     }
   }
 
+  const pruneExpired = async (force: boolean): Promise<void> => {
+    if (persistence.remove === undefined || retentionMs <= 0) return;
+    const now = clock();
+    const cutoffMs = now - retentionMs;
+    if (cutoffMs <= 0) return;
+    if (!force && lastPrunedAtMs !== undefined && now - lastPrunedAtMs < pruneIntervalMs) {
+      return;
+    }
+    lastPrunedAtMs = now;
+    const expired: ExecutionControlRecord[] = [];
+    for (const [id, record] of records) {
+      if (pending.has(id) || holdsResources(record)) continue;
+      if (record.updatedAt < cutoffMs) {
+        expired.push(record);
+      }
+    }
+    for (const record of expired) {
+      try {
+        await persistence.remove(record.executionId);
+        records.delete(record.executionId);
+        const origin = originKey(record.origin);
+        if (idsByOrigin.get(origin) === record.executionId) {
+          idsByOrigin.delete(origin);
+        }
+        const key = scopedKey(
+          record.binding,
+          record.origin.sessionId,
+          record.idempotencyKey
+        );
+        if (idsByKey.get(key) === record.executionId) {
+          idsByKey.delete(key);
+        }
+      } catch {
+        // Best-effort retention cleanup; keep entry indexed if disk removal fails.
+      }
+    }
+  };
+
   const ensureLoaded = async (): Promise<void> => {
     if (loaded) {
       return;
@@ -405,6 +456,7 @@ function createJournalWithPersistence(
     }
     for (const record of records.values()) indexRecord(record);
     loaded = true;
+    await pruneExpired(true);
   };
 
   const reserve = (
@@ -543,6 +595,9 @@ function createJournalWithPersistence(
       await persistence.save(record);
       records.set(record.executionId, record);
       indexRecord(record, existing);
+      if (!isPending(record) && !holdsResources(record)) {
+        await pruneExpired(false);
+      }
     });
 
   const listPending = (
@@ -609,6 +664,11 @@ export function createInMemoryExecutionJournal(): ExecutionJournal {
 
 export interface FileExecutionJournalOptions {
   dataDir: string;
+  /** Maximum age of closed, non-pending journal records to retain on disk; omitted or 0 disables pruning. */
+  retentionMs?: number;
+  /** Minimum interval between retention pruning sweeps. Defaults to 1 hour. */
+  pruneIntervalMs?: number;
+  clock?: () => number;
 }
 
 function fileNameFor(executionId: string): string {
@@ -640,6 +700,26 @@ export function createFileExecutionJournal(
     );
   }
   const dataDir = options.dataDir;
+  if (
+    options.retentionMs !== undefined &&
+    (typeof options.retentionMs !== "number" ||
+      !Number.isFinite(options.retentionMs) ||
+      options.retentionMs < 0)
+  ) {
+    throw invalidExecutionInput(
+      "file journal retentionMs must be a non-negative finite number"
+    );
+  }
+  if (
+    options.pruneIntervalMs !== undefined &&
+    (typeof options.pruneIntervalMs !== "number" ||
+      !Number.isFinite(options.pruneIntervalMs) ||
+      options.pruneIntervalMs < 0)
+  ) {
+    throw invalidExecutionInput(
+      "file journal pruneIntervalMs must be a non-negative finite number"
+    );
+  }
   let prepared: Promise<void> | undefined;
 
   const ensureDir = async (): Promise<void> => {
@@ -762,5 +842,14 @@ export function createFileExecutionJournal(
         );
       }
     },
+
+    async remove(executionId) {
+      await ensureDir();
+      await rm(join(dataDir, fileNameFor(executionId)), { force: true });
+    },
+  }, {
+    ...(options.retentionMs === undefined ? {} : { retentionMs: options.retentionMs }),
+    ...(options.pruneIntervalMs === undefined ? {} : { pruneIntervalMs: options.pruneIntervalMs }),
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
   });
 }

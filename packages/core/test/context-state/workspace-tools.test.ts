@@ -823,3 +823,51 @@ test("omitted expectedRevision resolves current revision for existing workspaces
     assert.equal(body.lifecycle, expectedLifecycle, label);
   }
 });
+
+test("workspace tool escalates repeated same-run stage creation after fast stage close", async () => {
+  const store = createWorkingContextStore({
+    persistence: createInMemoryWorkingContextPersistence(),
+  });
+  let deferredCount = 0;
+  const [tool] = createWorkspaceTools({
+    store,
+    limits: DEFAULT_WORKING_CONTEXT_LIMITS,
+    currentFacts: () => ({ reasoningMode: "fast" }),
+    deferSameRunStageCreate: () => true,
+    onFastStageBoundaryDeferred: () => {
+      deferredCount += 1;
+    },
+  });
+  const stage = await store.create({
+    sessionId: "ses_1",
+    horizon: "stage",
+    goal: "Complete stage 1",
+    checklist: ["Step 1"],
+  });
+  const closed = await tool.handler(
+    {
+      operation: "close",
+      workspaceId: stage.workspaceId,
+      expectedRevision: stage.revision,
+      checklistOps: [{ op: "mark_done", id: stage.checklist![0]!.id, evidence: "verified" }],
+      summary: "Done",
+    },
+    contextOf("close-1")
+  );
+  assert.equal(closed.status, "completed");
+
+  const firstCreate = await tool.handler(
+    { operation: "create", horizon: "stage", goal: "Stage 2" },
+    contextOf("create-1")
+  );
+  assert.equal(firstCreate.status, "failed");
+  assert.match(firstCreate.content, /Stage closed in fast mode/);
+
+  const secondCreate = await tool.handler(
+    { operation: "create", horizon: "stage", goal: "Stage 2 retry" },
+    contextOf("create-2")
+  );
+  assert.equal(secondCreate.status, "failed");
+  assert.match(secondCreate.content, /Repeated stage creation in the same fast turn is blocked/);
+  assert.equal(deferredCount, 2);
+});

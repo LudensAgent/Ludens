@@ -1469,7 +1469,9 @@ describe("SessionService", () => {
     });
     t.after(() => fx.cleanup());
     const session = "session-1";
-    await createAndStart(fx);
+    await seedProfile(fx);
+    await fx.service.createSession(spec({ driver: { skillDerivationEnabled: true } }));
+    await fx.service.start(session);
     const port = await fx.service.driverPort(session);
     assert.ok(port && emit);
     const observer = port.observer;
@@ -1516,7 +1518,9 @@ describe("SessionService", () => {
     const workspace = createWorkingContextStore({ persistence: createInMemoryWorkingContextPersistence() });
     const fx = await fixture({ workspaceStoreFor: () => workspace });
     t.after(() => fx.cleanup());
-    await createAndStart(fx);
+    await seedProfile(fx);
+    await fx.service.createSession(spec({ driver: { skillDerivationEnabled: true } }));
+    await fx.service.start("session-1");
     let release!: () => void;
     let start!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
@@ -5157,7 +5161,7 @@ describe("SessionService", () => {
     }).then(async (fx) => {
       try {
         await seedProfile(fx);
-        await fx.service.createSession(spec());
+        await fx.service.createSession(spec({ driver: { skillDerivationEnabled: true } }));
         await fx.service.start("session-1");
         const port = await fx.service.driverPort("session-1");
         assert.ok(port);
@@ -5357,6 +5361,7 @@ describe("SessionService", () => {
               tokenCount: 0,
               traps: [{ x: 2, y: 1 }],
             },
+            driver: { skillDerivationEnabled: true },
           })
         );
         await fx.service.start("session-1");
@@ -5960,7 +5965,7 @@ describe("SessionService", () => {
       try {
         await seedProfile(fx);
         await fx.service.createSession(
-          spec({ driver: { reflexEnabled: true } })
+          spec({ driver: { reflexEnabled: true, skillDerivationEnabled: true } })
         );
         const reflexStore = (
           await import("@ludensagent/composition/reflex")
@@ -7149,7 +7154,7 @@ describe("SessionService", () => {
     }).then(async (fx) => {
       try {
         await seedProfile(fx);
-        await fx.service.createSession(spec({ driver: { shortActionWaitMs: 1_500 } }));
+        await fx.service.createSession(spec({ driver: { shortActionWaitMs: 1_500, skillDerivationEnabled: true } }));
         await fx.service.start("session-1");
         assert.ok(emitBatch !== undefined, "expected subscribeObservations listener");
         assert.ok(firstBatch !== undefined, "expected initial gridworld observation batch");
@@ -7381,6 +7386,7 @@ describe("SessionService", () => {
               tokenCount: 0,
               traps: [{ x: 2, y: 1 }],
             },
+            driver: { skillDerivationEnabled: true },
           })
         );
         await fx.service.start("session-1");
@@ -8458,7 +8464,7 @@ describe("SessionService", () => {
           },
           memoryScope: "per_world",
         });
-        await fx.service.createSession(spec({ driver: { shortActionWaitMs: 0 } }));
+        await fx.service.createSession(spec({ driver: { shortActionWaitMs: 0, skillDerivationEnabled: true } }));
         await fx.service.start("session-1");
         const port = await fx.service.driverPort("session-1");
         assert.ok(port);
@@ -10434,6 +10440,95 @@ describe("Unified non-urgent completion escalation", () => {
     assert.deepEqual(
       fx.service.drainSignals(key).filter((signal) => signal.source === "stage_review"),
       []
+    );
+  });
+
+  it("disables skill derivation and learning triage by default while keeping base skills and reflexes active", async (t) => {
+    const seenRequests: ModelRequest[] = [];
+    const fx = await fixture({
+      modelFor: () => ({
+        id: "fake",
+        async generate(request: ModelRequest): Promise<ModelResponse> {
+          seenRequests.push(request);
+          return stopResponse();
+        },
+      }),
+    });
+    t.after(() => fx.cleanup());
+    await seedProfile(fx);
+    await fx.service.createSession(spec());
+    await fx.service.start("session-1");
+
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+    const opening = await fx.service.openingRunInput("session-1");
+    assert.ok(opening !== null);
+    const run = await port.runtime.run(opening);
+    assert.equal(run.status, "completed");
+
+    await fx.service.recordRunFinished("session-1", run.runId);
+    fx.now.value += 181_000;
+    await fx.service.flushLearning!("session-1");
+
+    assert.equal(seenRequests.length, 1, "no background learning_triage calls should run when skillDerivationEnabled defaults to false");
+    const toolNames = seenRequests[0]!.tools.map((tool) => tool.name);
+    for (const disabledTool of [
+      "skill__author",
+      "skill__manage",
+      "learning__opportunities",
+      "learning__flag",
+    ]) {
+      assert.ok(!toolNames.includes(disabledTool), `${disabledTool} must be hidden when skillDerivationEnabled is false`);
+    }
+    assert.ok(toolNames.includes("skill__execute"), "base skill execution must remain active");
+    assert.ok(toolNames.includes("reflex__design"), "reflex tooling must remain active");
+
+    const systemText = seenRequests[0]!.messages
+      .filter((message) => message.role === "system")
+      .map((message) => message.content)
+      .join("\n");
+    assert.doesNotMatch(systemText, /skill__author|skill__manage/);
+
+    const retro = await fx.service.retrospectiveContext?.("session-1");
+    assert.equal(retro?.skillDerivationEnabled, false);
+    assert.equal(retro?.openLearningOpportunities, undefined);
+
+    const oppStore = createFileLearningOpportunityStore({ dataDir: fx.dataDir });
+    assert.equal(await oppStore.load("session-1"), null, "learning-opportunities.json must not be created while disabled");
+
+    // Opt-in restores derived-skill and learning-opportunity disclosure.
+    await fx.service.createSession(
+      spec({ sessionKey: "session-2", driver: { skillDerivationEnabled: true } })
+    );
+    await fx.service.start("session-2");
+    const port2 = await fx.service.driverPort("session-2");
+    assert.ok(port2);
+    const opening2 = await fx.service.openingRunInput("session-2");
+    assert.ok(opening2 !== null);
+    await port2.runtime.run(opening2);
+    assert.equal(seenRequests.length, 2);
+    const optInTools = seenRequests[1]!.tools.map((tool) => tool.name);
+    assert.ok(optInTools.includes("skill__author"));
+    assert.ok(optInTools.includes("skill__manage"));
+    assert.ok(optInTools.includes("learning__opportunities"));
+    const retro2 = await fx.service.retrospectiveContext?.("session-2");
+    assert.equal(retro2?.skillDerivationEnabled, true);
+  });
+
+  it("reports expected enabled state when starting a session whose package is not enabled", async (t) => {
+    const fx = await fixture();
+    t.after(() => fx.cleanup());
+    await seedProfile(fx);
+    await fx.service.createSession(spec());
+    await fx.lifecycle.disable(PACKAGE_ID, { actorId: "operator", source: "cli" });
+    await assert.rejects(
+      () => fx.service.start("session-1"),
+      (error: unknown) => {
+        assert.ok(error instanceof SessionServiceError);
+        assert.equal(error.code, "package_not_enabled");
+        assert.match(error.message, /is installed \(expected enabled\)/);
+        return true;
+      }
     );
   });
 });

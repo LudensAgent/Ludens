@@ -25,8 +25,15 @@ import {
 } from "@ludensagent/core/protocol/guards.ts";
 import type { SessionId } from "@ludensagent/core/session/types.ts";
 
+const DEFAULT_WAKEUP_PRUNE_INTERVAL_MS = 60 * 60 * 1_000;
+
 export interface FileWakeupDeliveryStoreOptions {
   dataDir: string;
+  /** Maximum age of delivered wakeup records to retain on disk; omitted or 0 disables pruning. */
+  retentionMs?: number;
+  /** Minimum interval between retention pruning sweeps. Defaults to 1 hour. */
+  pruneIntervalMs?: number;
+  clock?: () => number;
 }
 
 interface StoredRecord {
@@ -107,9 +114,63 @@ export function createFileWakeupDeliveryStore(
       "file wakeup delivery store requires a non-empty dataDir"
     );
   }
+  const retentionMs = options.retentionMs ?? 0;
+  if (typeof retentionMs !== "number" || !Number.isFinite(retentionMs) || retentionMs < 0) {
+    throw invalidEventInput(
+      "file wakeup delivery store retentionMs must be a non-negative finite number"
+    );
+  }
+  const pruneIntervalMs = options.pruneIntervalMs ?? DEFAULT_WAKEUP_PRUNE_INTERVAL_MS;
+  if (typeof pruneIntervalMs !== "number" || !Number.isFinite(pruneIntervalMs) || pruneIntervalMs < 0) {
+    throw invalidEventInput(
+      "file wakeup delivery store pruneIntervalMs must be a non-negative finite number"
+    );
+  }
+  const clock = options.clock ?? Date.now;
+  let lastPrunedAtMs: number | undefined;
   const directory = join(options.dataDir, "wakeup-delivery");
   const fileFor = (deliveryKey: string): string =>
     join(directory, fileNameFor(deliveryKey));
+
+  const pruneExpired = async (excludeFileName?: string): Promise<void> => {
+    if (retentionMs <= 0) return;
+    const now = clock();
+    const cutoffMs = now - retentionMs;
+    if (cutoffMs <= 0) return;
+    if (lastPrunedAtMs !== undefined && now - lastPrunedAtMs < pruneIntervalMs) {
+      return;
+    }
+    lastPrunedAtMs = now;
+    let names: string[];
+    try {
+      names = await readdir(directory);
+    } catch {
+      return;
+    }
+    const files = names.filter(
+      (name) => name.endsWith(".json") && name !== excludeFileName
+    );
+    const batchSize = 32;
+    for (let offset = 0; offset < files.length; offset += batchSize) {
+      const batch = files.slice(offset, offset + batchSize);
+      await Promise.all(
+        batch.map(async (name) => {
+          const path = join(directory, name);
+          try {
+            const record = await readRecord(path);
+            const terminal =
+              record.stage === "delivered" ||
+              (record.stage === "failed" && record.failureKind === "permanent");
+            if (terminal && record.updatedAt < cutoffMs) {
+              await rm(path, { force: true });
+            }
+          } catch {
+            // Best-effort pruning never hides corrupt records from find/list.
+          }
+        })
+      );
+    }
+  };
 
   return {
     async find(deliveryKey) {
@@ -155,6 +216,13 @@ export function createFileWakeupDeliveryStore(
           // Keep the original failure.
         }
         throw error;
+      }
+      if (
+        validated.stage === "delivered" ||
+        (validated.stage === "failed" && validated.failureKind === "permanent") ||
+        lastPrunedAtMs === undefined
+      ) {
+        await pruneExpired(fileNameFor(deliveryKey));
       }
     },
 

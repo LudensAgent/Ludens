@@ -133,12 +133,26 @@ function toTotals(row: Record<string, unknown> | undefined): TokenUsageTotalsVie
   };
 }
 
+const DEFAULT_CHECKPOINT_BATCH_INTERVAL = 50;
+const DEFAULT_CHECKPOINT_INTERVAL_MS = 5 * 60_000;
+
+export interface TokenUsageDatabaseOptions {
+  readonly clock?: () => number;
+  readonly checkpointBatchInterval?: number;
+  readonly checkpointIntervalMs?: number;
+}
+
 export class TokenUsageDatabase {
   private readonly db: DatabaseSync;
   private readonly upsertStmt: ReturnType<DatabaseSync["prepare"]>;
+  private readonly clock: () => number;
+  private readonly checkpointBatchInterval: number;
+  private readonly checkpointIntervalMs: number;
+  private batchesSinceCheckpoint = 0;
+  private lastCheckpointAtMs: number;
   private closed = false;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options: TokenUsageDatabaseOptions = {}) {
     mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
@@ -146,6 +160,27 @@ export class TokenUsageDatabase {
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec(SCHEMA_SQL);
     this.upsertStmt = this.db.prepare(UPSERT_SQL);
+    this.clock = options.clock ?? Date.now;
+    this.checkpointBatchInterval =
+      options.checkpointBatchInterval !== undefined &&
+      Number.isInteger(options.checkpointBatchInterval) &&
+      options.checkpointBatchInterval >= 1
+        ? options.checkpointBatchInterval
+        : DEFAULT_CHECKPOINT_BATCH_INTERVAL;
+    this.checkpointIntervalMs =
+      options.checkpointIntervalMs !== undefined &&
+      Number.isFinite(options.checkpointIntervalMs) &&
+      options.checkpointIntervalMs >= 0
+        ? options.checkpointIntervalMs
+        : DEFAULT_CHECKPOINT_INTERVAL_MS;
+    this.lastCheckpointAtMs = this.clock();
+  }
+
+  checkpoint(mode: "PASSIVE" | "TRUNCATE" = "PASSIVE"): void {
+    if (this.closed) return;
+    this.db.exec(`PRAGMA wal_checkpoint(${mode});`);
+    this.batchesSinceCheckpoint = 0;
+    this.lastCheckpointAtMs = this.clock();
   }
 
   upsertBatch(deltas: readonly TokenUsageDelta[]): void {
@@ -174,6 +209,17 @@ export class TokenUsageDatabase {
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
+    }
+    this.batchesSinceCheckpoint += 1;
+    if (
+      this.batchesSinceCheckpoint >= this.checkpointBatchInterval ||
+      this.clock() - this.lastCheckpointAtMs >= this.checkpointIntervalMs
+    ) {
+      try {
+        this.checkpoint("PASSIVE");
+      } catch {
+        // Best-effort WAL maintenance; retry on a later batch or close.
+      }
     }
   }
 
@@ -308,6 +354,11 @@ export class TokenUsageDatabase {
 
   close(): void {
     if (this.closed) return;
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } catch {
+      // Best-effort truncate before closing the database handle.
+    }
     this.closed = true;
     this.db.close();
   }

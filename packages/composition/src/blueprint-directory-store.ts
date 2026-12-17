@@ -354,7 +354,13 @@ export function createDirectorySpatialBlueprintStore(
       return serializeMutation(async () => {
         const map = await loadAll();
         const existing = map.get(progress.blueprintId);
-        if (existing === undefined || existing.revision !== progress.revision) return;
+        if (
+          existing === undefined ||
+          existing.revision !== progress.revision ||
+          (existing.status === "abandoned" && progress.status === "in_progress")
+        ) {
+          return;
+        }
         const dir = blueprintDirFor(progress.blueprintId);
         const updated = withBlueprintProgress(existing, progress);
         const meta = await readMeta(progress.blueprintId);

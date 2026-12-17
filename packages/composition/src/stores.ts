@@ -119,8 +119,16 @@ export interface SessionRegistryOpenOptions {
     | ((layeredRegistry: SkillRegistry) => LockedClosureValidator);
 }
 
+/** Default retention window for closed/terminal per-session execution and delivery files (7 days). */
+export const DEFAULT_SESSION_FILE_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
+
 export interface DeploymentStoresConfig {
   readonly dataDir: string;
+  /**
+   * Maximum age (ms) to retain terminal/delivered per-session files (`materials`,
+   * `p6-journal`, `wakeup-delivery`). Defaults to 7 days; 0 disables pruning.
+   */
+  readonly sessionFileRetentionMs?: number;
   /**
    * Optional replacement backend. Defaults:
    *   session -> <dataDir>/sessions/<sessionKey>/memory.sqlite
@@ -279,13 +287,19 @@ function sessionDirectory(root: string, sessionId: SessionId): string {
   return join(root, encodeURIComponent(sessionId));
 }
 
+interface SessionFileRetention {
+  readonly retentionMs: number;
+  readonly clock: () => number;
+}
+
 /**
  * Routes one file Journal per Session under `root/<sessionId>/p6-journal`.
  * Execution ids are looked up by directory scan on first access, so a restart
  * does not need an in-memory index.
  */
 function createSessionRoutedJournal(
-  root: string
+  root: string,
+  retention: SessionFileRetention
 ): ExecutionJournal & { evictSession(sessionId: string): void } {
   const journals = new Map<string, ExecutionJournal>();
   const index = new Map<string, string>();
@@ -297,6 +311,8 @@ function createSessionRoutedJournal(
     }
     const created = createFileExecutionJournal({
       dataDir: join(sessionDirectory(root, sessionId), "p6-journal"),
+      retentionMs: retention.retentionMs,
+      clock: retention.clock,
     });
     journals.set(sessionId, created);
     return created;
@@ -397,7 +413,8 @@ function createSessionRoutedJournal(
 
 /** Routes one file wakeup-delivery store per Session. */
 function createSessionRoutedWakeupStore(
-  root: string
+  root: string,
+  retention: SessionFileRetention
 ): WakeupDeliveryStore & { evictSession(sessionId: string): void } {
   const stores = new Map<string, WakeupDeliveryStore>();
 
@@ -416,6 +433,8 @@ function createSessionRoutedWakeupStore(
     }
     const created = createFileWakeupDeliveryStore({
       dataDir: sessionDirectory(root, sessionId),
+      retentionMs: retention.retentionMs,
+      clock: retention.clock,
     }) as WakeupDeliveryStore & {
       list(sessionId: SessionId): Promise<WakeupDeliveryRecord[]>;
       clearSession(sessionId: SessionId): Promise<void>;
@@ -459,7 +478,8 @@ function createSessionRoutedWakeupStore(
 
 /** Routes one file L4 material store per Session under `root/<sessionId>/materials`. */
 function createSessionRoutedMaterialStore(
-  root: string
+  root: string,
+  retention: SessionFileRetention
 ): ExecutionMaterialStore & { evictSession(sessionId: string): void } {
   const stores = new Map<string, ExecutionMaterialStore>();
   const materialIndex = new Map<string, string>();
@@ -472,6 +492,8 @@ function createSessionRoutedMaterialStore(
     }
     const created = createFileExecutionMaterialStore({
       dataDir: join(sessionDirectory(root, sessionId), "materials"),
+      retentionMs: retention.retentionMs,
+      clock: retention.clock,
     });
     stores.set(sessionId, created);
     return created;
@@ -619,6 +641,21 @@ export async function createDeploymentStores(
   const profilesDir = join(dataDir, "profiles");
   const worldsDir = join(deploymentDir, "worlds");
   const clock = config.clock ?? Date.now;
+  const sessionFileRetentionMs =
+    config.sessionFileRetentionMs ?? DEFAULT_SESSION_FILE_RETENTION_MS;
+  if (
+    typeof sessionFileRetentionMs !== "number" ||
+    !Number.isFinite(sessionFileRetentionMs) ||
+    sessionFileRetentionMs < 0
+  ) {
+    throw new Error(
+      "deployment sessionFileRetentionMs must be a non-negative finite number"
+    );
+  }
+  const sessionFileRetention: SessionFileRetention = {
+    retentionMs: sessionFileRetentionMs,
+    clock,
+  };
   const created: { readonly name: string; readonly close: () => Promise<void> }[] =
     [];
   const segmentOwners = new Map<string, string>();
@@ -644,7 +681,10 @@ export async function createDeploymentStores(
     await registry.open();
     created.push({ name: "registry", close: () => registry.close() });
 
-    const materialStore = createSessionRoutedMaterialStore(sessionsDir);
+    const materialStore = createSessionRoutedMaterialStore(
+      sessionsDir,
+      sessionFileRetention
+    );
     const l4 = createSkillExecutionRuntime({ store: materialStore, clock });
     created.push({
       name: "l4_runtime",
@@ -668,8 +708,11 @@ export async function createDeploymentStores(
         : await injectedKnowledge();
     assertKnowledgeStore(knowledge);
 
-    const journal = createSessionRoutedJournal(sessionsDir);
-    const wakeupDelivery = createSessionRoutedWakeupStore(sessionsDir);
+    const journal = createSessionRoutedJournal(sessionsDir, sessionFileRetention);
+    const wakeupDelivery = createSessionRoutedWakeupStore(
+      sessionsDir,
+      sessionFileRetention
+    );
     const sessionRegistries = new Map<
       string,
       {

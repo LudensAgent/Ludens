@@ -225,6 +225,14 @@ describe("createSkillLayer", () => {
       document: { ...example, dependencies: { read } }, input: example.inputSchema, output: example.outputSchema,
       dependencyRefs: [read], callContracts: new Map([[skillRefKey(read), { input: contract, output: contract }]]),
     });
+
+    const disabledPkg = createSkillToolPackage({ skillDerivationEnabled: false });
+    assert.ok(!disabledPkg.manifest.toolNames.includes("skill__manage"));
+    assert.ok(!disabledPkg.manifest.toolNames.includes("skill__author"));
+    assert.ok(disabledPkg.manifest.toolNames.includes("skill__execute"));
+    assert.ok(disabledPkg.manifest.toolNames.includes("skill__sequence"));
+    assert.ok(!disabledPkg.documents.some((doc) => doc.id === "skill-authoring-guide"));
+    assert.doesNotMatch(disabledPkg.manifest.quickGuide ?? "", /skill__manage|skill__author|skill-authoring-guide/);
   });
 
   it("supports end-to-end derived skill derive -> validate -> trial -> publish using readable names and locked-closure validation", async () => {

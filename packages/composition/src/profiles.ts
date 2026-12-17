@@ -170,6 +170,8 @@ export interface DriverConfig {
   readonly reflexEnabled?: boolean;
   /** Minimum delay between two standing-order triggers. Defaults to 5. */
   readonly reflexCooldownSeconds?: number;
+  /** Derived Skill authoring, management, and learning triage; defaults to false per Session. */
+  readonly skillDerivationEnabled?: boolean;
 }
 
 export interface SessionSpec {
@@ -873,6 +875,15 @@ function validateDriverConfig(value: unknown): DriverConfig {
           return value.reflexEnabled;
         })();
   const reflexCooldownSeconds = seconds("reflexCooldownSeconds", true);
+  const skillDerivationEnabled =
+    value.skillDerivationEnabled === undefined
+      ? undefined
+      : (() => {
+          if (typeof value.skillDerivationEnabled !== "boolean") {
+            return invalid("driver.skillDerivationEnabled must be a boolean");
+          }
+          return value.skillDerivationEnabled;
+        })();
   return {
     ...(idleHeartbeatSeconds === undefined ? {} : { idleHeartbeatSeconds }),
     ...(maxIdleHeartbeatSeconds === undefined
@@ -885,6 +896,9 @@ function validateDriverConfig(value: unknown): DriverConfig {
     ...(reflexCooldownSeconds === undefined
       ? {}
       : { reflexCooldownSeconds }),
+    ...(skillDerivationEnabled === undefined
+      ? {}
+      : { skillDerivationEnabled }),
   };
 }
 

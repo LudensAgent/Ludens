@@ -84,6 +84,9 @@ const STAGE_BOUNDARY_DEFER_MESSAGE =
 const STAGE_PLANNING_DEFER_MESSAGE =
   "No active stage is open in fast mode. End this turn without creating the next stage so the next turn automatically opens in deliberate mode with the project ledger and current live state for next-stage planning.";
 
+const STAGE_BOUNDARY_REPEAT_DEFER_MESSAGE =
+  "Repeated stage creation in the same fast turn is blocked: stop calling context__workspace now and end this turn without further tool calls so the next turn opens in deliberate mode.";
+
 const FAST_UNFINISHED_STAGE_CLOSE_DEFER_MESSAGE =
   "This stage still has unfinished checklist items in fast mode. End this turn without closing so the next turn automatically opens in deliberate mode with the full project ledger to decide whether to continue, adjust the method, suspend, or close.";
 
@@ -979,9 +982,24 @@ export function createWorkspaceTools(
   const store = options.store;
   let lastClosedStageRunId: string | undefined;
   let lastDeferredCreateRunId: string | undefined;
+  let sameRunCreateDeferral: { runId: string; count: number } | undefined;
   let lastDeferredClose:
     | { readonly workspaceId: string; readonly revision: number; readonly runId: string }
     | undefined;
+  const throwCreateDeferral = (
+    context: ToolCallContext,
+    initialMessage: string
+  ): never => {
+    const count =
+      sameRunCreateDeferral?.runId === context.runId
+        ? sameRunCreateDeferral.count + 1
+        : 1;
+    sameRunCreateDeferral = { runId: context.runId, count };
+    options.onFastStageBoundaryDeferred?.(context, "create");
+    throw invalid(
+      count >= 2 ? STAGE_BOUNDARY_REPEAT_DEFER_MESSAGE : initialMessage
+    );
+  };
   const shouldDeferAfterStageClose = (context: ToolCallContext): boolean =>
     options.currentFacts?.(context)?.reasoningMode === "fast" &&
     options.deferSameRunStageCreate?.(context) === true;
@@ -1097,8 +1115,7 @@ export function createWorkspaceTools(
                   lastClosedStageRunId !== undefined &&
                   lastClosedStageRunId === context.runId
                 ) {
-                  options.onFastStageBoundaryDeferred?.(context, "create");
-                  throw invalid(STAGE_BOUNDARY_DEFER_MESSAGE);
+                  throwCreateDeferral(context, STAGE_BOUNDARY_DEFER_MESSAGE);
                 }
                 const alreadyDeferredPriorRun =
                   lastDeferredCreateRunId !== undefined &&
@@ -1106,8 +1123,7 @@ export function createWorkspaceTools(
                 if (!alreadyDeferredPriorRun) {
                   if (options.hasPendingStageBoundary?.(context) === true) {
                     lastDeferredCreateRunId = context.runId;
-                    options.onFastStageBoundaryDeferred?.(context, "create");
-                    throw invalid(STAGE_BOUNDARY_DEFER_MESSAGE);
+                    throwCreateDeferral(context, STAGE_BOUNDARY_DEFER_MESSAGE);
                   }
                   if (options.onFastStageBoundaryDeferred !== undefined) {
                     const active = await store.getActive(context.sessionId);
@@ -1123,8 +1139,7 @@ export function createWorkspaceTools(
                         );
                       if (hasOpenProject) {
                         lastDeferredCreateRunId = context.runId;
-                        options.onFastStageBoundaryDeferred(context, "create");
-                        throw invalid(STAGE_PLANNING_DEFER_MESSAGE);
+                        throwCreateDeferral(context, STAGE_PLANNING_DEFER_MESSAGE);
                       }
                     }
                   }

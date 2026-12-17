@@ -437,6 +437,8 @@ export interface CreateSessionRuntimeInput {
   readonly onSkillAuthorUpdated?: (record: SkillAuthorJobRecord) => void;
   /** Optional hook notified when a `skill__author` job reaches a terminal state. */
   readonly onSkillAuthorCompleted?: (record: SkillAuthorJobRecord) => void;
+  /** When false, disables derived-skill authoring, management tools, and derived-skill tail indexing. Defaults to true. */
+  readonly skillDerivationEnabled?: boolean;
   /** Optional read-only snapshot of recent `reflex__design` jobs for the volatile context tail. */
   readonly readReflexDesignJobs?: (sessionId: string) => readonly ReflexDesignJobRecord[];
   /** True while this session is inside an action-paused `macro_retrospective` turn. */
@@ -2268,6 +2270,7 @@ export async function createSessionRuntime(
   };
   const resolveInstalledSkill = (handle: string): SkillRef | undefined =>
     resolveInstalledSkillImpl(handle);
+  const skillDerivationEnabled = input.skillDerivationEnabled !== false;
   const sessionBudget = input.resumeBudget ?? DEFAULT_RESUME_BUDGET;
   const sessionRegistry = input.skillRegistry ?? input.stores.registry;
   const skills = createSkillLayer({
@@ -2280,36 +2283,41 @@ export async function createSessionRuntime(
       : { gameVersion: actualGameVersion }),
     executionBindings,
     budget: sessionBudget,
+    managementEnabled: skillDerivationEnabled,
     onSkillRefMutated: indexLiveSkillRef,
-    authoringSubagent: {
-      model: input.blueprintModel ?? input.model,
-      modelName: input.profiles.deliberate.model,
-      // Empirical benchmark with strict tail thinkingGuidance: high effort achieves
-      // 100% validation pass rate with lower total latency and higher JS quality than low/disabled.
-      reasoning: {
-        enabled: true,
-        effort: "high",
-      },
-      principalKey: input.profileId,
-      ...(input.skillAuthorStore === undefined
-        ? {}
-        : { store: input.skillAuthorStore }),
-      ...(input.skillAuthorScopeKey === undefined
-        ? {}
-        : { storeScopeKey: input.skillAuthorScopeKey }),
-      ...(input.onSkillAuthorUpdated === undefined
-        ? {}
-        : { onJobUpdated: input.onSkillAuthorUpdated }),
-      // Author completion can publish a candidate without going through the
-      // management tool, so refresh the learned-skill tail here as well.
-      onJobCompleted: (record) => {
-        try {
-          input.onSkillAuthorCompleted?.(record);
-        } finally {
-          onSkillIndexMutated?.();
+    ...(skillDerivationEnabled
+      ? {
+          authoringSubagent: {
+            model: input.blueprintModel ?? input.model,
+            modelName: input.profiles.deliberate.model,
+            // Empirical benchmark with strict tail thinkingGuidance: high effort achieves
+            // 100% validation pass rate with lower total latency and higher JS quality than low/disabled.
+            reasoning: {
+              enabled: true,
+              effort: "high",
+            },
+            principalKey: input.profileId,
+            ...(input.skillAuthorStore === undefined
+              ? {}
+              : { store: input.skillAuthorStore }),
+            ...(input.skillAuthorScopeKey === undefined
+              ? {}
+              : { storeScopeKey: input.skillAuthorScopeKey }),
+            ...(input.onSkillAuthorUpdated === undefined
+              ? {}
+              : { onJobUpdated: input.onSkillAuthorUpdated }),
+            // Author completion can publish a candidate without going through the
+            // management tool, so refresh the learned-skill tail here as well.
+            onJobCompleted: (record) => {
+              try {
+                input.onSkillAuthorCompleted?.(record);
+              } finally {
+                onSkillIndexMutated?.();
+              }
+            },
+          },
         }
-      },
-    },
+      : {}),
     clock,
   });
   disposeSkillAuthor = async () => {
@@ -4045,7 +4053,7 @@ export async function createSessionRuntime(
       packages: [
         ...createReferenceToolPackages(),
         ...createCognitiveLearningToolPackages(),
-        createSkillToolPackage(),
+        createSkillToolPackage({ skillDerivationEnabled }),
         workspacePlanningPackage,
         memoryAccessPackage,
         spatialBlueprintPackage,
@@ -4628,6 +4636,7 @@ export async function createSessionRuntime(
         // refreshed on mutation, never per turn, and is absent when the
         // session has no derived Skills (zero token overhead).
         if (
+          skillDerivationEnabled &&
           cachedDerivedSkillIndex !== undefined &&
           cachedDerivedSkillIndex.length > 0
         ) {

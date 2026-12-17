@@ -768,8 +768,10 @@ describe("Session Spec store", () => {
           modeDefaults: { first_run: "deliberate" },
           reflexEnabled: true,
           reflexCooldownSeconds: 0,
+          skillDerivationEnabled: true,
         },
       }),
+      sessionSpec({ brief: {}, limits: {}, driver: { skillDerivationEnabled: false } }),
       sessionSpec({ brief: {}, limits: {}, driver: {} }),
       sessionSpec({ grants: { allowedNamespaces: [] } }),
     ];
@@ -812,6 +814,7 @@ describe("Session Spec store", () => {
         driver: { modeDefaults: { first_run: "deep" as never } },
       }),
       sessionSpec({ driver: { reflexEnabled: "yes" as never } }),
+      sessionSpec({ driver: { skillDerivationEnabled: "yes" as never } }),
       sessionSpec({ driver: { idleHeartbeatSeconds: -1 } }),
       sessionSpec({ driver: { shortActionWaitMs: -1 } }),
       sessionSpec({ driver: { shortActionWaitMs: 1.5 } }),

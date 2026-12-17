@@ -139,46 +139,63 @@ const SKILL_AUTHORING_GUIDE_CONTENT = [
  * Progressive-disclosure metadata for the stable skill bridge and management
  * tool. It documents already-registered tools; loading it authorizes nothing.
  */
-export function createSkillToolPackage(): ToolPackageInput {
+export function createSkillToolPackage(options?: {
+  readonly skillDerivationEnabled?: boolean;
+}): ToolPackageInput {
+  const derivationEnabled = options?.skillDerivationEnabled !== false;
   return {
     manifest: {
       id: "skill-access",
       version: "1.0.0",
       title: "Skill access",
-      description:
-        "Discover authorized Skills, execute one exact Skill or one one-shot sequence, observe or cancel its execution, read a bounded result, and perform one Skill management operation.",
+      description: derivationEnabled
+        ? "Discover authorized Skills, execute one exact Skill or one one-shot sequence, observe or cancel its execution, read a bounded result, and perform one Skill management operation."
+        : "Discover authorized Skills, execute one exact Skill or one one-shot sequence, observe or cancel its execution, and read a bounded result.",
       tags: ["skill", "capability", "execution"],
-      toolNames: [
-        "skill__execute",
-        "skill__sequence",
-        "skill__status",
-        "skill__cancel",
-        "skill__result",
-        "skill__manage",
-        "skill__author",
-      ],
-      quickGuide:
-        "skill__execute runs one discovered Skill by readable skill name from capability__list or sk_N plus inputs. Issue at most one mutating skill__execute or skill__sequence call per turn. You may issue independent read-only skill__execute calls in parallel in one turn. Active executions auto notify on completion so never poll skill__status or schedule wakeups to wait; use skill__queue_next or end turn. skill__sequence runs 1 to 16 ordered steps back to back in one turn (e.g. homogeneous batches, parameterized repeats, or ordered chains) with $from step refs and optional when, avoiding per-step model round-trips. skill__status cancel result take executionId. To author, revise, merge, or review derived JS Skills (`ludens.skill-js`) asynchronously without blocking live gameplay (including after learning_opportunity signals or ludens.learning.opportunity wakeups when you choose to abstract a repeated workflow or failure workaround), call skill__author({ mode: 'derive' | 'revise' | 'merge' | 'retire_review', intent, targetSkills?, desiredSkillId? }) — returns immediately and auto-notifies when validated. For event-triggered standing reflexes, use reflex__design instead. Use skill__manage for direct single ops (promote_after_trial, record_trial, publish, inspect, retire); system_tools__read packageId skill-access documentId skill-authoring-guide documents schema-1 JS authoring. Discover via capability__list and read inputs via resource__read section inputContract.",
-      documents: [
-        {
-          id: SKILL_AUTHORING_GUIDE_DOC_ID,
-          title: "Derived Skill authoring and publishing guide",
-        },
-      ],
+      toolNames: derivationEnabled
+        ? [
+            "skill__execute",
+            "skill__sequence",
+            "skill__status",
+            "skill__cancel",
+            "skill__result",
+            "skill__manage",
+            "skill__author",
+          ]
+        : [
+            "skill__execute",
+            "skill__sequence",
+            "skill__status",
+            "skill__cancel",
+            "skill__result",
+          ],
+      quickGuide: derivationEnabled
+        ? "skill__execute runs one discovered Skill by readable skill name from capability__list or sk_N plus inputs. Issue at most one mutating skill__execute or skill__sequence call per turn. You may issue independent read-only skill__execute calls in parallel in one turn. Active executions auto notify on completion so never poll skill__status or schedule wakeups to wait; use skill__queue_next or end turn. skill__sequence runs 1 to 16 ordered steps back to back in one turn (e.g. homogeneous batches, parameterized repeats, or ordered chains) with $from step refs and optional when, avoiding per-step model round-trips. skill__status cancel result take executionId. To author, revise, merge, or review derived JS Skills (`ludens.skill-js`) asynchronously without blocking live gameplay (including after learning_opportunity signals or ludens.learning.opportunity wakeups when you choose to abstract a repeated workflow or failure workaround), call skill__author({ mode: 'derive' | 'revise' | 'merge' | 'retire_review', intent, targetSkills?, desiredSkillId? }) — returns immediately and auto-notifies when validated. For event-triggered standing reflexes, use reflex__design instead. Use skill__manage for direct single ops (promote_after_trial, record_trial, publish, inspect, retire); system_tools__read packageId skill-access documentId skill-authoring-guide documents schema-1 JS authoring. Discover via capability__list and read inputs via resource__read section inputContract."
+        : "skill__execute runs one discovered Skill by readable skill name from capability__list or sk_N plus inputs. Issue at most one mutating skill__execute or skill__sequence call per turn. You may issue independent read-only skill__execute calls in parallel in one turn. Active executions auto notify on completion so never poll skill__status or schedule wakeups to wait; use skill__queue_next or end turn. skill__sequence runs 1 to 16 ordered steps back to back in one turn (e.g. homogeneous batches, parameterized repeats, or ordered chains) with $from step refs and optional when, avoiding per-step model round-trips. skill__status cancel result take executionId. For event-triggered standing reflexes, use reflex__design instead. Discover via capability__list and read inputs via resource__read section inputContract.",
+      documents: derivationEnabled
+        ? [
+            {
+              id: SKILL_AUTHORING_GUIDE_DOC_ID,
+              title: "Derived Skill authoring and publishing guide",
+            },
+          ]
+        : [],
     },
-    documents: [
-      {
-        id: SKILL_AUTHORING_GUIDE_DOC_ID,
-        title: "Derived Skill authoring and publishing guide",
-        sections: [
+    documents: derivationEnabled
+      ? [
           {
-            id: "workflow",
-            title: "Derived Skill lifecycle and schema-1 JS format",
-            content: SKILL_AUTHORING_GUIDE_CONTENT,
+            id: SKILL_AUTHORING_GUIDE_DOC_ID,
+            title: "Derived Skill authoring and publishing guide",
+            sections: [
+              {
+                id: "workflow",
+                title: "Derived Skill lifecycle and schema-1 JS format",
+                content: SKILL_AUTHORING_GUIDE_CONTENT,
+              },
+            ],
           },
-        ],
-      },
-    ],
+        ]
+      : [],
   };
 }
 
@@ -269,6 +286,8 @@ export interface SkillLayerOptions {
    * Defaults to `["ludens.skill-js"]`.
    */
   readonly allowedDerivedFormats?: readonly DerivedSkillArtifactFormat[];
+  /** When false, disables skill__manage and skill__author tool creation. Defaults to true. */
+  readonly managementEnabled?: boolean;
   readonly clock?: () => number;
 }
 
@@ -582,7 +601,10 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
     compatibility: "compatible_or_unknown",
     clock,
   });
-  const managementTools = createSkillManagementTools({
+  const managementTools =
+    options.managementEnabled === false
+      ? []
+      : createSkillManagementTools({
     registry: options.registry,
     reader: {
       async getExact(ref) {
