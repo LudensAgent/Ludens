@@ -22,6 +22,7 @@ import {
 import {
   describeDataSchema,
   describeSignature,
+  truncateSignature,
 } from "@ludensagent/capabilities/validation/schema-description";
 import type {
   ContextEntry,
@@ -61,7 +62,7 @@ const MAX_ENTRY_CONTENT_CHARS = 100_000;
 const MAX_TOOL_NAME_CHARS = 200;
 const MAX_ISSUE_MESSAGE_CHARS = 300;
 const MAX_AVAILABILITY_REASON_CHARS = 300;
-const MAX_SIGNATURE_CHARS = 300;
+const MAX_SIGNATURE_CHARS = 480;
 const MAX_PAGE_ISSUES = 16;
 
 const NO_BINDING_PROOF =
@@ -568,14 +569,11 @@ function toolNameOf(
 const SIGNATURE_TRUNCATION = " ...(truncated; read inputContract)";
 
 function signatureText(skillId: string, params: string): string {
-  const text = `${skillId}(${params})`;
-  if (text.length <= MAX_SIGNATURE_CHARS) {
-    return text;
-  }
-  const limit = MAX_SIGNATURE_CHARS - SIGNATURE_TRUNCATION.length;
-  // Never split a surrogate pair in a Skill or field name.
-  const end = isSurrogateBoundary(text, limit) ? limit : limit - 1;
-  return `${text.slice(0, end)}${SIGNATURE_TRUNCATION}`;
+  return truncateSignature(
+    `${skillId}(${params})`,
+    MAX_SIGNATURE_CHARS,
+    SIGNATURE_TRUNCATION,
+  );
 }
 
 function descriptorOf(

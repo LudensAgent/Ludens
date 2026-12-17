@@ -896,10 +896,15 @@ function formatBlueprintCultivationDetails(
   if (substrateTotal === 0) return defects;
   const bareSamples = (compact ? bareSampleCoords.slice(0, 2) : bareSampleCoords).map(formatMaterialCell).join(", ");
   const reach = `${reachableBareCount} within reach${bareCount > 32 ? " among sampled cells" : ""}`;
-  const bare = bareSamples.length === 0 ? `bare ${bareCount}` : `bare ${bareCount} (${reach}; ${bareSamples})`;
+  const substrateNote = report.bareSubstrateLabel === undefined ? "" : `${report.bareSubstrateLabel}; `;
+  const bare = bareSamples.length === 0
+    ? report.bareSubstrateLabel === undefined ? `bare ${bareCount}` : `bare ${bareCount} (${report.bareSubstrateLabel})`
+    : `bare ${bareCount} (${substrateNote}${reach}; ${bareSamples})`;
   const crops = compact ? "" : Object.entries(matureByCrop).map(([crop, count]) => `${crop} x${count}`).join(", ");
   const mature = crops.length === 0 ? `mature ${matureCount}` : `mature ${matureCount} (${crops})`;
-  const growing = bareCount > 0 && growingCount === 0 ? "growing 0 (no crops regenerating)" : `growing ${growingCount}`;
+  const growing = bareCount > 0 && growingCount === 0 && unverifiedStageCount === 0
+    ? "growing 0 (no crops regenerating)"
+    : `growing ${growingCount}`;
   const plantables = resolveCarriedPlantables(report, carriedCounts);
   const stock = plantables.length === 0 ? "" :
     `, carried plantables: ${plantables.map(({ item, count }) => `${item} x${count}`).join(", ")}`;
@@ -1332,12 +1337,13 @@ function resolveBlueprintDesignerReasoning(
   return { enabled: true, effort: "low" };
 }
 
-const MAX_COMPACT_ENUM_VALUES = 10;
-const MAX_COMPACT_ENUM_TAG_CHARS = 100;
-const MAX_COMPACT_OBJECT_FIELDS = 6;
-const MAX_COMPACT_OBJECT_SUMMARY_CHARS = 112;
-const MAX_COMPACT_ARRAY_ITEM_CHARS = 112;
-const MAX_COMPACT_DEPTH = 2;
+const MAX_COMPACT_ENUM_VALUES = 12;
+const MAX_COMPACT_ENUM_TAG_CHARS = 180;
+const MAX_COMPACT_OBJECT_FIELDS = 12;
+const MAX_COMPACT_OBJECT_SUMMARY_CHARS = 260;
+const MAX_COMPACT_ARRAY_ITEM_CHARS = 280;
+const MAX_COMPACT_DEPTH = 3;
+const COMPACT_SENTINEL_UPPER_BOUND = 1_000_000;
 const OPTIONAL_BOOL_ALTERNATIVE_RE = /,\s*or\s+([A-Za-z_][A-Za-z0-9_]*)=true\s*$/;
 const COMPACT_OMIT_OPTIONAL_RE =
   /\b(?:optional disambiguation|omit unless disambiguating)\b/i;
@@ -1355,26 +1361,41 @@ function compactEnumTag(
   schema: SkillScalarSchema,
 ): string {
   const values = schema.enum;
-  if (
-    !Array.isArray(values) ||
-    values.length === 0 ||
-    values.length > MAX_COMPACT_ENUM_VALUES
-  ) {
+  if (!Array.isArray(values) || values.length === 0) {
     return "";
   }
-  const enumTag = `{${values.map((value) => JSON.stringify(value)).join("|")}}`;
-  return enumTag.length <= MAX_COMPACT_ENUM_TAG_CHARS ? enumTag : "";
+  if (values.length <= MAX_COMPACT_ENUM_VALUES) {
+    const full = `{${values.map((value) => JSON.stringify(value)).join("|")}}`;
+    if (full.length <= MAX_COMPACT_ENUM_TAG_CHARS) return full;
+  }
+  const kept: string[] = [];
+  const cap = Math.min(values.length, MAX_COMPACT_ENUM_VALUES);
+  for (let i = 0; i < cap; i += 1) {
+    const serialized = JSON.stringify(values[i]);
+    const remaining = values.length - (kept.length + 1);
+    const suffix = remaining > 0 ? `|+${remaining}` : "";
+    const candidate = `{${[...kept, serialized].join("|")}${suffix}}`;
+    if (candidate.length > MAX_COMPACT_ENUM_TAG_CHARS) break;
+    kept.push(serialized);
+  }
+  if (kept.length === 0) return "";
+  const remaining = values.length - kept.length;
+  return remaining > 0
+    ? `{${kept.join("|")}|+${remaining}}`
+    : `{${kept.join("|")}}`;
 }
 
 /**
  * Render one schema as a compact tag body without the leading `:`. Objects
  * and arrays are expanded until `MAX_COMPACT_DEPTH` so nested call shapes stay
- * readable in the base-skill catalog; deeper shapes fall back to `obj`/`arr`.
+ * readable in the base-skill catalog; deeper shapes resolve shared type
+ * aliases when available or fall back to `obj`/`arr`.
  */
 function compactSchemaBodyTag(
   schema: ContractDefinition["input"],
   depth: number,
   maxObjectChars = MAX_COMPACT_OBJECT_SUMMARY_CHARS,
+  aliases?: ReadonlyMap<string, string>,
 ): string | undefined {
   switch (schema.type) {
     case "string":
@@ -1383,7 +1404,7 @@ function compactSchemaBodyTag(
       let tag = schema.integer === true ? "int" : "num";
       const { minimum, maximum } = schema;
       const hasMinimum = Number.isFinite(minimum);
-      const hasMaximum = Number.isFinite(maximum);
+      const hasMaximum = Number.isFinite(maximum) && (maximum as number) < COMPACT_SENTINEL_UPPER_BOUND;
       if (hasMinimum && hasMaximum) {
         tag += `[${minimum}..${maximum}]`;
       } else if (hasMinimum) {
@@ -1398,8 +1419,16 @@ function compactSchemaBodyTag(
     case "null":
       return "null";
     case "object": {
-      if (depth >= MAX_COMPACT_DEPTH) return "obj";
-      return compactObjectTag(schema, depth + 1, maxObjectChars) ?? "obj";
+      if (depth >= MAX_COMPACT_DEPTH) {
+        if (aliases !== undefined && aliases.size > 0) {
+          const flat = compactObjectTag(schema, depth + 1, maxObjectChars, aliases);
+          if (flat !== undefined && aliases.has(flat)) return aliases.get(flat)!;
+        }
+        return "obj";
+      }
+      const rendered = compactObjectTag(schema, depth + 1, maxObjectChars, aliases);
+      if (rendered === undefined) return "obj";
+      return aliases?.get(rendered) ?? rendered;
     }
     case "array": {
       const tag =
@@ -1411,6 +1440,7 @@ function compactSchemaBodyTag(
         schema.items,
         depth + 1,
         MAX_COMPACT_ARRAY_ITEM_CHARS,
+        aliases,
       );
       if (
         itemTag === undefined ||
@@ -1429,8 +1459,9 @@ function compactSchemaBodyTag(
 function compactSchemaTypeTag(
   schema: ContractDefinition["input"],
   depth = 0,
+  aliases?: ReadonlyMap<string, string>,
 ): string {
-  const body = compactSchemaBodyTag(schema, depth);
+  const body = compactSchemaBodyTag(schema, depth, MAX_COMPACT_OBJECT_SUMMARY_CHARS, aliases);
   return body === undefined ? "" : `:${body}`;
 }
 
@@ -1459,6 +1490,7 @@ function compactObjectTag(
   schema: Extract<ContractDefinition["input"], { type: "object" }>,
   fieldDepth: number,
   maxChars = MAX_COMPACT_OBJECT_SUMMARY_CHARS,
+  aliases?: ReadonlyMap<string, string>,
 ): string | undefined {
   const entries = compactObjectFieldEntries(schema);
   if (entries.length === 0) return undefined;
@@ -1466,7 +1498,7 @@ function compactObjectTag(
   for (let index = 0; index < entries.length; index += 1) {
     const [name, field] = entries[index]!;
     if (parts.length >= MAX_COMPACT_OBJECT_FIELDS) break;
-    const rendered = `${name}${compactSchemaTypeTag(field, fieldDepth)}`;
+    const rendered = `${name}${compactSchemaTypeTag(field, fieldDepth, aliases)}`;
     const hasMore = index < entries.length - 1;
     const candidate = `{${[...parts, rendered].join(",")}${hasMore ? ",..." : ""}}`;
     if (candidate.length > maxChars) break;
@@ -1477,9 +1509,70 @@ function compactObjectTag(
   return parts.length < entries.length ? `{${joined},...}` : `{${joined}}`;
 }
 
+/**
+ * Collect repeated leaf nested object shapes across a catalog of input schemas
+ * and hoist them into short deterministic aliases (`Pos`, `Vec`, `T1`, ...).
+ */
+export function collectCompactTypeAliases(
+  schemas: ReadonlyArray<ContractDefinition["input"] | undefined>,
+): {
+  readonly aliasByTag: ReadonlyMap<string, string>;
+  readonly definitions: ReadonlyArray<readonly [string, string]>;
+} {
+  const counts = new Map<string, number>();
+  const visit = (schema: ContractDefinition["input"] | undefined, depth: number): void => {
+    if (schema === undefined) return;
+    if (schema.type === "array") {
+      visit(schema.items, depth + 1);
+      return;
+    }
+    if (schema.type !== "object") return;
+    const entries = compactObjectFieldEntries(schema);
+    if (depth >= 1 && entries.length > 0 && entries.every(([, f]) => f.type !== "object" && f.type !== "array")) {
+      const rendered = compactObjectTag(schema, depth + 1);
+      if (rendered !== undefined && rendered.length >= 14 && !rendered.endsWith(",...}")) {
+        counts.set(rendered, (counts.get(rendered) ?? 0) + 1);
+      }
+      return;
+    }
+    for (const [, field] of entries) {
+      visit(field, depth + 1);
+    }
+  };
+  for (const schema of schemas) {
+    visit(schema, 0);
+  }
+  const ranked = [...counts.entries()]
+    .filter(([, count]) => count >= 3)
+    .sort(([tagA, countA], [tagB, countB]) => {
+      const savedA = (countA - 1) * (tagA.length - 4);
+      const savedB = (countB - 1) * (tagB.length - 4);
+      return savedB - savedA || (tagA < tagB ? -1 : tagA > tagB ? 1 : 0);
+    })
+    .slice(0, 6);
+  const aliasByTag = new Map<string, string>();
+  const definitions: [string, string][] = [];
+  let genericIndex = 1;
+  for (const [tag] of ranked) {
+    let name: string;
+    if (tag === "{x:int,y:int,z:int}") {
+      name = "Pos";
+    } else if (tag === "{x:num,y:num,z:num}") {
+      name = "Vec";
+    } else {
+      name = `T${genericIndex}`;
+      genericIndex += 1;
+    }
+    aliasByTag.set(tag, name);
+    definitions.push([name, tag]);
+  }
+  return { aliasByTag, definitions };
+}
+
 export function formatCompactInputParams(
   schema: ContractDefinition["input"] | undefined,
-  maxFields = 7,
+  maxFields = 18,
+  aliases?: ReadonlyMap<string, string>,
 ): string | undefined {
   if (schema === undefined || schema.type !== "object") return undefined;
   const optional = new Set(schema.optional);
@@ -1506,11 +1599,13 @@ export function formatCompactInputParams(
       pairedFlags.add(flag);
     }
   }
+  const anyOfGroups = (schema.requiredAnyOf ?? []).filter((group) => group.length > 0);
+  const anyOfFields = new Set(anyOfGroups.flat());
   const formatField = (
     name: string,
     field: ContractDefinition["input"],
     suffix = "",
-  ): string => `${name}${compactSchemaTypeTag(field)}${suffix}`;
+  ): string => `${name}${compactSchemaTypeTag(field, 0, aliases)}${suffix}`;
   const ordered = [
     ...fields
       .filter(([name]) => !optional.has(name))
@@ -1524,16 +1619,34 @@ export function formatCompactInputParams(
       .filter(
         ([name, field]) =>
           optional.has(name) &&
+          anyOfFields.has(name) &&
+          !altFlagByField.has(name) &&
+          !pairedFlags.has(name) &&
+          !isCompactOmittedOptionalField(field),
+      )
+      .map(([name, field]) => formatField(`${name}?`, field)),
+    ...fields
+      .filter(
+        ([name, field]) =>
+          optional.has(name) &&
+          !anyOfFields.has(name) &&
           !altFlagByField.has(name) &&
           !pairedFlags.has(name) &&
           !isCompactOmittedOptionalField(field),
       )
       .map(([name, field]) => formatField(`${name}?`, field)),
   ];
-  if (ordered.length === 0 || ordered.length <= maxFields) {
-    return ordered.join(", ");
+  const anyOfSuffix =
+    anyOfGroups.length === 0
+      ? ""
+      : `; anyOf(${anyOfGroups.map((group) => group.join("|")).join(", ")})`;
+  if (ordered.length === 0) {
+    return anyOfSuffix.length > 0 ? anyOfSuffix.slice(2) : "";
   }
-  return `${ordered.slice(0, maxFields).join(", ")}, ...`;
+  if (ordered.length <= maxFields) {
+    return `${ordered.join(", ")}${anyOfSuffix}`;
+  }
+  return `${ordered.slice(0, maxFields).join(", ")}, ...${anyOfSuffix}`;
 }
 
 /**
@@ -1555,12 +1668,14 @@ export function formatBaseSkillCatalog(
     readonly skillId: string;
     readonly description: string;
     readonly params?: string;
+    readonly readOnly?: boolean;
   }>,
   maxItems = 120,
+  typeAliases?: ReadonlyArray<readonly [string, string]>,
 ): string {
   const byId = new Map<
     string,
-    { readonly description: string; readonly params?: string }
+    { readonly description: string; readonly params?: string; readonly readOnly?: boolean }
   >();
   for (const entry of entries) {
     const id = entry.skillId.trim();
@@ -1569,6 +1684,7 @@ export function formatBaseSkillCatalog(
     byId.set(id, {
       description: conciseSkillSentence(cleaned),
       ...(entry.params === undefined ? {} : { params: entry.params }),
+      ...(entry.readOnly === true ? { readOnly: true } : {}),
     });
   }
   const sorted = [...byId.entries()]
@@ -1576,11 +1692,17 @@ export function formatBaseSkillCatalog(
     .slice(0, Math.max(0, maxItems));
   if (sorted.length === 0) return "";
   const lines = sorted.map(([id, info]) => {
-    const head = info.params === undefined ? id : `${id}(${info.params})`;
+    const badge = info.readOnly === true ? "[RO] " : "";
+    const head = info.params === undefined ? `${badge}${id}` : `${badge}${id}(${info.params})`;
     return info.description.length > 0 ? `- ${head}: ${info.description}` : `- ${head}`;
   });
+  const typesLine =
+    typeAliases !== undefined && typeAliases.length > 0
+      ? [`Types: ${typeAliases.map(([name, def]) => `${name}=${def}`).join("; ")}`]
+      : [];
   return [
-    "Base skills (call by skillId; capability__list/resource__read for nested schemas):",
+    "Base skills (call by skillId via skill__execute/skill__sequence/skill__queue_next — never pass direct tools like resource__query/blueprint__plan; [RO]=read-only; capability__list/resource__read for full schemas):",
+    ...typesLine,
     ...lines,
   ].join("\n");
 }
@@ -2205,7 +2327,9 @@ export async function createSessionRuntime(
     readonly skillId: string;
     readonly description: string;
     readonly params?: string;
+    readonly readOnly?: boolean;
   }[] = [];
+  let baseCatalogTypeAliases: ReadonlyArray<readonly [string, string]> = [];
   type DiscoveryItem = Awaited<ReturnType<typeof skills.discovery.list>>["items"][number];
   const rankActive = (item: DiscoveryItem) => {
     const registration = item.owner.registration;
@@ -2388,15 +2512,31 @@ export async function createSessionRuntime(
     for (const [key, { item }] of scan.primaryActive) {
       primaryActiveRefByKey.set(key, item.ref);
     }
-    for (const { item } of scan.primaryBase.values()) {
+    const primaryBaseItems = [...scan.primaryBase.values()].map(({ item }) => {
       const contract = item.inputContract === undefined
         ? undefined
         : contractsByRef.get(`${item.inputContract.id}@${item.inputContract.version}`);
-      const params = formatCompactInputParams(contract?.input);
+      return { item, inputSchema: contract?.input };
+    });
+    const collectedAliases = collectCompactTypeAliases(
+      primaryBaseItems.map(({ inputSchema }) => inputSchema),
+    );
+    baseCatalogTypeAliases = collectedAliases.definitions;
+    for (const { item, inputSchema } of primaryBaseItems) {
+      const registration = item.owner.registration;
+      const readOnly = registration?.status === "registered" && executionBindings.some(binding =>
+        binding.readOnly === true &&
+        binding.bindingKey === registration.implementation.bindingKey &&
+        binding.implementationId === registration.implementation.implementationId &&
+        binding.implementationVersion === registration.implementation.implementationVersion &&
+        (binding.registrationId === undefined || binding.registrationId === registration.registrationId) &&
+        (binding.providerRegistrationRevision === undefined || binding.providerRegistrationRevision === registration.providerRegistrationRevision));
+      const params = formatCompactInputParams(inputSchema, undefined, collectedAliases.aliasByTag);
       activeBaseCatalogEntries.push({
         skillId: item.ref.skillId,
         description: item.description,
         ...(params === undefined ? {} : { params }),
+        ...(readOnly ? { readOnly: true } : {}),
       });
     }
     const highestOpenCandidateRevision = new Map<string, number>();
@@ -4258,7 +4398,7 @@ export async function createSessionRuntime(
     storage: input.stores.sessionStorage,
     prompts: stableSkillCatalogPrompts(
       input.prompts,
-      formatBaseSkillCatalog(activeBaseCatalogEntries),
+      formatBaseSkillCatalog(activeBaseCatalogEntries, undefined, baseCatalogTypeAliases),
     ),
     profiles: input.profiles,
     // Repetition and spatial dwell observations are available in the runtime context tail.
@@ -4410,8 +4550,9 @@ export async function createSessionRuntime(
         }
         const apronReports = readNearbyApronReports();
         if (apronReports.length > 0) {
-          const hasFacilityApron = apronReports.some(({ blueprintId }) => !blueprintId.startsWith("anchor:"));
-          const lines = apronReports.slice(0, 3).map((report) =>
+          const displayedAprons = apronReports.slice(0, 3);
+          const hasFacilityApron = displayedAprons.some(({ blueprintId }) => !blueprintId.startsWith("anchor:"));
+          const lines = displayedAprons.map((report) =>
             `${report.blueprintId} ${JSON.stringify(report.title)}: ${formatFacilityApronDetails(report)}`);
           const more = apronReports.length > lines.length ? ` (+${apronReports.length - lines.length} more locations)` : "";
           const apronBatchOption = hasFacilityApron
@@ -4961,13 +5102,14 @@ export async function createSessionRuntime(
         const apronReports = readNearbyApronReports();
         let facilityPerimeterFact: string | undefined;
         if (apronReports.length > 0 && baseFacts?.facilityPerimeterFact === undefined) {
-          const hasFacilityApron = apronReports.some(({ blueprintId }) => !blueprintId.startsWith("anchor:"));
+          const displayedAprons = apronReports.slice(0, 2);
+          const hasFacilityApron = displayedAprons.some(({ blueprintId }) => !blueprintId.startsWith("anchor:"));
           const prefix = "Facility perimeter terrain fact: ";
           const suffix = hasFacilityApron
             ? "; blueprint__plan apron_batch, blueprint__design, or context__agenda remain optional."
             : "; blueprint__design or context__agenda remain optional.";
-          const budget = 300 - prefix.length - suffix.length;
-          const lines = apronReports.slice(0, 2).map((report) =>
+          const budget = 380 - prefix.length - suffix.length;
+          const lines = displayedAprons.map((report) =>
             `${report.blueprintId}: ${formatFacilityApronDetails(report, true)}`.replace(/\s+/g, " "));
           const combined = lines.join(" | ");
           const detail = combined.length <= budget ? combined : truncateHandoffText(lines[0]!, budget);
@@ -4998,11 +5140,20 @@ export async function createSessionRuntime(
               ? `Cultivated plot fact: space total ${totalSpaceSubstrate} substrate cells across ${allSpaceCultivation.length} ${allSpaceCultivation.length === 1 ? "plot" : "plots"} (${allSpaceCultivation.slice(0, 3).map((r) => `${r.blueprintId}:${r.substrateTotal}`).join(", ")}).`
               : undefined
         );
-        if (placed.size === 0 && facilityPerimeterFact === undefined && accessFact === undefined && cultivatedPlotFact === undefined) {
+        const horizontalBearingLabels =
+          baseFacts?.horizontalBearingLabels ?? environmentFacts.horizontalBearingLabels;
+        if (
+          placed.size === 0 &&
+          facilityPerimeterFact === undefined &&
+          accessFact === undefined &&
+          cultivatedPlotFact === undefined &&
+          horizontalBearingLabels === undefined
+        ) {
           return baseFacts;
         }
         return {
           ...baseFacts,
+          ...(horizontalBearingLabels === undefined ? {} : { horizontalBearingLabels }),
           ...(accessFact === undefined ? {} : { localAccessFrictionFact: accessFact }),
           ...(placed.size === 0 ? {} : { placedAssetCounts: baseFacts?.placedAssetCounts ?? placed }),
           ...(facilityPerimeterFact === undefined ? {} : {

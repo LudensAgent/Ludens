@@ -22,6 +22,7 @@ import {
 } from "@ludensagent/composition/skills";
 import {
   buildInstalledSkillResolver,
+  collectCompactTypeAliases,
   createExecutionRepetitionTracker,
   createSessionRuntime,
   createSpatialDwellTracker,
@@ -3143,7 +3144,7 @@ describe("createSessionRuntime", () => {
         now += 15_001;
         await waitFor(/Observed completed blueprint plot state:[^\n]*minor missing solid cells 1.*post@\(14,0,12\)/);
         assert.match(context, signal);
-        assert.match(context, /tilled 5\/5, bare 2 \(2 within reach; \(1,0,0\), \(0,0,0\)\), mature 1 \(grain x1\), growing 1, unverified 1/);
+        assert.match(context, /tilled 5\/5, bare 2 \(bed; 2 within reach; \(1,0,0\), \(0,0,0\)\), mature 1 \(grain x1\), growing 1, unverified 1/);
         assert.match(context, /Factual facility state only; replanting bare substrate cells, harvesting mature crops, restoring minor missing cells, setDetour, or context__agenda is optional\./);
         const focusLine = context.match(focus)?.[1];
         assert.match(focusLine ?? "", /bare 2.*\(1,0,0\).*post@\(14,0,12\)/);
@@ -3183,8 +3184,11 @@ describe("createSessionRuntime", () => {
           await read();
           const signalLine = context.match(full)?.[0] ?? "";
           const plotFact = context.match(focus)?.[1] ?? "";
-          assert.match(signalLine, /growing 0 \(no crops regenerating\)/, label);
-          assert.match(plotFact, /growing 0 \(no crops regenerating\)/, label);
+          // Unverified standing crop (i=4) suppresses the false "(no crops regenerating)" claim.
+          assert.match(signalLine, /growing 0, unverified 1/, label);
+          assert.doesNotMatch(signalLine, /no crops regenerating/, label);
+          assert.match(plotFact, /growing 0, unverified 1/, label);
+          assert.doesNotMatch(plotFact, /no crops regenerating/, label);
           assertStock(carried, expected, label);
         }
         baseFacts = undefined;
@@ -6989,17 +6993,17 @@ describe("createSessionRuntime", () => {
         expected: 'mode:str{"b"|"a"|"c"|"d"|"e"|"f"}, level:int[1..3]{1|3}, active:bool{false}',
       },
       {
-        label: "renders up to ten enum values and keeps the 100-character tag boundary",
+        label: "renders up to twelve enum values and keeps the 180-character tag boundary with graceful overflow",
         schema: {
           type: "object",
           fields: {
             level: { type: "number", minimum: 1, maximum: 7, enum: [1, 2, 3, 4, 5, 6, 7] },
-            long: { type: "string", enum: ["0".repeat(97)] },
-            fits: { type: "string", enum: ["0".repeat(96)] },
+            long: { type: "string", enum: ["0".repeat(177)] },
+            fits: { type: "string", enum: ["0".repeat(176)] },
             empty: { type: "string", enum: [] },
           },
         },
-        expected: `level:num[1..7]{1|2|3|4|5|6|7}, long:str, fits:str{"${"0".repeat(96)}"}, empty:str`,
+        expected: `level:num[1..7]{1|2|3|4|5|6|7}, long:str, fits:str{"${"0".repeat(176)}"}, empty:str`,
       },
       {
         label: "shows finite array limits and renders array item tags",
@@ -7088,7 +7092,7 @@ describe("createSessionRuntime", () => {
           'allowedModes?:arr<=4[str{"a"|"b"|"c"|"d"}], materials?:arr<=16[{name:str,count:int}]',
       },
       {
-        label: "renders eight and ten enum values inline and falls back beyond ten",
+        label: "renders up to twelve enum values inline and shows |+N overflow beyond twelve",
         schema: {
           type: "object",
           fields: {
@@ -7099,19 +7103,19 @@ describe("createSessionRuntime", () => {
             tier: {
               type: "number",
               integer: true,
-              enum: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+              enum: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
             },
             mode: {
               type: "string",
-              enum: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"],
+              enum: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n"],
             },
           },
         },
         expected:
-          'bearing:str{"N"|"NE"|"E"|"SE"|"S"|"SW"|"W"|"NW"}, tier:int{1|2|3|4|5|6|7|8|9|10}, mode:str',
+          'bearing:str{"N"|"NE"|"E"|"SE"|"S"|"SW"|"W"|"NW"}, tier:int{1|2|3|4|5|6|7|8|9|10|11|12}, mode:str{"a"|"b"|"c"|"d"|"e"|"f"|"g"|"h"|"i"|"j"|"k"|"l"|+2}',
       },
       {
-        label: "caps nesting at two levels and degrades deeper objects and arrays cleanly",
+        label: "caps nesting at three levels and degrades deeper objects and arrays cleanly",
         schema: {
           type: "object",
           fields: {
@@ -7121,15 +7125,20 @@ describe("createSessionRuntime", () => {
                 b: {
                   type: "object",
                   fields: {
-                    c: { type: "object", fields: { d: { type: "string" } } },
-                    list: { type: "array", items: { type: "number" } },
+                    c: {
+                      type: "object",
+                      fields: {
+                        d: { type: "object", fields: { e: { type: "string" } } },
+                        list: { type: "array", items: { type: "number" } },
+                      },
+                    },
                   },
                 },
               },
             },
           },
         },
-        expected: "a:{b:{c:obj,list:arr}}",
+        expected: "a:{b:{c:{d:obj,list:arr}}}",
       },
       {
         label: "omits array item tags when no item object field fits the per-array cap",
@@ -7142,7 +7151,7 @@ describe("createSessionRuntime", () => {
               items: {
                 type: "object",
                 fields: {
-                  ["x".repeat(110)]: { type: "string" },
+                  ["x".repeat(280)]: { type: "string" },
                 },
               },
             },
@@ -7151,7 +7160,7 @@ describe("createSessionRuntime", () => {
         expected: "entries:arr<=8",
       },
       {
-        label: "keeps the first six object fields and marks omitted fields with an ellipsis",
+        label: "keeps the first twelve object fields and marks omitted fields with an ellipsis",
         schema: {
           type: "object",
           fields: {
@@ -7166,29 +7175,35 @@ describe("createSessionRuntime", () => {
                 f: { type: "null" },
                 g: { type: "null" },
                 h: { type: "null" },
+                i: { type: "null" },
+                j: { type: "null" },
+                k: { type: "null" },
+                l: { type: "null" },
+                m: { type: "null" },
+                n: { type: "null" },
               },
-              optional: ["h"],
+              optional: ["n"],
             },
           },
         },
-        expected: "wide:{a:null,b:null,c:null,d:null,e:null,f:null,...}",
+        expected: "wide:{a:null,b:null,c:null,d:null,e:null,f:null,g:null,h:null,i:null,j:null,k:null,l:null,...}",
       },
       {
-        label: "truncates an object once the next field would exceed 112 characters",
+        label: "truncates an object once the next field would exceed 260 characters",
         schema: {
           type: "object",
           fields: {
             bounded: {
               type: "object",
               fields: {
-                first: { type: "string", enum: ["0123456789".repeat(5)] },
-                second: { type: "string", enum: ["0123456789".repeat(5)] },
+                first: { type: "string", enum: ["0123456789".repeat(14)] },
+                second: { type: "string", enum: ["0123456789".repeat(14)] },
                 third: { type: "string" },
               },
             },
           },
         },
-        expected: `bounded:{first:str{"${"0123456789".repeat(5)}"},...}`,
+        expected: `bounded:{first:str{"${"0123456789".repeat(14)}"},...}`,
       },
       {
         label: "falls back to :obj when no object field fits the summary budget",
@@ -7197,7 +7212,7 @@ describe("createSessionRuntime", () => {
           fields: {
             big: {
               type: "object",
-              fields: { ["x".repeat(110)]: { type: "string" } },
+              fields: { ["x".repeat(260)]: { type: "string" } },
             },
           },
         },
@@ -7389,7 +7404,23 @@ describe("createSessionRuntime", () => {
         },
         maxFields: 7,
         expected:
-          'steps:arr<=48[{kind:str{"place"|"mine"|"use_item"},position?:obj,positions?:arr<=48,item?:str,tool?:obj,extraA?:str,...}], furnaceSteps?:arr<=32[{kind:str{"inspect"|"put_input"|"put_fuel"|"wait_output"|"take_output"|"take_input"|"take_fuel"},...}]',
+          'steps:arr<=48[{kind:str{"place"|"mine"|"use_item"},position?:{x:int},positions?:arr<=48,item?:str,tool?:{item:str},extraA?:str,extraB?:str}], furnaceSteps?:arr<=32[{kind:str{"inspect"|"put_input"|"put_fuel"|"wait_output"|"take_output"|"take_input"|"take_fuel"},count?:int[1..4096]}]',
+      },
+      {
+        label: "renders requiredAnyOf groups and drops giant sentinel upper bounds",
+        schema: {
+          type: "object",
+          fields: {
+            fromEntityId: { type: "string" },
+            fromPosition: { type: "object", fields: { x: { type: "number" }, y: { type: "number" }, z: { type: "number" } } },
+            stateId: { type: "number", integer: true, minimum: 0, maximum: 9_007_199_254_740_991 },
+            budgetMs: { type: "number", integer: true, minimum: 1, maximum: 10_000_000 },
+          },
+          optional: ["fromEntityId", "fromPosition", "stateId", "budgetMs"],
+          requiredAnyOf: [["fromEntityId", "fromPosition"]],
+        },
+        expected:
+          "fromEntityId?:str, fromPosition?:{x:num,y:num,z:num}, stateId?:int>=0, budgetMs?:int>=1; anyOf(fromEntityId|fromPosition)",
       },
     ];
     for (const entry of paramCases) {
@@ -7399,6 +7430,46 @@ describe("createSessionRuntime", () => {
         entry.label
       );
     }
+
+    // Type-alias hoisting, [RO] badge, and Types: legend in formatBaseSkillCatalog
+    const posSchema = {
+      type: "object" as const,
+      fields: {
+        x: { type: "number" as const, integer: true },
+        y: { type: "number" as const, integer: true },
+        z: { type: "number" as const, integer: true },
+      },
+    };
+    const slotSchema = {
+      type: "object" as const,
+      fields: {
+        namespace: { type: "string" as const, enum: ["window", "player"] },
+        slot: { type: "number" as const, integer: true, minimum: 0, maximum: 200 },
+      },
+    };
+    const schemas: readonly NonNullable<Parameters<typeof formatCompactInputParams>[0]>[] = [
+      { type: "object", fields: { at: posSchema, src: slotSchema } },
+      { type: "object", fields: { to: posSchema, dst: slotSchema } },
+      { type: "object", fields: { origin: posSchema, pick: slotSchema } },
+    ];
+    const collected = collectCompactTypeAliases(schemas);
+    assert.ok(collected.definitions.some(([name, def]) => name === "Pos" && def === "{x:int,y:int,z:int}"));
+    assert.ok(collected.definitions.some(([, def]) => def === '{namespace:str{"window"|"player"},slot:int[0..200]}'));
+    const aliasedParams = formatCompactInputParams(schemas[0], undefined, collected.aliasByTag);
+    assert.match(aliasedParams ?? "", /^at:Pos, src:T\d+$/);
+
+    const catalogBlock = formatBaseSkillCatalog(
+      [
+        { skillId: "world.inspect", params: aliasedParams, description: "Read nearby blocks.", readOnly: true },
+        { skillId: "block.place", params: aliasedParams, description: "Place one block." },
+      ],
+      undefined,
+      collected.definitions,
+    );
+    assert.match(catalogBlock, /never pass direct tools/);
+    assert.match(catalogBlock, /^Types: .*Pos=\{x:int,y:int,z:int\}/m);
+    assert.match(catalogBlock, /^- \[RO\] world\.inspect\(at:Pos, src:T\d+\): Read nearby blocks\.$/m);
+    assert.match(catalogBlock, /^- block\.place\(at:Pos, src:T\d+\): Place one block\.$/m);
   });
 
   it("suppresses dormant active blueprints from the volatile tail unless construction or stage references apply", async () => {

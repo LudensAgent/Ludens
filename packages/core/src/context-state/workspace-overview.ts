@@ -140,6 +140,9 @@ export interface AssetDurabilityReading {
   readonly remaining: number;
   readonly maximum: number;
   readonly stacks: number;
+  /** Lowest single-copy remaining and maximum durability across measured stacks. */
+  readonly minRemaining?: number;
+  readonly minMaximum?: number;
 }
 
 export interface WorkspaceRouteLedgerFacts {
@@ -207,6 +210,8 @@ export interface WorkspaceResourceRateEntry {
  * or potion recovery). Optional; adapters without such resources omit it.
  */
 export interface ResourceMetricDefinition {
+  /** Optional human-readable label used in rendered prose (for example `"food_reserve"` while preserving key `"hunger"`). */
+  readonly displayLabel?: string;
   /** Short display unit label (for example "foodPts", "sat", "MJ"). Defaults to the metric key. */
   readonly unit?: string;
   /** Optional secondary metric displayed alongside this primary metric. */
@@ -323,6 +328,20 @@ export interface WorkspaceRuntimeFacts {
   readonly verifiedStorageAssetCounts?: ReadonlyMap<string, number>;
   /** Optional game-agnostic scalar metric definitions for interchangeable consumable/fuel pools. */
   readonly resourceMetrics?: ResourceMetricCatalog;
+  /**
+   * Optional 8-way bearing labels ordered clockwise from `-Z`
+   * (`[-Z, +X/-Z, +X, +X/+Z, +Z, -X/+Z, -X, -X/-Z]`), e.g. compass directions.
+   */
+  readonly horizontalBearingLabels?: readonly [
+    string,
+    string,
+    string,
+    string,
+    string,
+    string,
+    string,
+    string,
+  ];
   readonly currentPosition?: readonly [number, number, number];
   /** Fresh observed or adapter-reported space from the declared dimension slot. */
   readonly currentSpace?: string;
@@ -568,7 +587,14 @@ function prepareProjectAnchorLine(
   );
   const multiSpacePool = explicitSpaceKeys.size >= 2;
   const candidates = anchors.map(({ id, label, location, space, note }) => {
-    const rawTag = formatAnchorLocationTag(location, facts?.currentPosition, currentSpace, facts?.knownSpaces, space);
+    const rawTag = formatAnchorLocationTag(
+      location,
+      facts?.currentPosition,
+      currentSpace,
+      facts?.knownSpaces,
+      space,
+      facts?.horizontalBearingLabels,
+    );
     const tag =
       multiSpacePool &&
       currentSpace !== undefined &&
@@ -583,7 +609,7 @@ function prepareProjectAnchorLine(
       ? Infinity : Math.max(0, Math.floor(available / (shortNote ? 3 : 2)) - 3);
     const description = `${id} [${truncateOverviewText(label, fieldBudget)}] @ ${truncateOverviewText(location, fieldBudget)}`;
     const suffix = shortNote ? ` (${truncateOverviewText(shortNote, fieldBudget)})` : "";
-    return { id, description, tag, suffix, width: description.length + tag.budgetChars + suffix.length };
+    return { id, label, description, tag, suffix, width: description.length + tag.budgetChars + suffix.length };
   });
   const recent = selectSpatiallyDiverseAnchors(candidates, count, "static");
   // Prefer matching anchors when an omitted qualified anchor can displace a default one
@@ -638,11 +664,16 @@ function prepareProjectAnchorLine(
         bodyText += shown;
         room -= shown.length;
       }
-      visible.forEach(({ id, description, tag, suffix }, index) => {
+      visible.forEach(({ id, label, description, tag, suffix }, index) => {
         appendStatic((index === 0 ? prefix : "; ") + description);
         if (tag.budgetChars <= room && tag.text) {
           text += tag.text;
-          tags.push(id + tag.text);
+          const trimmedLabel = label.trim();
+          const shortLabel =
+            trimmedLabel.length > 0 && trimmedLabel.toLowerCase() !== id.toLowerCase()
+              ? ` (${truncateOverviewText(trimmedLabel, 24)})`
+              : "";
+          tags.push(`${id}${shortLabel}${tag.text}`);
         }
         room = Math.max(0, room - tag.budgetChars);
         appendStatic(suffix);
@@ -677,7 +708,8 @@ function projectApproachLine(approach: WorkingContextApproach) {
 function projectApproachLedgerLine(
   projectWorkspaceId: string,
   fact?: ApproachExpenditureLedgerFact,
-  expanded = false
+  expanded = false,
+  resourceMetrics?: ResourceMetricCatalog,
 ) {
   if (fact?.projectWorkspaceId !== projectWorkspaceId) return undefined;
   const projectSince = fact.projectSinceLastMilestone;
@@ -726,8 +758,11 @@ function projectApproachLedgerLine(
         const unitOf = (kind: "count" | "durability" | "metric", unit?: string) =>
           kind === "durability" ? "dur" : kind === "metric" ? unit ?? "metric" : "units";
         const losses = topLosses.slice(0, expanded ? 4 : 3).map(({ resource, kind, unit, totalConsumed, verifiedStageRunway }) => {
-          const runway = verifiedStageRunway === undefined ? "" : ` (rw ${verifiedStageRunway}stg)`;
-          return `${clipProjectText(resource.replace(/\s+/g, " "), 24)} -${totalConsumed} ${unitOf(kind, unit)}${runway}`;
+          const runway = verifiedStageRunway === undefined ? "" : ` (runway ${verifiedStageRunway} stg)`;
+          const metricLabel = kind === "metric"
+            ? (resolveResourceMetric(resource, resourceMetrics)?.definition.displayLabel ?? resource)
+            : resource;
+          return `${clipProjectText(metricLabel.replace(/\s+/g, " "), 24)} -${totalConsumed} ${unitOf(kind, unit)}${runway}`;
         });
         return `, losses: ${losses.join(", ")}`;
       })()
@@ -798,7 +833,12 @@ function renderProjectHeader(
     | { bodyText: string; text: string; budgetChars: number; liveFocus?: string })[] = [intro];
   let introBudget = intro.length;
   const expandedLedger = runtimeFacts?.isMacroRetrospective === true;
-  const ledger = projectApproachLedgerLine(project.workspaceId, runtimeFacts?.approachLedgerFact, expandedLedger);
+  const ledger = projectApproachLedgerLine(
+    project.workspaceId,
+    runtimeFacts?.approachLedgerFact,
+    expandedLedger,
+    runtimeFacts?.resourceMetrics,
+  );
   if (ledger) {
     const budgetChars = (expandedLedger ? MAX_EXPANDED_APPROACH_LEDGER_CHARS : MAX_APPROACH_LEDGER_CHARS) + 1;
     parts.push({
@@ -1214,6 +1254,7 @@ export function parseAssetDurability(
   mode: "partial" | "complete" = "complete",
 ): ReadonlyMap<string, AssetDurabilityReading> | undefined {
   const readings = new Map<string, AssetDurabilityReading>();
+  const unitMins = new Map<string, { remaining: number; maximum: number }>();
   const addReading = (name: string, remaining: unknown, maximum: unknown, count: number) => {
     if (typeof maximum !== "number" || !Number.isFinite(maximum) || maximum <= 0 ||
       typeof remaining !== "number" || !Number.isFinite(remaining) || remaining < 0 || remaining > maximum ||
@@ -1221,10 +1262,25 @@ export function parseAssetDurability(
     const key = name.trim();
     if (!isValidAssetKey(key)) return;
     const prior = readings.get(key);
+    const priorMin = unitMins.get(key);
+    let minRemaining = remaining;
+    let minMaximum = maximum;
+    if (
+      priorMin !== undefined &&
+      priorMin.maximum > 0 &&
+      (priorMin.remaining / priorMin.maximum < remaining / maximum ||
+        (priorMin.remaining / priorMin.maximum === remaining / maximum && priorMin.remaining < remaining))
+    ) {
+      minRemaining = priorMin.remaining;
+      minMaximum = priorMin.maximum;
+    }
+    unitMins.set(key, { remaining: minRemaining, maximum: minMaximum });
+    const nextStacks = (prior?.stacks ?? 0) + 1;
     readings.set(key, {
       remaining: (prior?.remaining ?? 0) + remaining * count,
       maximum: (prior?.maximum ?? 0) + maximum * count,
-      stacks: (prior?.stacks ?? 0) + 1,
+      stacks: nextStacks,
+      ...(nextStacks > 1 ? { minRemaining, minMaximum } : {}),
     });
   };
   if (typeof value === "string") {
@@ -1402,6 +1458,9 @@ export function resolveResourceMetric(
   const entries = Object.entries(catalog);
   for (const [key, definition] of entries) {
     if (normalizeAssetKey(key) === normalized) return { key, definition };
+    if (definition.displayLabel !== undefined && normalizeAssetKey(definition.displayLabel) === normalized) {
+      return { key, definition };
+    }
   }
   const normalizedLocal = normalizeAssetKey(localAssetKey(trimmed));
   for (const [, definition] of entries) {
@@ -1544,6 +1603,7 @@ function formatNeedHoldings(
 ) {
   const catalog = facts?.resourceMetrics;
   const metric = resolveResourceMetric(resource, catalog);
+  const label = metric?.definition.displayLabel ?? resource;
   const unit = metric?.definition.unit ? ` ${metric.definition.unit}` : "";
   const carried = facts?.assetCounts ?? facts?.reportedAssetCounts;
   const partial = carried === undefined ? facts?.partialAssetCounts : undefined;
@@ -1551,7 +1611,7 @@ function formatNeedHoldings(
   const remembered = facts?.storageAssetCounts;
   const suffix = note === undefined ? "" : ` (${stagePlacement === undefined ? truncateOverviewText(note, 48) : note})`;
   if (!carried && !partial && !verified && !remembered && !stagePlacement) {
-    return metric ? `${resource} ${quantity}${unit}${suffix}` : `${resource} x${quantity}${suffix}`;
+    return metric ? `${label} ${quantity}${unit}${suffix}` : `${label} x${quantity}${suffix}`;
   }
 
   const partialHave = partial && lookupNeedHolding(partial, resource, catalog);
@@ -1575,7 +1635,7 @@ function formatNeedHoldings(
   else if (hasPartialHave || have === undefined || stored === undefined || recalled === undefined) status = "unknown";
   else if (recalled > 0) status = `short ${verifiedShort}${unit} verified; ${recalled}${unit} remembered`;
   else status = `short ${verifiedShort}${unit}`;
-  return `${resource} ${holdings.join(" + ")} / ${quantity}${unit} [${status}]${suffix}`;
+  return `${label} ${holdings.join(" + ")} / ${quantity}${unit} [${status}]${suffix}`;
 }
 
 /** Compares declared targets with carried and confirmed placed quantities, retaining their provenance. */
@@ -1586,13 +1646,14 @@ export function workspaceCarriedNeeds(workspace: WorkingContext, facts?: Workspa
   const reported = facts?.assetCounts === undefined;
   const shortfalls = workspace.needs.flatMap(({ resource, quantity }) => {
     const metric = resolveResourceMetric(resource, catalog);
+    const label = metric?.definition.displayLabel ?? resource;
     const unit = metric?.definition.unit ? ` ${metric.definition.unit}` : "";
     const have = lookupNeedHolding(counts, resource, catalog);
     if (have === undefined) return [];
     const placed = metric ? 0 : confirmedPlacedCount(facts, resource);
     const short = roundMetricValue(quantity - have - placed);
     return short > 0
-      ? [`${resource} short ${short}${unit}${placed > 0 ? ` (after ${placed} placed)` : ""}`]
+      ? [`${label} short ${short}${unit}${placed > 0 ? ` (after ${placed} placed)` : ""}`]
       : [];
   });
   const shortfallNote = shortfalls.length > 0
@@ -1650,6 +1711,7 @@ function formatAnchorLocationTag(
   currentSpace: SpaceIdentity | undefined,
   knownSpaces: WorkspaceRuntimeFacts["knownSpaces"],
   anchorSpaceInput?: string,
+  bearingLabels: readonly string[] = HORIZONTAL_OCTANTS,
 ) {
   const explicitSpaceName = anchorSpaceInput?.trim();
   const candidate = explicitSpaceName
@@ -1677,7 +1739,7 @@ function formatAnchorLocationTag(
     };
     const octant =
       Math.hypot(dx, dz) >= ANCHOR_OCTANT_MIN_HORIZONTAL_M
-        ? HORIZONTAL_OCTANTS[Math.round((Math.atan2(dx, -dz) * 4) / Math.PI + 8) % 8]
+        ? bearingLabels[Math.round((Math.atan2(dx, -dz) * 4) / Math.PI + 8) % 8]
         : undefined;
     const bearing = octant === undefined ? "" : ` ${octant}`;
     text = ` [~${dist}m${bearing}, dx=${signed(dx)}, dy=${signed(dy)}, dz=${signed(dz)}]`;
@@ -2045,7 +2107,12 @@ function workingContextLines(
     runtimeFacts?.spaceFrontierEnvelope !== undefined &&
     runtimeFacts.spaceFrontierEnvelope.totalHorizontalSectors >= 2
   ) {
-    focus(formatSpaceFrontierEnvelopeFact(runtimeFacts.spaceFrontierEnvelope));
+    focus(
+      formatSpaceFrontierEnvelopeFact(
+        runtimeFacts.spaceFrontierEnvelope,
+        runtimeFacts.horizontalBearingLabels,
+      ),
+    );
   }
   if (workspace.lifecycle === "open" && workspace.horizon === "project") {
     focus(`Stage scope fact: active workspace is a long-horizon project. Create a bounded horizon:"stage" workspace for the active phase linked via parentWorkspaceId:"${workspace.workspaceId}". This project remains pinned as the header.`);
@@ -2204,7 +2271,14 @@ function workingContextLines(
     focus("Anchors (reusable checkpoints/routes, editable via removeAnchorIds):");
     const currentSpace = normalizeSpace(runtimeFacts?.currentSpace);
     for (const anchor of workspace.anchors.slice(-6)) {
-      const tag = formatAnchorLocationTag(anchor.location, runtimeFacts?.currentPosition, currentSpace, runtimeFacts?.knownSpaces, anchor.space);
+      const tag = formatAnchorLocationTag(
+        anchor.location,
+        runtimeFacts?.currentPosition,
+        currentSpace,
+        runtimeFacts?.knownSpaces,
+        anchor.space,
+        runtimeFacts?.horizontalBearingLabels,
+      );
       const note = anchor.note === undefined ? "" : ` — ${anchor.note}`;
       const text = `- ${anchor.id} [${anchor.label}]: ${anchor.location}${tag.text}${note}`;
       // Keep later details in the combined overview stable as the observer moves.
@@ -2226,27 +2300,28 @@ function workingContextLines(
       const { resource, quantity, note } = need;
       const catalog = runtimeFacts?.resourceMetrics;
       const metric = resolveResourceMetric(resource, catalog);
+      const label = metric?.definition.displayLabel ?? resource;
       const unit = metric?.definition.unit ? ` ${metric.definition.unit}` : "";
       const suffix = note === undefined ? "" : ` (${note})`;
       const stored = storageAssetCounts === undefined ? 0 : lookupNeedHolding(storageAssetCounts, resource, catalog);
       const have = carried === undefined ? undefined : lookupNeedHolding(carried, resource, catalog);
       if (carried === undefined) {
         return storageAssetCounts === undefined
-          ? (metric ? `${resource} ${quantity}${unit}${suffix}` : `${resource} x${quantity}${suffix}`)
-          : `${resource} ${stored === undefined ? "unknown" : `${stored}${unit}`} remembered (unverified) / ${quantity}${unit}${suffix}`;
+          ? (metric ? `${label} ${quantity}${unit}${suffix}` : `${label} x${quantity}${suffix}`)
+          : `${label} ${stored === undefined ? "unknown" : `${stored}${unit}`} remembered (unverified) / ${quantity}${unit}${suffix}`;
       }
-      if (have === undefined) return `${resource} [carried quantity unknown for this resource ID] / ${quantity}${unit}${suffix}`;
-      if (stored === undefined) return `${resource} ${have}${unit} carried / ${quantity}${unit} [storage quantity unknown]${suffix}`;
+      if (have === undefined) return `${label} [carried quantity unknown for this resource ID] / ${quantity}${unit}${suffix}`;
+      if (stored === undefined) return `${label} ${have}${unit} carried / ${quantity}${unit} [storage quantity unknown]${suffix}`;
       if (stored === 0) {
         const short = roundMetricValue(quantity - have);
         const status = have >= quantity ? "met" : `short ${short}${unit}`;
-        return `${resource} ${have}/${quantity}${unit} [${status}]${suffix}`;
+        return `${label} ${have}/${quantity}${unit} [${status}]${suffix}`;
       }
       const verifiedShort = roundMetricValue(quantity - have);
       const status = have >= quantity
         ? "met carried"
         : `short ${verifiedShort}${unit} verified; ${stored}${unit} remembered`;
-      return `${resource} ${have}${unit} carried + ${stored}${unit} remembered (unverified) / ${quantity}${unit} [${status}]${suffix}`;
+      return `${label} ${have}${unit} carried + ${stored}${unit} remembered (unverified) / ${quantity}${unit} [${status}]${suffix}`;
     });
     focus(`Declared needs (${basis}): ${formattedNeeds.join(", ")}`);
   } else if (workspace.lifecycle === "open" && workspace.horizon === "stage" && !checklistComplete) {
@@ -2539,14 +2614,16 @@ function workingContextLines(
       if (line.text.length <= remaining) {
         if (line.text.length > 0) kept.push(line);
       } else if (remaining > 0) {
-        kept.push({ text: line.text.slice(0, remaining), section: line.section });
+        const sliced = truncateLineAtBoundary(line.text, remaining);
+        if (sliced.length > 0) kept.push({ text: sliced, section: line.section });
       }
       remaining -= (line.budgetChars ?? line.text.length) + 1;
       if (remaining <= 0) break;
     }
     if (elidedFocusHeader?.activeRow && focusHeaderFallback && !kept.includes(elidedFocusHeader.activeRow)) {
       kept.splice(focusHeaderFallback.index, 0, {
-        text: elidedFocusHeader.text.slice(0, focusHeaderFallback.remaining), section: "focus",
+        text: truncateLineAtBoundary(elidedFocusHeader.text, focusHeaderFallback.remaining),
+        section: "focus",
       });
     }
     for (const protectedLine of protectedLines) {
@@ -2580,8 +2657,8 @@ export function renderWorkingContextSplit(
   }));
   const focus = lines.flatMap(line => {
     if (line.liveFocus) return [{ section: "focus" as const, text: line.liveFocus }];
-    if (line.section === "milestones") return [{ section: "focus" as const, text: "Milestones:" }];
-    if (line.section === "checklist") return [{ section: "focus" as const, text: "Checklist:" }];
+    if (line.section === "milestones") return [{ section: "focus" as const, text: "Open milestones:" }];
+    if (line.section === "checklist") return [{ section: "focus" as const, text: "Open checklist:" }];
     return line.section === "focus" ? [line] : [];
   });
   return {
@@ -2638,7 +2715,29 @@ function formatExplorationRouteFact(route: WorkspaceRouteLedgerFacts): string {
   return `Exploration route fact: ~${span}m net new-territory span${pos} (${detail})${revisits}.`;
 }
 
-function formatSpaceFrontierEnvelopeFact(envelope: WorkspaceSpaceFrontierEnvelope): string {
+function truncateLineAtBoundary(text: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 3) return text.slice(0, maxChars);
+  const limit = maxChars - 3;
+  const candidate = text.slice(0, limit);
+  const lastSpace = Math.max(
+    candidate.lastIndexOf(" "),
+    candidate.lastIndexOf(";"),
+    candidate.lastIndexOf(","),
+  );
+  const cut = lastSpace >= Math.floor(limit * 0.45) ? lastSpace : limit;
+  return `${candidate.slice(0, cut).replace(/[\s,;:(]+$/, "")}...`;
+}
+
+function formatSpaceFrontierEnvelopeFact(
+  envelope: WorkspaceSpaceFrontierEnvelope,
+  bearingLabels: readonly string[] = HORIZONTAL_OCTANTS,
+): string {
+  const mapOctant = (octant: string): string => {
+    const idx = (HORIZONTAL_OCTANTS as readonly string[]).indexOf(octant);
+    return idx >= 0 ? (bearingLabels[idx] ?? octant) : octant;
+  };
   const origin = envelope.origin.map(Math.round).join(",");
   const maxRadius = Math.round(envelope.maxRadiusM);
   const base = `Space explored envelope (${envelope.space}, origin (${origin})): ${envelope.totalHorizontalSectors} horiz 16m sectors, max ~${maxRadius}m`;
@@ -2648,7 +2747,7 @@ function formatSpaceFrontierEnvelopeFact(envelope: WorkspaceSpaceFrontierEnvelop
   const shown = envelope.bearings
     .slice(0, 4)
     .map(({ octant, maxRadiusM, furthestPosition }) =>
-      `${octant}: ~${Math.round(maxRadiusM)}m @(${furthestPosition.map(Math.round).join(",")})`
+      `${mapOctant(octant)}: ~${Math.round(maxRadiusM)}m @(${furthestPosition.map(Math.round).join(",")})`
     )
     .join("; ");
   const extraCount = envelope.bearings.length - 4;
@@ -2656,11 +2755,11 @@ function formatSpaceFrontierEnvelopeFact(envelope: WorkspaceSpaceFrontierEnvelop
   const visitedOctants = new Set(envelope.bearings.map(({ octant }) => octant));
   const unvisited = HORIZONTAL_OCTANTS.filter((octant) => !visitedOctants.has(octant));
   const leastEntries = unvisited.length > 0
-    ? unvisited.slice(0, 3).map((octant) => `${octant} (<16m)`)
+    ? unvisited.slice(0, 3).map((octant) => `${mapOctant(octant)} (<16m)`)
     : [...envelope.bearings]
         .sort((a, b) => a.maxRadiusM - b.maxRadiusM || a.octant.localeCompare(b.octant))
         .slice(0, 2)
-        .map(({ octant, maxRadiusM }) => `${octant} (~${Math.round(maxRadiusM)}m)`);
+        .map(({ octant, maxRadiusM }) => `${mapOctant(octant)} (~${Math.round(maxRadiusM)}m)`);
   const least = leastEntries.length > 0
     ? `; least from origin (${origin}): ${leastEntries.join(", ")}`
     : "";
@@ -2696,7 +2795,27 @@ function carriedGear(runtimeFacts?: WorkspaceRuntimeFacts) {
   };
   const gearIds = new Set<string>();
   const gearUniqueLocals = new Set<string>();
-  const gearAgg = new Map<string, { remaining: number; maximum: number }>();
+  type GearAggregate = {
+    remaining: number;
+    maximum: number;
+    stacks: number;
+    minRemaining?: number;
+    minMaximum?: number;
+  };
+  const gearAgg = new Map<string, GearAggregate>();
+  const updateMinCopy = (target: GearAggregate, minRem: number | undefined, minMax: number | undefined) => {
+    if (minRem === undefined || minMax === undefined || minMax <= 0) return;
+    if (
+      target.minRemaining === undefined ||
+      target.minMaximum === undefined ||
+      target.minMaximum <= 0 ||
+      minRem / minMax < target.minRemaining / target.minMaximum ||
+      (minRem / minMax === target.minRemaining / target.minMaximum && minRem < target.minRemaining)
+    ) {
+      target.minRemaining = minRem;
+      target.minMaximum = minMax;
+    }
+  };
   for (const [rawKey, reading] of durability ?? []) {
     if (!Number.isFinite(reading.maximum) || reading.maximum <= 0) continue;
     const id = normalizeAssetKey(rawKey);
@@ -2706,27 +2825,64 @@ function carriedGear(runtimeFacts?: WorkspaceRuntimeFacts) {
     if (localOwners.get(local) !== null) gearUniqueLocals.add(local);
     if (!Number.isFinite(reading.remaining) || reading.remaining < 0) continue;
     const label = displayOf(rawKey);
+    const readingStacks = Number.isFinite(reading.stacks) && reading.stacks > 0 ? Math.round(reading.stacks) : 1;
+    const copyMinRem = reading.minRemaining ?? (readingStacks === 1 ? reading.remaining : undefined);
+    const copyMinMax = reading.minMaximum ?? (readingStacks === 1 ? reading.maximum : undefined);
     const prev = gearAgg.get(label);
     if (prev) {
       prev.remaining += reading.remaining;
       prev.maximum += reading.maximum;
+      prev.stacks += readingStacks;
+      updateMinCopy(prev, copyMinRem, copyMinMax);
     } else {
-      gearAgg.set(label, { remaining: reading.remaining, maximum: reading.maximum });
+      const next: GearAggregate = {
+        remaining: reading.remaining,
+        maximum: reading.maximum,
+        stacks: readingStacks,
+      };
+      if (readingStacks > 1 || (reading.minRemaining !== undefined && reading.minMaximum !== undefined)) {
+        updateMinCopy(next, copyMinRem, copyMinMax);
+      } else {
+        next.minRemaining = reading.remaining;
+        next.minMaximum = reading.maximum;
+      }
+      gearAgg.set(label, next);
     }
   }
   const gearList = [...gearAgg.entries()].map(([label, g]) => ({ label, ...g }));
-  const isLow = (g: { remaining: number; maximum: number }) =>
-    g.remaining / g.maximum <= 0.25 || (g.maximum > 15 && g.remaining <= 15);
+  const isLowCopy = (rem: number, max: number) => rem / max <= 0.25 || (max > 15 && rem <= 15);
+  const isLow = (g: GearAggregate) =>
+    isLowCopy(g.remaining, g.maximum) ||
+    (g.minRemaining !== undefined && g.minMaximum !== undefined && g.minMaximum > 0 && isLowCopy(g.minRemaining, g.minMaximum));
+  const lowestRatio = (g: GearAggregate) =>
+    g.minRemaining !== undefined && g.minMaximum !== undefined && g.minMaximum > 0
+      ? Math.min(g.remaining / g.maximum, g.minRemaining / g.minMaximum)
+      : g.remaining / g.maximum;
   const lowGear = gearList
     .filter(isLow)
-    .sort((a, b) => a.remaining / a.maximum - b.remaining / b.maximum || a.remaining - b.remaining || a.label.localeCompare(b.label));
+    .sort((a, b) => lowestRatio(a) - lowestRatio(b) || (a.minRemaining ?? a.remaining) - (b.minRemaining ?? b.remaining) || a.label.localeCompare(b.label));
   const intactGear = gearList.filter(g => !isLow(g));
   return { counts, basisTag, isPartial, localOf, displayOf, gearIds, gearUniqueLocals, lowGear, intactGear };
 }
 
-function formatGearList(gear: ReadonlyArray<{ label: string; remaining: number; maximum: number }>, limit: number) {
-  const formatGear = (g: { label: string; remaining: number; maximum: number }) =>
-    `${g.label} ${Math.round(g.remaining)}/${Math.round(g.maximum)}`;
+function formatGearList(
+  gear: ReadonlyArray<{
+    label: string;
+    remaining: number;
+    maximum: number;
+    stacks: number;
+    minRemaining?: number;
+    minMaximum?: number;
+  }>,
+  limit: number,
+) {
+  const formatGear = (g: (typeof gear)[number]) => {
+    if (g.stacks <= 1) return `${g.label} ${Math.round(g.remaining)}/${Math.round(g.maximum)}`;
+    if (g.minRemaining !== undefined && g.minMaximum !== undefined) {
+      return `${g.label} x${g.stacks} (lowest ${Math.round(g.minRemaining)}/${Math.round(g.minMaximum)}, total ${Math.round(g.remaining)}/${Math.round(g.maximum)})`;
+    }
+    return `${g.label} x${g.stacks} (total ${Math.round(g.remaining)}/${Math.round(g.maximum)})`;
+  };
   return `${gear.slice(0, limit).map(formatGear).join(", ")}${gear.length > limit ? ` (+${gear.length - limit} more)` : ""}`;
 }
 
@@ -2774,7 +2930,8 @@ function carriedMetricReserves(
     const excludedText = primary.excludedCarried.length > 0
       ? ` (excluded: ${primary.excludedCarried.slice(0, 2).map(e => `${e.label} x${e.count}`).join(", ")}${primary.excludedCarried.length > 2 ? `, +${primary.excludedCarried.length - 2} more` : ""})`
       : "";
-    parts.push(`${metricKey} ${primary.total}${unit}${compText}${breakdown}${excludedText}`);
+    const label = def.displayLabel ?? metricKey;
+    parts.push(`${label} ${primary.total}${unit}${compText}${breakdown}${excludedText}`);
   }
   return parts;
 }

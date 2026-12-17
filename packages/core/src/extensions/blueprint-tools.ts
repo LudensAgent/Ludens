@@ -324,6 +324,8 @@ export interface BlueprintCropMaturityRule {
   readonly matureValue?: string | number | boolean;
   /** Canonical item label used to plant this crop on bare substrate. */
   readonly plantWith?: string;
+  /** Optional subset of `substrateLabels` this crop can be planted on; omit when compatible with all declared substrates. */
+  readonly substrates?: readonly string[];
 }
 
 export interface BlueprintCultivationRules {
@@ -335,6 +337,8 @@ export interface CompiledBlueprintCultivationRules {
   readonly substrateLabels: ReadonlySet<string>;
   readonly crops: ReadonlyMap<string, BlueprintCropMaturityRule>;
   readonly plantableItems: readonly string[];
+  /** Plantable items filtered by each declared substrate label. */
+  readonly plantableItemsBySubstrate: ReadonlyMap<string, readonly string[]>;
 }
 
 export interface SpatialActorPose {
@@ -400,20 +404,46 @@ export function compileBlueprintCultivationRules(
   if (!Array.isArray(rules.crops)) throw new BlueprintInputError("cultivationRules.crops must be an array");
   const crops = new Map<string, BlueprintCropMaturityRule>();
   const plantableItems = new Set<string>();
+  const plantablesBySubstrateSets = new Map<string, Set<string>>(
+    [...substrateLabels].map((label) => [label, new Set<string>()]),
+  );
   for (const [index, rule] of rules.crops.entries()) {
     const path = `cultivationRules.crops[${index}]`;
     if (!isRecord(rule)) throw new BlueprintInputError(`${path} must be an object`);
-    const { crop, property, matureValue, plantWith } = rule;
+    const { crop, property, matureValue, plantWith, substrates } = rule;
     if (typeof crop !== "string" || crop.length === 0 || crop.trim() !== crop || crop === "empty" || crops.has(crop)) {
       throw new BlueprintInputError(`${path}.crop must be a unique non-empty trimmed label other than "empty"`);
+    }
+    let validSubstrates: readonly string[] | undefined;
+    if (substrates !== undefined) {
+      if (!Array.isArray(substrates) || substrates.length === 0) {
+        throw new BlueprintInputError(`${path}.substrates must be a non-empty array of declared substrateLabels`);
+      }
+      const seenSubstrates = new Set<string>();
+      for (const [sIndex, sub] of substrates.entries()) {
+        if (typeof sub !== "string" || !substrateLabels.has(sub) || seenSubstrates.has(sub)) {
+          throw new BlueprintInputError(
+            `${path}.substrates[${sIndex}] must be a unique label declared in cultivationRules.substrateLabels`,
+          );
+        }
+        seenSubstrates.add(sub);
+      }
+      validSubstrates = Object.freeze([...seenSubstrates]);
     }
     if (plantWith !== undefined) {
       if (typeof plantWith !== "string" || plantWith.length === 0 || plantWith.trim() !== plantWith || plantWith === "empty") {
         throw new BlueprintInputError(`${path}.plantWith must be a non-empty trimmed label other than "empty"`);
       }
       plantableItems.add(plantWith);
+      for (const sub of validSubstrates ?? substrateLabels) {
+        plantablesBySubstrateSets.get(sub)!.add(plantWith);
+      }
     }
-    const compiledCrop = plantWith === undefined ? { crop } : { crop, plantWith };
+    const compiledCrop: BlueprintCropMaturityRule = {
+      crop,
+      ...(plantWith === undefined ? {} : { plantWith }),
+      ...(validSubstrates === undefined ? {} : { substrates: validSubstrates }),
+    };
     if (property === undefined && matureValue === undefined) {
       crops.set(crop, compiledCrop);
       continue;
@@ -427,7 +457,10 @@ export function compileBlueprintCultivationRules(
     }
     crops.set(crop, { ...compiledCrop, property, matureValue });
   }
-  return { substrateLabels, crops, plantableItems: Object.freeze([...plantableItems]) };
+  const plantableItemsBySubstrate = new Map<string, readonly string[]>(
+    [...plantablesBySubstrateSets.entries()].map(([sub, items]) => [sub, Object.freeze([...items])]),
+  );
+  return { substrateLabels, crops, plantableItems: Object.freeze([...plantableItems]), plantableItemsBySubstrate };
 }
 
 /** Validates domain declarations and indexes the observed sources by target label. */
@@ -3402,7 +3435,9 @@ export interface BlueprintCultivationSummary {
   readonly observedSubstrateCount: number;
   readonly bareCount: number;
   readonly bareCoords: readonly SpatialCellCoord[];
-  /** Declared planting items when the plot has directly observed bare substrate. */
+  /** Shared substrate label when all observed bare cells use one substrate (for example `"farmland"`). */
+  readonly bareSubstrateLabel?: string;
+  /** Declared planting items compatible with the observed bare substrate(s). */
   readonly plantableItems: readonly string[];
   readonly matureCount: number;
   readonly matureByCrop: Readonly<Record<string, number>>;
@@ -3431,6 +3466,7 @@ export function summarizeBlueprintCultivation(
   let growingCount = 0;
   let unverifiedStageCount = 0;
   const bareCoords: SpatialCellCoord[] = [];
+  const bareSubstrates = new Set<string>();
   const matureByCrop = new Map<string, number>();
   const { cultivationRules, equivalentPlaceWithByTarget } = options;
   if (cultivationRules !== undefined) {
@@ -3446,6 +3482,7 @@ export function summarizeBlueprintCultivation(
       if (above === undefined) continue;
       if (above.empty || above.actual === "empty") {
         bareCount++;
+        bareSubstrates.add(expect);
         if (bareCoords.length < 32) bareCoords.push({ x, y, z });
         continue;
       }
@@ -3466,13 +3503,27 @@ export function summarizeBlueprintCultivation(
     }
   }
 
+  let compatiblePlantables: readonly string[] = Object.freeze([]);
+  if (bareCount > 0 && cultivationRules !== undefined) {
+    const matched = new Set<string>();
+    for (const sub of bareSubstrates) {
+      for (const item of cultivationRules.plantableItemsBySubstrate.get(sub) ?? []) {
+        matched.add(item);
+      }
+    }
+    compatiblePlantables = Object.freeze([...matched]);
+  }
+  const bareSubstrateLabel = bareSubstrates.size === 1 ? [...bareSubstrates][0] : undefined;
+
   const audit = options.audit ?? auditBlueprintIntegrity(record, observations, options);
   const minorMissingCount = audit.degraded ? 0 : audit.breachedSolidCount;
   const minorMissingCells = minorMissingCount === 0 ? [] : audit.breachedCells.slice(0, 4)
     .map(({ x, y, z, expect }) => ({ x, y, z, expect: equivalentPlaceWithByTarget?.get(expect) ?? expect }));
   return {
-    substrateTotal, observedSubstrateCount, bareCount, bareCoords, matureCount,
-    plantableItems: bareCount > 0 && cultivationRules !== undefined ? cultivationRules.plantableItems : Object.freeze([]),
+    substrateTotal, observedSubstrateCount, bareCount, bareCoords,
+    ...(bareSubstrateLabel === undefined ? {} : { bareSubstrateLabel }),
+    matureCount,
+    plantableItems: compatiblePlantables,
     matureByCrop: Object.fromEntries(matureByCrop), growingCount, unverifiedStageCount, minorMissingCount, minorMissingCells,
     ...(!audit.degraded && audit.obstructedEmptyCells?.length ? {
       minorObstructedCount: audit.obstructedEmptyCells.length,
@@ -3499,6 +3550,8 @@ export interface FacilityApronRoughnessOptions {
   readonly apronWidth?: number;
   readonly nonSupportingLabels?: ReadonlySet<string>;
   readonly fluidLabels?: ReadonlySet<string>;
+  /** Fixture/workstation/container labels exempt from pillar and floating-remnant classification. */
+  readonly toleratedEmptyLabels?: ReadonlySet<string>;
 }
 
 export interface FacilityApronMaterialCell extends SpatialCellCoord {
@@ -3575,7 +3628,7 @@ function summarizeApronTerrain(
   eligible: boolean,
   options?: FacilityApronRoughnessOptions & { pointSill?: SpatialCellCoord; fillMaterial?: string },
 ): { summary: FacilityApronRoughnessSummary; cells: SpatialBlueprintCell[]; undercutColumns: number } {
-  const { pointSill, fillMaterial, nonSupportingLabels, fluidLabels, apronWidth = FACILITY_APRON_WIDTH } = options ?? {};
+  const { pointSill, fillMaterial, nonSupportingLabels, fluidLabels, toleratedEmptyLabels, apronWidth = FACILITY_APRON_WIDTH } = options ?? {};
   if (!Number.isInteger(apronWidth) || apronWidth < 1 || apronWidth > 12) {
     throw new BlueprintInputError("apronWidth must be an integer in 1..12");
   }
@@ -3679,6 +3732,17 @@ function summarizeApronTerrain(
           occupancy.get(cellKey(x, y - 1, z)) !== "passable" ||
           directions.filter(([dx, dz]) => occupancy.get(cellKey(x + dx, top, z + dz)) === "solid").length > 1
         ) continue;
+        let containsFixture = false;
+        if (toleratedEmptyLabels !== undefined && toleratedEmptyLabels.size > 0) {
+          for (let remnant = y; remnant <= top; remnant++) {
+            const mat = materials.get(cellKey(x, remnant, z));
+            if (mat !== undefined && toleratedEmptyLabels.has(mat)) {
+              containsFixture = true;
+              break;
+            }
+          }
+        }
+        if (containsFixture) continue;
         for (let lower = y - 2; lower >= bandMinY; lower--) {
           if (occupancy.get(cellKey(x, lower, z)) !== "solid") continue;
           floatingRemnants.push(materialCell(x, top, z));
@@ -3770,6 +3834,14 @@ function summarizeApronTerrain(
   const pillars = apron.filter((surface) => {
     const { x, y, z, kind } = surface;
     if (kind !== "solid" || occupancy.get(cellKey(x, y - 1, z)) !== "solid") return false;
+    if (toleratedEmptyLabels !== undefined && toleratedEmptyLabels.size > 0) {
+      const topMat = materials.get(cellKey(x, y, z));
+      const belowMat = materials.get(cellKey(x, y - 1, z));
+      if ((topMat !== undefined && toleratedEmptyLabels.has(topMat)) ||
+        (belowMat !== undefined && toleratedEmptyLabels.has(belowMat))) {
+        return false;
+      }
+    }
     const adjacent = neighbors(surface).filter((neighbor) => neighbor !== undefined);
     return adjacent.filter((neighbor) => y - neighbor.y >= 2).length >= 3 &&
       adjacent.every((neighbor) => neighbor.y <= y);
@@ -3909,7 +3981,7 @@ export function createBlueprintTools(
   };
   const toleratedEmptyLabels = readLabels("toleratedEmptyLabels");
   const fluidLabels = readLabels("fluidLabels");
-  const apronOptions = { apronWidth: GRADING_APRON_WIDTH, nonSupportingLabels, fluidLabels };
+  const apronOptions = { apronWidth: GRADING_APRON_WIDTH, nonSupportingLabels, fluidLabels, toleratedEmptyLabels };
   const observationRules = {
     nonSupportingLabels, inPlaceTransformations, toleratedEmptyLabels,
     equivalentMaterials, subgradeMaterials, equivalentPlaceWithByTarget, fluidLabels,
@@ -5238,7 +5310,9 @@ export function createBlueprintTools(
               ...(deferredBlockedPhases.length === 0 ? {} : { deferredBlockedPhases }),
               phaseComplete,
               canComplete,
+              countsScope: activePhase !== undefined ? "phase" : sliceY !== undefined ? "slice" : "blueprint",
               counts: reconciled.counts,
+              materialProgressScope: "blueprint",
               materialProgress: reconciled.materialProgress,
               ...(phaseComplete || reconciled.complete ? {} : { batchMode }),
               batch,
@@ -5792,14 +5866,20 @@ export function formatActiveBlueprintsTail(
     const occlusionNote = remainingPhases.length > 0 && remainingPhases.every((phase) => phase.status === "blocked_unobserved")
       ? " [all remaining cells occluded/unobserved — verify and complete or abandon]"
       : "";
-    const progressBadge =
-      record.progress !== undefined
-        ? `, progress=${record.progress.matchedCells}/${record.progress.totalCells}${
-            record.progress.currentPhaseId === undefined
-              ? ""
-              : ` @${record.progress.currentPhaseId}`
-          }`
-        : "";
+    const progressBadge = (() => {
+      if (record.progress === undefined) return "";
+      const detailBits: string[] = [];
+      if (record.emptyCount > 0) detailBits.push("incl. empty");
+      if (record.progress.missingCells > 0) detailBits.push(`${record.progress.missingCells} missing`);
+      if (record.progress.misplacedCells > 0) detailBits.push(`${record.progress.misplacedCells} misplaced`);
+      if (record.progress.unobservedCells > 0) detailBits.push(`${record.progress.unobservedCells} unobs`);
+      const phaseTag =
+        record.progress.currentPhaseId === undefined
+          ? ""
+          : ` @${record.progress.currentPhaseId}`;
+      const detailTag = detailBits.length > 0 ? ` (${detailBits.join(", ")})` : "";
+      return `, progress=${record.progress.matchedCells}/${record.progress.totalCells}${phaseTag}${detailTag}`;
+    })();
     lines.push(
       `${record.blueprintId} "${record.title}"${statusBadge} [(${record.bounds.min.x},${record.bounds.min.y},${record.bounds.min.z})..(${record.bounds.max.x},${record.bounds.max.y},${record.bounds.max.z}), ${record.solidCount} solid, ${record.emptyCount} empty${progressBadge}]${occlusionNote}:`
     );
@@ -5858,13 +5938,21 @@ export function formatActiveBlueprintsTail(
           layer.empties.length > 6 ? `,+${layer.empties.length - 6}` : "";
         segments.push(`EMPTY@${shown}${more}`);
       }
-      lines.push(`  y=${y} (up-face needs eye.y>${y}): ${segments.join(" | ")}`);
+      lines.push(`  y=${y} (up-face of y=${y - 1} needs eye.y>${y}): ${segments.join(" | ")}`);
     }
     if (layers.size > 8) {
       lines.push(`  ... +${layers.size - 8} more elevation layers`);
     }
   }
+  if (visible.length > latest.length) {
+    lines.push(
+      `(+${visible.length - latest.length} more active blueprint${visible.length - latest.length === 1 ? "" : "s"}; call blueprint__plan(operation:"list"))`,
+    );
+  }
 
   const text = lines.join("\n");
-  return text.length <= 1_400 ? text : `${text.slice(0, 1_397)}...`;
+  if (text.length <= 1_400) return text;
+  const cutAtNewline = text.lastIndexOf("\n", 1_396);
+  const cut = cutAtNewline > 0 ? cutAtNewline : 1_397;
+  return `${text.slice(0, cut)}\n...`;
 }

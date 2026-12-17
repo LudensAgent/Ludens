@@ -1888,3 +1888,72 @@ test("spatial queries read thin supplementary elevation slices for out-of-window
     }
   }
 });
+
+test("spatial queries suppress contradicting zero abstract counts when concrete surfaces or anchors are rendered", async () => {
+  const scope: SpatialScope = { ...SCOPE, representation: "voxel-3d" };
+  const target: SpatialReadTarget = {
+    kind: "metric-window",
+    bounds: { kind: "bounds-3d", frameRef: FRAME_REF, min: [0, 0, 0], max: [2, 2, 2] },
+  };
+  const zeroProjection: SpatialProjection = {
+    ...PROJECTION,
+    scope,
+    geometry: {
+      representation: "voxel-3d",
+      freeRegions: [],
+      boundaries: [],
+      unknowns: [],
+      objects: [],
+    },
+  };
+  const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([]) });
+  const provider = createSpatialResourceProvider({
+    provider: fakeProvider(resultFor({ scope, projection: zeroProjection })),
+    scope,
+    resourceScope: RESOURCE_SCOPE,
+    target,
+    facts: {
+      async readWindow() {
+        const elements: SpatialElementFact[] = [];
+        for (let x = 0; x <= 2; x += 1) {
+          for (let z = 0; z <= 2; z += 1) {
+            elements.push(
+              { partitionId: "p0", coordinates: [x, 0, z], state: "occupied", material: "slate" },
+              { partitionId: "p0", coordinates: [x, 1, z], state: "empty" },
+            );
+          }
+        }
+        return {
+          snapshot: {
+            scope,
+            revision: "r1",
+            sourceEpoch: "epoch-1",
+            elements,
+            partitions: [],
+            interfaces: [],
+            coverage: { ...PROJECTION.coverage, complete: true },
+            truncated: false,
+          },
+          diagnostics: DIAGNOSTICS,
+        };
+      },
+      async searchAnchors() {
+        return {
+          anchors: [
+            { id: "a1", category: "station", label: "workbench", coordinates: [1, 1, 1], observedAt: 10 },
+          ],
+          truncated: false,
+          diagnostics: DIAGNOSTICS,
+        };
+      },
+    },
+    limits: SPATIAL_DEFAULT_LIMITS,
+  });
+  const res = await provider.query({ query: "overview", limit: 4 }, service.createCallContext());
+  const content = res.entries[0]!.content;
+  assert.match(content, /observed flat surfaces/);
+  assert.match(content, /workbench/);
+  assert.doesNotMatch(content, /^surfaces=0$/m);
+  assert.doesNotMatch(content, /^objects=0$/m);
+  assert.doesNotMatch(content, /^absentObjects=0$/m);
+});

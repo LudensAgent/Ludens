@@ -146,7 +146,7 @@ describe("blueprint cultivation", () => {
     const summary = summarizeBlueprintCultivation(record, observations, options);
     assert.deepEqual(summary, {
       substrateTotal: 16, observedSubstrateCount: 13,
-      bareCount: 2, bareCoords: [{ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }], plantableItems: ["kernel", "bud"],
+      bareCount: 2, bareCoords: [{ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }], bareSubstrateLabel: "bed", plantableItems: ["kernel", "bud"],
       matureCount: 5, matureByCrop: { grain: 2, shoot: 1, herb: 1, ["__proto__"]: 1 },
       growingCount: 1, unverifiedStageCount: 2,
       minorMissingCount: 1, minorMissingCells: [{ x: 14, y: 0, z: 12, expect: "upright" }],
@@ -6808,5 +6808,205 @@ describe("blueprint__plan", () => {
     const { progress: _omitProgress, ...plannedSubgrade } = withSubgrade;
     const plannedTail = formatActiveBlueprintsTail([plannedSubgrade], undefined, ["soil", "cobble", "gravel"]) ?? "";
     assert.match(plannedTail, /subgrade \(2 cells\) accepts: soil\/cobble\/gravel/);
+  });
+
+  it("filters plantable items by bare substrate, exempts tolerated fixtures from apron terrain, and disambiguates active tail & next_batch scopes", async () => {
+    // 1. Cultivation substrates validation & cross-substrate plantable filtering
+    assert.throws(
+      () => compileBlueprintCultivationRules({
+        substrateLabels: ["bed", "sand"],
+        crops: [{ crop: "wart", plantWith: "wart_seed", substrates: ["undeclared"] }],
+      }),
+      /must be a unique label declared in cultivationRules\.substrateLabels/,
+    );
+    assert.throws(
+      () => compileBlueprintCultivationRules({
+        substrateLabels: ["bed"],
+        crops: [{ crop: "wart", plantWith: "wart_seed", substrates: [] }],
+      }),
+      /must be a non-empty array/,
+    );
+    const multiSubRules = compileBlueprintCultivationRules({
+      substrateLabels: ["bed", "sand"],
+      crops: [
+        { crop: "grain", plantWith: "kernel", substrates: ["bed"] },
+        { crop: "wart", plantWith: "wart_seed", substrates: ["sand"] },
+        { crop: "universal", plantWith: "any_seed" },
+      ],
+    })!;
+    const substrateCases = [
+      {
+        label: "bed-only bare plot omits sand-only crop",
+        cells: [{ x: 0, y: 0, z: 0, expect: "bed" }],
+        expectedLabel: "bed",
+        expectedPlantables: ["kernel", "any_seed"],
+      },
+      {
+        label: "sand-only bare plot omits bed-only crop",
+        cells: [{ x: 0, y: 0, z: 0, expect: "sand" }],
+        expectedLabel: "sand",
+        expectedPlantables: ["wart_seed", "any_seed"],
+      },
+      {
+        label: "mixed bare substrates omit single bareSubstrateLabel and merge compatible plantables",
+        cells: [
+          { x: 0, y: 0, z: 0, expect: "bed" },
+          { x: 1, y: 0, z: 0, expect: "sand" },
+        ],
+        expectedLabel: undefined,
+        expectedPlantables: ["kernel", "any_seed", "wart_seed"],
+      },
+    ] as const;
+    for (const tc of substrateCases) {
+      const rec = parseSpatialBlueprintRecord({
+        blueprintId: "sub_plot", revision: 1, title: "Plot", status: "completed", updatedAt: 1, cells: [...tc.cells],
+      });
+      const obs: SpatialBlueprintObservedCell[] = tc.cells.flatMap(({ x, y, z, expect }) => [
+        { x, y, z, status: "observed", actual: expect, empty: false },
+        { x, y: y + 1, z, status: "observed", actual: "empty", empty: true },
+      ]);
+      const summary = summarizeBlueprintCultivation(rec, obs, { cultivationRules: multiSubRules });
+      assert.equal(summary.bareSubstrateLabel, tc.expectedLabel, tc.label);
+      assert.deepEqual(summary.plantableItems, tc.expectedPlantables, tc.label);
+    }
+
+    // 2. Apron terrain exempts toleratedEmptyLabels fixtures from 1x1 pillar & floating remnant alerts
+    const cabinCells = [
+      { x: 0, y: 0, z: 0, expect: "wall" },
+      { x: 1, y: 0, z: 0, expect: "wall" },
+      { x: 0, y: 0, z: 1, expect: "wall" },
+      { x: 1, y: 0, z: 1, expect: "wall" },
+      { x: 0, y: 1, z: 0, expect: "wall" },
+      { x: 0, y: 2, z: 0, expect: "wall" },
+    ];
+    const facility = parseSpatialBlueprintRecord({
+      blueprintId: "cabin", revision: 1, title: "Cabin", status: "completed", updatedAt: 1,
+      cells: cabinCells,
+    });
+    const apronTerrain: SpatialBlueprintObservedCell[] = [];
+    for (let x = -3; x <= 4; x += 1) {
+      for (let z = -3; z <= 4; z += 1) {
+        if (x >= 0 && x <= 1 && z >= 0 && z <= 1) continue;
+        apronTerrain.push(
+          { x, y: 0, z, status: "observed", actual: "soil", empty: false },
+          { x, y: 1, z, status: "observed", actual: "empty", empty: true },
+        );
+      }
+    }
+    // Add a 2-high fixture pillar (crate) at (3, 1..2, 0) and a floating fixture (lantern) at (-2, 3, 0).
+    const withFixtures: SpatialBlueprintObservedCell[] = [
+      ...apronTerrain.filter((c) => !(c.x === 3 && c.z === 0 && c.y === 1)),
+      { x: 3, y: 1, z: 0, status: "observed", actual: "crate", empty: false },
+      { x: 3, y: 2, z: 0, status: "observed", actual: "crate", empty: false },
+      { x: 3, y: 3, z: 0, status: "observed", actual: "empty", empty: true },
+      { x: -2, y: 2, z: 0, status: "observed", actual: "empty", empty: true },
+      { x: -2, y: 3, z: 0, status: "observed", actual: "lantern", empty: false },
+      { x: -2, y: 4, z: 0, status: "observed", actual: "empty", empty: true },
+    ];
+    const withoutExemption = summarizeFacilityApronTerrain(facility, [facility], withFixtures, { apronWidth: 3 });
+    assert.equal(withoutExemption.pillarCount, 1);
+    assert.equal(withoutExemption.floatingRemnantCount, 1);
+    const withExemption = summarizeFacilityApronTerrain(facility, [facility], withFixtures, {
+      apronWidth: 3,
+      toleratedEmptyLabels: new Set(["crate", "lantern"]),
+    });
+    assert.equal(withExemption.pillarCount, 0);
+    assert.equal(withExemption.floatingRemnantCount, 0);
+
+    // 3. formatActiveBlueprintsTail disambiguates progress, layer up-face, overflow count, and newline truncation
+    const makeRec = (id: string, updatedAt: number, extraCells = 0) =>
+      parseSpatialBlueprintRecord({
+        blueprintId: id,
+        revision: 1,
+        title: `Structure ${id}`,
+        status: "in_progress",
+        updatedAt,
+        cells: [
+          { x: 0, y: 10, z: 0, expect: "stone" },
+          { x: 0, y: 11, z: 0, expect: "empty" },
+          ...Array.from({ length: extraCells }, (_, i) => ({ x: i + 1, y: 10 + (i % 10), z: i % 3, expect: "stone" })),
+        ],
+        progress: {
+          blueprintId: id,
+          revision: 1,
+          status: "in_progress",
+          updatedAt,
+          totalCells: 2 + extraCells,
+          matchedCells: 1,
+          missingCells: 1 + extraCells,
+          misplacedCells: 0,
+          unobservedCells: 0,
+          materialProgress: { stone: { total: 1 + extraCells, matched: 0, remaining: 1 + extraCells } },
+        },
+      });
+    const tail3 = formatActiveBlueprintsTail([makeRec("bp_1", 1), makeRec("bp_2", 2), makeRec("bp_3", 3)])!;
+    assert.match(tail3, /progress=1\/2 \(incl\. empty, 1 missing\)/);
+    assert.match(tail3, /y=10 \(up-face of y=9 needs eye\.y>10\):/);
+    assert.match(tail3, /\(\+1 more active blueprint; call blueprint__plan\(operation:"list"\)\)/);
+
+    const hugeTail = formatActiveBlueprintsTail([makeRec("bp_big_1", 10, 60), makeRec("bp_big_2", 11, 60)])!;
+    assert.ok(hugeTail.length <= 1_400);
+    if (hugeTail.endsWith("...")) {
+      assert.ok(hugeTail.endsWith("\n..."), `expected newline-aligned truncation, got:\n${hugeTail.slice(-40)}`);
+    }
+
+    // 4. next_batch reports explicit countsScope and materialProgressScope
+    const store = createInMemorySpatialBlueprintStore();
+    const phased = parseSpatialBlueprintRecord({
+      blueprintId: "phased_wall",
+      revision: 1,
+      title: "Phased wall",
+      status: "planned",
+      updatedAt: 1,
+      route: {
+        phases: [
+          { phaseId: "base", title: "Base", cells: [{ x: 0, y: 0, z: 0 }] },
+          { phaseId: "top", title: "Top", cells: [{ x: 0, y: 1, z: 0 }] },
+        ],
+      },
+      cells: [
+        { x: 0, y: 0, z: 0, expect: "stone" },
+        { x: 0, y: 1, z: 0, expect: "stone" },
+      ],
+    });
+    await store.save(phased);
+    const [tool] = createBlueprintTools({ store });
+    const nextBatchRes = parseBody<Record<string, unknown>>(
+      await tool!.handler(
+        {
+          operation: "next_batch",
+          blueprintId: "phased_wall",
+          observed: [
+            { x: 0, y: 0, z: 0, status: "observed", actual: "empty", empty: true },
+            { x: 0, y: 1, z: 0, status: "observed", actual: "empty", empty: true },
+          ],
+        },
+        CTX,
+      ),
+    );
+    assert.equal(nextBatchRes.countsScope, "phase");
+    assert.equal(nextBatchRes.materialProgressScope, "blueprint");
+
+    const unphased = parseSpatialBlueprintRecord({
+      blueprintId: "plain_wall",
+      revision: 1,
+      title: "Plain wall",
+      status: "planned",
+      updatedAt: 1,
+      cells: [{ x: 0, y: 0, z: 0, expect: "stone" }],
+    });
+    await store.save(unphased);
+    const unphasedRes = parseBody<Record<string, unknown>>(
+      await tool!.handler(
+        {
+          operation: "next_batch",
+          blueprintId: "plain_wall",
+          observed: [{ x: 0, y: 0, z: 0, status: "observed", actual: "empty", empty: true }],
+        },
+        CTX,
+      ),
+    );
+    assert.equal(unphasedRes.countsScope, "blueprint");
+    assert.equal(unphasedRes.materialProgressScope, "blueprint");
   });
 });

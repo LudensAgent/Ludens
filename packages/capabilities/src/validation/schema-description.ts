@@ -244,3 +244,73 @@ export function describeSignature(schema: SkillDataSchema): string {
     .join(", ");
   return `${fields}; require one of ${groups}`;
 }
+
+/**
+ * Truncates a rendered `skillId(params)` signature to `maxChars` without
+ * slicing mid-enum, mid-object, or inside a UTF-16 surrogate pair. When a
+ * top-level field boundary fits before the budget limit, truncates cleanly at
+ * that boundary so trailing fields are never left half-printed.
+ */
+export function truncateSignature(
+  text: string,
+  maxChars: number,
+  suffix = " ...(truncated; read inputContract)",
+): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  const limit = Math.max(0, maxChars - suffix.length);
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let inString = false;
+  let escaped = false;
+  let lastFieldBoundary = -1;
+  for (let i = 0; i < limit && i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === "\"") {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+    } else if (ch === "{") {
+      braceDepth += 1;
+    } else if (ch === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+    } else if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+    } else if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+    } else if (
+      (ch === "," || ch === ";") &&
+      braceDepth === 0 &&
+      bracketDepth === 0 &&
+      parenDepth === 1
+    ) {
+      lastFieldBoundary = i;
+    }
+  }
+  if (lastFieldBoundary > 0) {
+    return `${text.slice(0, lastFieldBoundary)}${suffix}`;
+  }
+  const insideSurrogatePair =
+    limit > 0 &&
+    limit < text.length &&
+    text.charCodeAt(limit) >= 0xdc00 &&
+    text.charCodeAt(limit) <= 0xdfff &&
+    text.charCodeAt(limit - 1) >= 0xd800 &&
+    text.charCodeAt(limit - 1) <= 0xdbff;
+  const end = insideSurrogatePair ? limit - 1 : limit;
+  return `${text.slice(0, end)}${suffix}`;
+}

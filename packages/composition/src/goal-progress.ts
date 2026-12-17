@@ -468,9 +468,32 @@ function indexLedger(ledger: WorldLedger, identify: (id: string) => string | und
     return indexed;
   }
   const add = (a: number, b: number) => a + b;
-  const addWear = (a: AssetDurabilityReading, b: AssetDurabilityReading) => ({
-    remaining: a.remaining + b.remaining, maximum: a.maximum + b.maximum, stacks: a.stacks + b.stacks,
-  });
+  const addWear = (a: AssetDurabilityReading, b: AssetDurabilityReading): AssetDurabilityReading => {
+    const aMinRem = a.minRemaining ?? (a.stacks === 1 ? a.remaining : undefined);
+    const aMinMax = a.minMaximum ?? (a.stacks === 1 ? a.maximum : undefined);
+    const bMinRem = b.minRemaining ?? (b.stacks === 1 ? b.remaining : undefined);
+    const bMinMax = b.minMaximum ?? (b.stacks === 1 ? b.maximum : undefined);
+    let minRemaining = aMinRem;
+    let minMaximum = aMinMax;
+    if (bMinRem !== undefined && bMinMax !== undefined && bMinMax > 0) {
+      if (
+        minRemaining === undefined ||
+        minMaximum === undefined ||
+        minMaximum <= 0 ||
+        bMinRem / bMinMax < minRemaining / minMaximum ||
+        (bMinRem / bMinMax === minRemaining / minMaximum && bMinRem < minRemaining)
+      ) {
+        minRemaining = bMinRem;
+        minMaximum = bMinMax;
+      }
+    }
+    return {
+      remaining: a.remaining + b.remaining,
+      maximum: a.maximum + b.maximum,
+      stacks: a.stacks + b.stacks,
+      ...(minRemaining !== undefined && minMaximum !== undefined ? { minRemaining, minMaximum } : {}),
+    };
+  };
   return {
     carriedCounts: index(ledger.carriedCounts, add), verifiedStorageCounts: index(ledger.verifiedStorageCounts, add),
     carriedDurability: index(ledger.carriedDurability, addWear), verifiedStorageDurability: index(ledger.verifiedStorageDurability, addWear),

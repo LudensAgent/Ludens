@@ -2458,7 +2458,18 @@ export function createSpatialResourceProvider(
         }
 
         const coverageScopeNote = formatMacroCoverageScopeNote(trimmedRequestQuery, target, coverageQueryNote);
-        const entryContent = entry.content;
+        // Drop contradicting zero-valued abstract projection counts when concrete
+        // local surfaces or remembered anchors are rendered in the same response.
+        const entryContent = entry.content
+          .split("\n")
+          .filter((line) => {
+            if (surfaceSummary !== undefined && line === "surfaces=0") return false;
+            if (anchorSummary !== undefined && (line === "objects=0" || line === "absentObjects=0")) {
+              return false;
+            }
+            return true;
+          })
+          .join("\n");
         const prioritizedRecall = recallMatched;
         const prioritizeLeads = prioritizedRecall || matchedQueryAnchors;
         const anchorPrefixLength = () => [entryContent, coverageScopeNote, recallSummary, ...beforeAnchors, anchorSummary]
@@ -2507,7 +2518,7 @@ export function createSpatialResourceProvider(
           ...afterAnchors,
         ].filter(section => section !== undefined);
         if (extraSections.length > 0) {
-          const combined = `${entry.content}\n${extraSections.join("\n")}`;
+          const combined = `${entryContent}\n${extraSections.join("\n")}`;
           const bounded = boundedDetail(
             combined,
             factsMaxChars,

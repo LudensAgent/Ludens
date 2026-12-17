@@ -139,6 +139,21 @@ export interface AdapterEnvironmentFacts {
    * Absent means Core and Composition account for assets strictly by item count.
    */
   readonly resourceMetrics?: ResourceMetricCatalog;
+  /**
+   * Optional 8-way horizontal bearing labels ordered clockwise from `-Z`
+   * (`[-Z, +X/-Z, +X, +X/+Z, +Z, -X/+Z, -X, -X/-Z]`), for example compass
+   * bearings `["N","NE","E","SE","S","SW","W","NW"]`.
+   */
+  readonly horizontalBearingLabels?: readonly [
+    string,
+    string,
+    string,
+    string,
+    string,
+    string,
+    string,
+    string,
+  ];
 }
 
 export interface AdapterEventSource {

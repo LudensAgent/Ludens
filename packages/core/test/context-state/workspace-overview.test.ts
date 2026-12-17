@@ -473,7 +473,7 @@ test("the matching project's expenditure ledger stays bounded and uses only obse
     ],
   };
   const full = "- Approach ledger (app_2): 3 closed stages without milestone progress, ~12min online, ~3min rework/upkeep, " +
-    "45m known commute, 2 setbacks, losses: seal -6 units (rw 0stg), probe -9 dur";
+    "45m known commute, 2 setbacks, losses: seal -6 units (runway 0 stg), probe -9 dur";
   const minimal = "- Approach ledger: 1 closed stage without milestone progress, ~30sec online, 0min rework/upkeep";
   const fractional = "- Approach ledger (app_2): 3 closed stages without milestone progress, ~12min online, ~3min rework/upkeep, <1m known commute, 1 setback";
   for (const [label, approachLedgerFact, expected] of [
@@ -498,11 +498,11 @@ test("the matching project's expenditure ledger stays bounded and uses only obse
   const long = { ...ledger, topLosses: [{ ...ledger.topLosses[0], resource: "multiline\n".repeat(90) }] };
   const overview = renderWorkingContextOverview(stage, undefined, { parentProject, approachLedgerFact: long });
   const line = overview.split("\n").find(row => row.startsWith("- Approach ledger"));
-  assert.ok(line && line.length <= 420 && line.includes("rw 0stg"), line);
+  assert.ok(line && line.length <= 420 && line.includes("runway 0 stg"), line);
   const short = { ...ledger, topLosses: [{ ...ledger.topLosses[0], verifiedStageRunway: 1 }] };
   const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 520 };
   const current = renderWorkingContextSplit(stage, limits, { parentProject, approachLedgerFact: short });
-  assert.match(current.activeFocus, /rw 1stg\)/);
+  assert.match(current.activeFocus, /runway 1 stg\)/);
   assert.equal(current.body, renderWorkingContextSplit(stage, limits, { parentProject, approachLedgerFact: long }).body);
   assert.equal(current.body, renderWorkingContextSplit(stage, limits, { parentProject }).body, "adding the ledger preserves the tight parent header");
   const tiny = mergeNoActiveWorkspaceFocus({}, { ...limits, maxOverviewChars: 67 }, { parentProject, approachLedgerFact: short });
@@ -951,7 +951,7 @@ test("carried durability sums wear readings by resource and distinguishes unknow
       new Map([["meter", { remaining: 10, maximum: 20, stacks: 1 }]])],
     ["missing namespace", ":probe x1 (3/5)", new Map()],
     ["multiple copies in one text stack", "gauge x2 (3/50) [s1], gauge x1 (35/100) [s2]",
-      new Map([["gauge", { remaining: 41, maximum: 200, stacks: 2 }]])],
+      new Map([["gauge", { remaining: 41, maximum: 200, stacks: 2, minRemaining: 3, minMaximum: 50 }]])],
     ["keyed stack of copies", { "lab:gauge": { count: 2, durabilityUsed: 47, maxDurability: 50 } },
       new Map([["lab:gauge", { remaining: 6, maximum: 100, stacks: 1 }]])],
     ["inventory object", { items: stacks }, totals],
@@ -1315,10 +1315,10 @@ test("stage and project anchors show distances only within comparable spaces", (
     const merged = mergeNoActiveWorkspaceFocus({}, undefined, { parentProject, ...facts });
     assert.ok(merged.stateBody?.split("\n").includes(`- Project anchors: a1 [gate] @ ${location} (survey)`), label);
     assert.equal(merged.stateSummary?.split("\n").find(line => line.startsWith("Project anchors:")),
-      tag ? `Project anchors: a1${tag}` : undefined, label);
+      tag ? `Project anchors: a1 (gate)${tag}` : undefined, label);
     const split = renderWorkingContextSplit(stage, undefined, runtime);
     assert.equal(split.activeFocus.split("\n").find(line => line.startsWith("Project anchors:")),
-      tag ? `Project anchors: a1${tag}` : undefined, label);
+      tag ? `Project anchors: a1 (gate)${tag}` : undefined, label);
   }
 });
 
@@ -1404,10 +1404,10 @@ test("the four newest same-space project anchors stay in the cached body across 
   const reference = renderWorkingContextSplit(stage, undefined, { parentProject, isMacroRetrospective: true }).body;
   for (const [label, observer, tag] of [
     ["unknown position", {}, undefined],
-    ["nearby", { currentPosition: [0, 0, 0], currentSpace: "upper" }, "a6 [~6m, dx=+6, dy=0, dz=0]"],
-    ["far away", { currentPosition: [206, 0, 0], currentSpace: "upper" }, "a6 [~200m -X, dx=-200, dy=0, dz=0]"],
-    ["different space", { currentSpace: "lower" }, "a6 [space: upper]"],
-    ["catalog excludes upper", { currentSpace: "lower", currentPosition: [0, 0, 0], knownSpaces: [] }, "a6 [~6m, dx=+6, dy=0, dz=0]"],
+    ["nearby", { currentPosition: [0, 0, 0], currentSpace: "upper" }, "a6 (trunk) [~6m, dx=+6, dy=0, dz=0]"],
+    ["far away", { currentPosition: [206, 0, 0], currentSpace: "upper" }, "a6 (trunk) [~200m -X, dx=-200, dy=0, dz=0]"],
+    ["different space", { currentSpace: "lower" }, "a6 (trunk) [space: upper]"],
+    ["catalog excludes upper", { currentSpace: "lower", currentPosition: [0, 0, 0], knownSpaces: [] }, "a6 (trunk) [~6m, dx=+6, dy=0, dz=0]"],
   ] as const) {
     const facts = { parentProject, isMacroRetrospective: true, ...observer };
     const split = renderWorkingContextSplit(stage, undefined, facts);
@@ -2233,7 +2233,7 @@ test("stage routes and rates respect measurement thresholds, missing stock, and 
         ["Pick", { remaining: 2, maximum: 250, stacks: 1 }],
         ["pack:shield", { remaining: 286, maximum: 336, stacks: 1 }],
       ]),
-    }, "Carried supplies & gear fact (reported): stacks block x214, pouch x62, ration x53, cord x16 (+1 more); low gear boots 15/91; intact gear pick 252/500, shield 286/336."],
+    }, "Carried supplies & gear fact (reported): stacks block x214, pouch x62, ration x53, cord x16 (+1 more); low gear pick x2 (lowest 2/250, total 252/500), boots 15/91; intact gear shield 286/336."],
     ["namespace collision keeps qualified labels", {
       assetCounts: new Map([["alpha:rod", 3], ["beta:rod", 1]]),
     }, "Carried supplies & gear fact (observed): stacks alpha:rod x3."],
@@ -3380,8 +3380,8 @@ test("separates loss channels and expands the approach ledger only for macro ret
   const normal = lineFor({ parentProject, approachLedgerFact: fact })!;
   assert.ok(normal.length <= 420, normal);
   assert.ok(normal.includes("bulk -99 units"), normal);
-  assert.ok(normal.includes("gauge -40 dur (rw 2stg)"), normal);
-  assert.ok(normal.includes("energy -30 MJ (rw 1.5stg)"), normal);
+  assert.ok(normal.includes("gauge -40 dur (runway 2 stg)"), normal);
+  assert.ok(normal.includes("energy -30 MJ (runway 1.5 stg)"), normal);
   assert.ok(!normal.includes("ammo"), "the normal ledger shows only three top losses");
   assert.doesNotMatch(normal, /\b(?:should|must|recommend|craft|upgrade|instead)\b/i);
 
@@ -4165,8 +4165,8 @@ test("project anchors stay out of active stages, deprioritize foreign spaces, an
   });
   const netherAnchorFocus = netherRetro.activeFocus.split("\n").find((l) => l.startsWith("Project anchors:"));
   assert.ok(netherAnchorFocus, netherRetro.activeFocus);
-  assert.match(netherAnchorFocus, /anc_14 \[~2m/);
-  assert.doesNotMatch(netherAnchorFocus, /anc_17 \[~\d+m/,
+  assert.match(netherAnchorFocus, /anc_14 \(Nether gatehouse\) \[~2m/);
+  assert.doesNotMatch(netherAnchorFocus, /anc_17(?: \([^)]+\))? \[~\d+m/,
     `unscoped anchor must not fabricate a nether distance in a multi-space pool: ${netherAnchorFocus}`);
 });
 
@@ -4492,4 +4492,75 @@ test("stage duration, gathering commute, and cache-safe pre-stage agenda tags di
     assert.ok(t1.body?.includes(expected), `${label}: expected "${expected}" in:\n${t1.body}`);
   }
   assert.doesNotMatch(t1.body ?? "", /, age \d+[mhd]\]/, "active-stage body never mixes live age into cached prefix");
+});
+
+test("supports metric displayLabel, horizontalBearingLabels, open split headers, and word-boundary overview truncation", () => {
+  // 1. displayLabel on ResourceMetricDefinition renders human-readable label and resolves both key & displayLabel
+  const catalog = {
+    hunger: {
+      displayLabel: "food_reserve",
+      unit: "foodPts",
+      perUnit: { ration: 5 },
+    },
+  };
+  assert.equal(resolveResourceMetric("hunger", catalog)?.key, "hunger");
+  assert.equal(resolveResourceMetric("food_reserve", catalog)?.key, "hunger");
+  const needView = renderWorkingContextSplit(
+    workspaceOf({ goalKind: "exploration", needs: [{ resource: "hunger", quantity: 20 }] }),
+    undefined,
+    { resourceMetrics: catalog, assetCounts: new Map([["ration", 2]]) },
+  );
+  assert.match(needView.activeFocus, /food_reserve 10\/20 foodPts \[short 10 foodPts\]/);
+  assert.match(needView.activeFocus, /Carried supplies & gear fact \(observed\):.*food_reserve 10 foodPts/);
+
+  // 2. horizontalBearingLabels maps octants in anchor tags and frontier envelope
+  const compass = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] as const;
+  const bearingView = renderWorkingContextSplit(
+    workspaceOf({
+      goalKind: "exploration",
+      anchors: [{ id: "a_n", label: "North tower", location: "(0, 64, -40)", createdAt: 1 }],
+    }),
+    undefined,
+    {
+      currentPosition: [0, 64, 0],
+      horizontalBearingLabels: compass,
+      spaceFrontierEnvelope: {
+        space: "surface",
+        origin: [0, 64, 0],
+        totalHorizontalSectors: 3,
+        maxRadiusM: 48,
+        bearings: [{ octant: "-Z", maxRadiusM: 48, furthestPosition: [0, 64, -48] }],
+      },
+    },
+  );
+  assert.match(bearingView.activeFocus, /\[~40m N, dx=0, dy=0, dz=-40\]/);
+  assert.match(bearingView.activeFocus, /\[N: ~48m @\(0,64,-48\); least from origin \(0,64,0\): NE \(<16m\), E \(<16m\), SE \(<16m\)\]/);
+
+  // 3. Split focus emits Open milestones / Open checklist headers without duplicating cached body headers
+  const split = renderWorkingContextSplit(workspaceOf({
+    milestones: [
+      { id: "m_done", title: "Done M", status: "done", updatedAt: 1 },
+      { id: "m_open", title: "Open M", status: "active", updatedAt: 1 },
+    ],
+    checklist: [
+      { id: "c_done", text: "Done C", status: "done", updatedAt: 1 },
+      { id: "c_open", text: "Open C", status: "pending", updatedAt: 1 },
+    ],
+  }));
+  assert.ok(split.activeFocus.includes("Open milestones:\n- [>] m_open: Open M"));
+  assert.ok(split.activeFocus.includes("Open checklist:\n- [ ] c_open: Open C"));
+  assert.ok(!split.activeFocus.includes("Milestones (1/2 done):"));
+  assert.ok(!split.activeFocus.includes("Checklist (1/2 done):"));
+
+  // 4. Overview truncation cuts cleanly at word/delimiter boundaries instead of mid-word
+  const longGoalWorkspace = workspaceOf({
+    goal: "Establish an irrigated cultivation terrace along the southern riverbank with storage",
+  });
+  const tightOverview = renderWorkingContextOverview(longGoalWorkspace, {
+    ...DEFAULT_WORKING_CONTEXT_LIMITS,
+    maxOverviewChars: 135,
+  });
+  const goalLine = tightOverview.split("\n").find((l) => l.startsWith("Goal: ")) ?? "";
+  assert.ok(goalLine.endsWith("..."), goalLine);
+  assert.doesNotMatch(goalLine, /riverba\.\.\.|terr\.\.\.|cultiv\.\.\./, goalLine);
 });
