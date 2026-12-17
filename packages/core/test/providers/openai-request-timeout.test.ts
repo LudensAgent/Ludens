@@ -78,3 +78,50 @@ test("request timeouts abort stalled HTTP requests and stay local to the provide
     });
   }
 });
+
+test("default request timeout scales with maxOutputTokens while honoring explicit provider and request overrides", async () => {
+  const cases = [
+    { label: "minimum maxOutputTokens=1 stays at 60s floor", providerTimeoutMs: undefined, requestTimeoutMs: undefined, maxOutputTokens: 1, expectedMs: 60_000 },
+    { label: "4096 stays at 60s floor", providerTimeoutMs: undefined, requestTimeoutMs: undefined, maxOutputTokens: 4_096, expectedMs: 60_000 },
+    { label: "6144 stays at 60s floor", providerTimeoutMs: undefined, requestTimeoutMs: undefined, maxOutputTokens: 6_144, expectedMs: 60_000 },
+    { label: "8000 scales to 73s", providerTimeoutMs: undefined, requestTimeoutMs: undefined, maxOutputTokens: 8_000, expectedMs: 73_000 },
+    { label: "8192 scales to 74s", providerTimeoutMs: undefined, requestTimeoutMs: undefined, maxOutputTokens: 8_192, expectedMs: 74_000 },
+    { label: "12288 scales to 103s", providerTimeoutMs: undefined, requestTimeoutMs: undefined, maxOutputTokens: 12_288, expectedMs: 103_000 },
+    { label: "16000 scales to 130s", providerTimeoutMs: undefined, requestTimeoutMs: undefined, maxOutputTokens: 16_000, expectedMs: 130_000 },
+    { label: "16384 scales to 133s", providerTimeoutMs: undefined, requestTimeoutMs: undefined, maxOutputTokens: 16_384, expectedMs: 133_000 },
+    { label: "65536 caps at 180s ceiling", providerTimeoutMs: undefined, requestTimeoutMs: undefined, maxOutputTokens: 65_536, expectedMs: 180_000 },
+    { label: "explicit provider timeoutMs wins over large maxOutputTokens", providerTimeoutMs: 45_000, requestTimeoutMs: undefined, maxOutputTokens: 16_000, expectedMs: 45_000 },
+    { label: "explicit request timeoutMs wins over both provider timeout and scaling", providerTimeoutMs: 45_000, requestTimeoutMs: 90_000, maxOutputTokens: 16_000, expectedMs: 90_000 },
+  ] as const;
+
+  const originalTimeout = AbortSignal.timeout;
+  const recorded: number[] = [];
+  AbortSignal.timeout = ((ms: number) => {
+    recorded.push(ms);
+    return originalTimeout.call(AbortSignal, ms);
+  }) as typeof AbortSignal.timeout;
+
+  try {
+    for (const row of cases) {
+      recorded.length = 0;
+      const { fetchImpl } = createFetch(async () =>
+        jsonResponse({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] })
+      );
+      const provider = createOpenAiCompatibleProvider({
+        id: "test",
+        baseUrl: "https://model.example",
+        ...(row.providerTimeoutMs === undefined ? {} : { timeoutMs: row.providerTimeoutMs }),
+        fetch: fetchImpl,
+      });
+      await provider.generate(
+        baseRequest({
+          ...(row.requestTimeoutMs === undefined ? {} : { timeoutMs: row.requestTimeoutMs }),
+          maxOutputTokens: row.maxOutputTokens,
+        })
+      );
+      assert.deepEqual(recorded, [row.expectedMs], row.label);
+    }
+  } finally {
+    AbortSignal.timeout = originalTimeout;
+  }
+});

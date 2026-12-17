@@ -1782,26 +1782,21 @@ function mergeTemplate(
   if (overrides === undefined) {
     return base;
   }
-  if (
+  const mergedContext =
     overrides.context !== undefined &&
     overrides.context.historyRetainMessages === undefined &&
     overrides.context.maxHistoryMessages > 0
-  ) {
-    return {
-      ...base,
-      ...overrides,
-      context: {
-        ...overrides.context,
-        historyRetainMessages: Math.max(
-          1,
-          Math.floor(
-            overrides.context.maxHistoryMessages * DEFAULT_HISTORY_RETAIN_RATIO
-          )
-        ),
-      },
-    };
-  }
-  if (overrides.context === undefined && overrides.maxOutputTokens !== undefined) {
+      ? {
+          ...overrides.context,
+          historyRetainMessages: Math.max(
+            1,
+            Math.floor(
+              overrides.context.maxHistoryMessages * DEFAULT_HISTORY_RETAIN_RATIO
+            )
+          ),
+        }
+      : overrides.context;
+  if (mergedContext === undefined && overrides.maxOutputTokens !== undefined) {
     return {
       ...base,
       ...overrides,
@@ -1814,7 +1809,19 @@ function mergeTemplate(
       },
     };
   }
-  return { ...base, ...overrides };
+  if (mergedContext !== undefined && overrides.maxOutputTokens === undefined) {
+    return {
+      ...base,
+      ...overrides,
+      maxOutputTokens: mergedContext.budget.maxOutputTokens,
+      context: mergedContext,
+    };
+  }
+  return {
+    ...base,
+    ...overrides,
+    ...(mergedContext === undefined ? {} : { context: mergedContext }),
+  };
 }
 
 function resolveSessionTemplates(models: AgentProfileModels): {

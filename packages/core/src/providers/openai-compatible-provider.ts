@@ -41,7 +41,30 @@ const VALID_SERVICE_TIERS: ReadonlySet<string> = new Set([
 ]);
 
 const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_TIMEOUT_DECODE_TOKENS_PER_SEC = 140;
+const DEFAULT_TIMEOUT_HEADROOM_MS = 15_000;
+const MAX_DEFAULT_TIMEOUT_MS = 180_000;
 const MAX_ERROR_MESSAGE_LENGTH = 512;
+
+function resolveRequestTimeoutMs(
+  requestTimeoutMs: number | undefined,
+  providerTimeoutMs: number | undefined,
+  maxOutputTokens: number
+): number {
+  if (requestTimeoutMs !== undefined) {
+    return requestTimeoutMs;
+  }
+  if (providerTimeoutMs !== undefined) {
+    return providerTimeoutMs;
+  }
+  const scaled =
+    Math.ceil(maxOutputTokens / DEFAULT_TIMEOUT_DECODE_TOKENS_PER_SEC) * 1_000 +
+    DEFAULT_TIMEOUT_HEADROOM_MS;
+  return Math.min(
+    MAX_DEFAULT_TIMEOUT_MS,
+    Math.max(DEFAULT_TIMEOUT_MS, scaled)
+  );
+}
 
 export interface OpenAiPromptCacheOptions {
   /** Send `prompt_cache_key` derived from session, model, and thinking mode. */
@@ -61,7 +84,12 @@ export interface OpenAiCompatibleProviderOptions {
   /** Optional. When omitted, no Authorization header is sent. */
   apiKey?: string;
 
-  /** Default: 60000 ms. Must be positive. */
+  /**
+   * Request timeout in ms. Must be positive.
+   * When omitted, defaults to 60000 ms and scales up to 180000 ms for large
+   * `maxOutputTokens` requests so long completions return `finishReason="length"`
+   * instead of failing on a premature transport timeout.
+   */
   timeoutMs?: number;
 
   /** Injected for tests. Default: globalThis.fetch. */
@@ -532,7 +560,7 @@ export function createOpenAiCompatibleProvider(
 
   const id = options.id;
   const apiKey = options.apiKey;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const configuredTimeoutMs = options.timeoutMs;
   const apiMode: OpenAiApiMode = options.apiMode ?? "chat_completions";
   const configuredServiceTier = options.serviceTier;
   const unsupportedFlexModels = new Set<string>();
@@ -584,7 +612,11 @@ export function createOpenAiCompatibleProvider(
         );
       }
 
-      const requestTimeoutMs = request.timeoutMs ?? timeoutMs;
+      const requestTimeoutMs = resolveRequestTimeoutMs(
+        request.timeoutMs,
+        configuredTimeoutMs,
+        request.maxOutputTokens
+      );
       const timeoutSignal = AbortSignal.timeout(requestTimeoutMs);
       const combinedSignal =
         signal === undefined

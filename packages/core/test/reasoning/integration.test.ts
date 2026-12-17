@@ -197,7 +197,7 @@ test("mode requests, profile resolution, and run execution stay consistent", asy
     for (const request of provider.requests) {
       assert.equal(request.model, "deliberate-model");
       assert.deepEqual(request.reasoning, { enabled: true });
-      assert.equal(request.maxOutputTokens, 4_000);
+      assert.equal(request.maxOutputTokens, 8_192);
     }
     assert.deepEqual(profileModes, ["deliberate", "deliberate"]);
     assert.ok(
@@ -242,7 +242,7 @@ test("mode requests, profile resolution, and run execution stay consistent", asy
     const fastRequest = provider.requests[2];
     assert.equal(fastRequest.model, "fast-model");
     assert.deepEqual(fastRequest.reasoning, { enabled: false });
-    assert.equal(fastRequest.maxOutputTokens, 2_048);
+    assert.equal(fastRequest.maxOutputTokens, 4_096);
     assert.deepEqual(profileModes, ["deliberate", "deliberate", "fast"]);
 
     assert.equal(
