@@ -22,11 +22,12 @@ import {
 export interface CompositionPromptOptions {
   readonly affect?: SessionAffectConfig;
   readonly actionThought?: SessionActionThoughtConfig;
+  readonly skillDerivationEnabled?: boolean;
 }
 
 export const STAGE_LEDGER_GUIDE = "On horizon:'stage', optional goalKind (exploration, gathering, construction, production, combat, or general; mutually exclusive — pick one primary activity per stage: use exploration for discovering unknown landmarks, structures, routes, or unvisited regions, and use gathering with needs when prospecting for or harvesting raw materials, even at new sites) selects the relevant ledger in <runtime_context>.";
 
-const STABLE_SYSTEM_PROMPT = [
+const STABLE_SYSTEM_PROMPT_LINES = [
   "Evidence rules:",
   "- Distinguish request acceptance, execution start, execution completion, observed state change, and goal completion.",
   "- A successful function return does not prove that the intended outcome happened.",
@@ -57,7 +58,9 @@ const STABLE_SYSTEM_PROMPT = [
   "",
   "You choose goals, methods, trade-offs, and when to continue, pause, or change direction.",
   "The framework provides capabilities, facts, constraints, and feedback; it does not choose your goals or strategy.",
-].join("\n");
+] as const;
+
+const STABLE_SYSTEM_PROMPT = STABLE_SYSTEM_PROMPT_LINES.join("\n");
 
 function affectSection(config?: SessionAffectConfig): string {
   return config?.enabled === true
@@ -84,17 +87,31 @@ function actionThoughtSection(
   ].join("\n");
 }
 
+const SKILL_DERIVATION_PROMPT_LINES = [
+  "- When asynchronous skill-authoring tools are visible, delegating derived-skill authoring, revision, or merging runs in the background without blocking ongoing actions; whether to author or use derived skills is always your choice.",
+  '- After trialing a derived Skill candidate with an observed successful outcome, call skill__manage({ op: "promote_after_trial", payload: { executionId } }) if you want to promote it to an active release (directly callable by short name and usable by reflex__design).',
+] as const;
+
+function stableSystemPrompt(skillDerivationEnabled: boolean): string {
+  return skillDerivationEnabled
+    ? STABLE_SYSTEM_PROMPT
+    : STABLE_SYSTEM_PROMPT_LINES.filter(
+        (line) => !(SKILL_DERIVATION_PROMPT_LINES as readonly string[]).includes(line)
+      ).join("\n");
+}
+
 export function createCompositionPrompts(
   persona?: string,
   options?: CompositionPromptOptions
 ): ContextPromptSource {
   const trimmedPersona = persona?.trim() ?? "";
   const thoughtRule = actionThoughtSection(options?.actionThought);
+  const basePrompt = stableSystemPrompt(options?.skillDerivationEnabled !== false);
   const parts = [
     ...(trimmedPersona.length === 0
       ? []
       : [`Operator-provided identity:\n${trimmedPersona}`]),
-    STABLE_SYSTEM_PROMPT,
+    basePrompt,
     ...[affectSection(options?.affect)].filter(Boolean),
     ...(thoughtRule.length === 0 ? [] : [thoughtRule]),
   ];

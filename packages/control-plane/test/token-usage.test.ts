@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -8,6 +8,7 @@ import { createControlPlaneApp } from "@ludensagent/control-plane/app";
 import { loadControlPlaneConfig } from "@ludensagent/control-plane/config";
 import { createControlPlaneServer } from "@ludensagent/control-plane/server";
 import { createTokenUsageStore } from "@ludensagent/control-plane/token-usage";
+import { TokenUsageDatabase } from "@ludensagent/control-plane/token-usage-worker";
 
 function makeModelAfter(input: {
   readonly at: number;
@@ -327,6 +328,60 @@ describe("off-main-thread token bucket statistics", () => {
       await server.close();
       await app.close();
       await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("checkpoints WAL periodically on upsert batches and truncates WAL cleanly on close", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-token-wal-"));
+    try {
+      let now = 1_700_000_000_000;
+      const dbPath = join(dir, "token-usage.sqlite");
+      const db = new TokenUsageDatabase(dbPath, {
+        clock: () => now,
+        checkpointBatchInterval: 3,
+        checkpointIntervalMs: 60_000,
+      });
+      const makeDelta = (index: number) => ({
+        sessionKey: `s-${index}`,
+        bucketStartMs: 1_700_000_000_000 + index * 60_000,
+        bucketMinutes: 5 as const,
+        providerId: "deepseek",
+        model: "deepseek-chat",
+        callCount: 1,
+        errorCount: 0,
+        inputTokens: 1_000,
+        cacheHitTokens: 800,
+        cacheMissTokens: 200,
+        outputTokens: 100,
+        reasoningTokens: 0,
+        totalDurationMs: 250,
+        updatedAtMs: now,
+      });
+
+      // Two batches grow the WAL before hitting checkpointBatchInterval=3.
+      db.upsertBatch([makeDelta(1)]);
+      db.upsertBatch([makeDelta(2)]);
+      const walBefore = await stat(`${dbPath}-wal`).then((s) => s.size, () => 0);
+      assert.ok(walBefore > 0, "WAL should contain uncheckpointed frames before threshold");
+
+      // Third batch triggers PASSIVE checkpoint; main db persists all 3 batches.
+      db.upsertBatch([makeDelta(3)]);
+      // Fourth batch advances clock past checkpointIntervalMs to exercise time trigger.
+      now += 61_000;
+      db.upsertBatch([makeDelta(4)]);
+
+      // Close runs PRAGMA wal_checkpoint(TRUNCATE) so no stale WAL remains.
+      db.close();
+      const walAfterClose = await stat(`${dbPath}-wal`).then((s) => s.size, () => 0);
+      assert.equal(walAfterClose, 0, "WAL must be truncated/removed on clean close");
+
+      // Reopen and verify all 4 batches survived in the main SQLite file.
+      const reopened = new TokenUsageDatabase(dbPath);
+      const queried = reopened.query({ scope: "all", granularityMinutes: 5 });
+      assert.equal(queried.totals.callCount, 4);
+      reopened.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

@@ -409,9 +409,16 @@ function selectProviders(
     for (const id of providerIds) {
       const provider = byId.get(id);
       if (provider === undefined) {
+        const available = candidates
+          .filter((candidate) => providerMatchesAccess(access, candidate))
+          .map((candidate) => candidate.id);
+        const hint =
+          available.length > 0
+            ? ` (available ${source} providers: ${available.join(", ")})`
+            : ` (no ${source} providers are available in this view)`;
         throw new ExtensionError(
           "provider_not_found",
-          `provider ${id} is not a ${source} provider in this view`
+          `provider ${id} is not a ${source} provider in this view${hint}`
         );
       }
       if (!providerMatchesAccess(access, provider)) {
@@ -1112,9 +1119,16 @@ export function createResourceService(
         (candidate) => candidate.id === parsedRequest.ref.providerId
       );
       if (provider === undefined) {
+        const available = view.providers
+          .filter((candidate) => providerMatchesAccess(parsedCall.access, candidate))
+          .map((candidate) => candidate.id);
+        const hint =
+          available.length > 0
+            ? ` (available providers: ${available.join(", ")})`
+            : "";
         throw new ExtensionError(
           "provider_not_found",
-          `provider ${parsedRequest.ref.providerId} is not in this view`
+          `provider ${parsedRequest.ref.providerId} is not in this view${hint}`
         );
       }
       if (!providerMatchesAccess(parsedCall.access, provider)) {

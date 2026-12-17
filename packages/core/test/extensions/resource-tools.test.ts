@@ -2274,3 +2274,30 @@ test("ResourceService-mediated spatial, cognitive, capability, and worldState qu
   const worldEntry = (json(worldQuery.content).entries as Array<Record<string, unknown>>)[0]!;
   assert.equal(worldEntry.ref, undefined);
 });
+
+test("provider_not_found diagnostics list available authorized providers for the view", async () => {
+  const knowledge = knowledgeProvider({ id: "knowledge_main" });
+  const memory = memoryProvider({ id: "memory_main" });
+  const { dispatcher } = setup([knowledge, memory]);
+
+  const [badSpatial] = await dispatcher.dispatch(
+    [toolCall("q_bad_spatial", "resource__query", { source: "spatial", query: "cave", providerIds: ["memory_main"] })],
+    testContext()
+  );
+  assert.equal(badSpatial.status, "failed");
+  assert.match(badSpatial.content, /provider memory_main is not a spatial provider in this view \(no spatial providers are available in this view\)/);
+
+  const [badKnowledge] = await dispatcher.dispatch(
+    [toolCall("q_bad_knowledge", "resource__query", { source: "knowledge", query: "recipe", providerIds: ["memory_main"] })],
+    testContext()
+  );
+  assert.equal(badKnowledge.status, "failed");
+  assert.match(badKnowledge.content, /provider memory_main is not a knowledge provider in this view \(available knowledge providers: knowledge_main\)/);
+
+  const [badRead] = await dispatcher.dispatch(
+    [toolCall("r_bad", "resource__read", { documentRef: { providerId: "unknown_p", documentId: "doc_1", version: "1" }, mode: "exact" })],
+    testContext()
+  );
+  assert.equal(badRead.status, "failed");
+  assert.match(badRead.content, /provider unknown_p is not in this view \(available providers: knowledge_main, memory_main\)/);
+});

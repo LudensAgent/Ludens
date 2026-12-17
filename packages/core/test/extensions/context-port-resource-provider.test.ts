@@ -1654,3 +1654,63 @@ test("search maps domain failures through the resource error channel", async () 
     );
   }
 });
+
+test("memory and knowledge exact reads explain how to omit ref.section when a section is passed", async () => {
+  const memoryProvider = createMemoryResourceProvider({
+    providerId: "memory:fixture",
+    port: {
+      async search() {
+        return { entries: [], references: [] };
+      },
+      async read() {
+        return null;
+      },
+    },
+  });
+  const knowledgeProvider = createKnowledgeResourceProvider({
+    providerId: "knowledge:fixture",
+    port: {
+      async search() {
+        return { entries: [], references: [] };
+      },
+      async read() {
+        return null;
+      },
+    },
+  });
+
+  for (const [label, provider, expectedHint] of [
+    [
+      "memory",
+      memoryProvider,
+      /memory read does not support document sections; omit ref\.section/,
+    ],
+    [
+      "knowledge",
+      knowledgeProvider,
+      /knowledge read does not support document sections; omit ref\.section/,
+    ],
+  ] as const) {
+    await assert.rejects(
+      async () =>
+        provider.read!(
+          {
+            ref: {
+              providerId: provider.id,
+              documentId: "doc:1",
+              version: "1",
+              section: "summary",
+            },
+            mode: "exact",
+          },
+          callContext(new AbortController().signal)
+        ),
+      (error: unknown) => {
+        assert.ok(isExtensionError(error), label);
+        assert.equal(error.code, "unsupported_operation", label);
+        assert.match(error.message, expectedHint, label);
+        return true;
+      }
+    );
+  }
+});

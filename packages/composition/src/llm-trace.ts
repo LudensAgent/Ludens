@@ -13,7 +13,7 @@
  */
 
 import type { BigIntStats } from "node:fs";
-import { appendFile, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 import { createSerialQueue, type SerialQueue } from "@ludensagent/composition/packages/serialize";
@@ -65,7 +65,14 @@ export interface LlmTraceRecorderOptions {
   readonly sessionKey: string;
   readonly clock?: () => number;
   readonly maxList?: number;
+  /** Maximum age of completed trace directories to retain on disk. Defaults to 7 days; 0 disables pruning. */
+  readonly retentionMs?: number;
+  /** Minimum interval between retention pruning sweeps. Defaults to 1 hour. */
+  readonly pruneIntervalMs?: number;
 }
+
+export const DEFAULT_LLM_TRACE_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
+export const DEFAULT_LLM_TRACE_PRUNE_INTERVAL_MS = 60 * 60 * 1_000;
 
 const CALL_ID = /^[A-Za-z0-9._-]{1,160}$/;
 const DEFAULT_MAX_LIST = 200;
@@ -200,6 +207,7 @@ interface TraceIndex {
   ranked?: string[];
   stamp?: BigIntStats;
   membershipChanged: boolean;
+  lastPrunedAtMs?: number;
   updates: SerialQueue;
   journal: SerialQueue;
 }
@@ -208,11 +216,27 @@ type RankChange = readonly [name: string, atMs: number | null];
 
 // HTTP requests construct separate recorders for the same session.
 const traceIndexes = new Map<string, TraceIndex>();
+const inFlightTracesByRoot = new Map<string, Set<string>>();
 const TRACE_IO_BATCH = 32;
 const MAX_CACHED_SUMMARIES = 2048;
 const MAX_TRACE_INDEXES = 8;
 // The prefix cannot collide with a directory claimed from a model request ID.
 const RANK_FILE = "@ranks-v1.jsonl";
+
+function markInFlight(root: string, callId: string): () => void {
+  let set = inFlightTracesByRoot.get(root);
+  if (set === undefined) {
+    set = new Set();
+    inFlightTracesByRoot.set(root, set);
+  }
+  set.add(callId);
+  return () => {
+    const active = inFlightTracesByRoot.get(root);
+    if (active === undefined) return;
+    active.delete(callId);
+    if (active.size === 0) inFlightTracesByRoot.delete(root);
+  };
+}
 
 function withIndex<T>(root: string, work: (index: TraceIndex) => Promise<T>): Promise<T> {
   const index: TraceIndex = traceIndexes.get(root) ?? {
@@ -265,6 +289,91 @@ async function appendRanks(root: string, index: TraceIndex, changes: RankChange[
     await index.journal.serialize(() =>
       appendFile(join(root, RANK_FILE), rows, "utf8").catch(() => undefined));
   }
+}
+
+async function rewriteRanks(root: string, index: TraceIndex): Promise<void> {
+  const path = join(root, RANK_FILE);
+  const rows = Array.from(index.ranks, (row) => `${JSON.stringify(row)}\n`).join("");
+  await index.journal.serialize(async () => {
+    const temporary = `${path}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
+    try {
+      await writeFile(temporary, rows, "utf8");
+      await rename(temporary, path);
+    } catch {
+      await rm(temporary, { force: true }).catch(() => undefined);
+    }
+  });
+}
+
+async function pruneExpiredTraces(
+  root: string,
+  index: TraceIndex,
+  now: number,
+  retentionMs: number,
+  pruneIntervalMs: number
+): Promise<boolean> {
+  const cutoffMs = now - retentionMs;
+  if (retentionMs <= 0 || cutoffMs <= 0) return false;
+  if (index.lastPrunedAtMs !== undefined && now - index.lastPrunedAtMs < pruneIntervalMs) {
+    return false;
+  }
+  index.lastPrunedAtMs = now;
+  try {
+    if (!index.stamp) {
+      await index.journal.serialize(() => restoreRanks(root, index));
+      const entries = await readdir(root, { withFileTypes: true });
+      index.names = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+      const present = new Set(index.names);
+      for (const name of index.ranks.keys()) {
+        if (!present.has(name)) {
+          index.ranks.delete(name);
+          index.summaries.delete(name);
+        }
+      }
+      const unseen = index.names.filter((name) => !index.ranks.has(name));
+      if (unseen.length > 0) {
+        await readSummaries(root, index, unseen, []);
+      }
+      index.stamp = await stat(root, { bigint: true });
+      index.membershipChanged = false;
+    }
+  } catch {
+    return false;
+  }
+  const active = inFlightTracesByRoot.get(root);
+  const expired: string[] = [];
+  for (const [name, atMs] of index.ranks) {
+    if (atMs < cutoffMs && !(active?.has(name) ?? false)) {
+      expired.push(name);
+    }
+  }
+  if (expired.length === 0) return false;
+  const removed = new Set<string>();
+  for (let start = 0; start < expired.length; start += TRACE_IO_BATCH) {
+    await Promise.all(
+      expired.slice(start, start + TRACE_IO_BATCH).map(async (name) => {
+        try {
+          await rm(join(root, name), { recursive: true, force: true });
+          removed.add(name);
+        } catch {
+          // Best-effort cleanup; keep index entry if removal failed.
+        }
+      })
+    );
+  }
+  if (removed.size === 0) return false;
+  for (const name of removed) {
+    index.ranks.delete(name);
+    index.summaries.delete(name);
+    index.pending.delete(name);
+  }
+  index.names = index.names.filter((name) => !removed.has(name));
+  index.ranked = undefined;
+  await rewriteRanks(root, index);
+  if (!index.membershipChanged) {
+    index.stamp = await stat(root, { bigint: true }).catch(() => index.stamp);
+  }
+  return true;
 }
 
 async function restoreRanks(root: string, index: TraceIndex): Promise<void> {
@@ -376,6 +485,14 @@ export function createLlmTraceRecorder(
     throw new TypeError("llm trace requires dataDir and sessionKey");
   }
   const clock = options.clock ?? Date.now;
+  const retentionMs = options.retentionMs ?? DEFAULT_LLM_TRACE_RETENTION_MS;
+  if (typeof retentionMs !== "number" || !Number.isFinite(retentionMs) || retentionMs < 0) {
+    throw new TypeError("llm trace retentionMs must be a non-negative finite number");
+  }
+  const pruneIntervalMs = options.pruneIntervalMs ?? DEFAULT_LLM_TRACE_PRUNE_INTERVAL_MS;
+  if (typeof pruneIntervalMs !== "number" || !Number.isFinite(pruneIntervalMs) || pruneIntervalMs < 0) {
+    throw new TypeError("llm trace pruneIntervalMs must be a non-negative finite number");
+  }
   const maxList = Math.min(
     MAX_MAX_LIST,
     Math.max(1, options.maxList ?? DEFAULT_MAX_LIST)
@@ -386,13 +503,23 @@ export function createLlmTraceRecorder(
   const writeSummary = (directory: string, summary: LlmTraceSummary): Promise<void> =>
     writeJson(join(directory, "meta.json"), summary, (json) => {
       const published = summaryOf(JSON.parse(json));
+      const publishedAt = clock();
       // Queue publication before generate resolves, without waiting for the index disk write.
       void withIndex(root, async (index) => {
         const name = summary.callId;
         if (!index.ranks.has(name) && !index.pending.has(name)) index.membershipChanged = true;
         const changes: RankChange[] = [];
         recordRank(index, name, published, changes);
-        void appendRanks(root, index, changes);
+        const pruned = await pruneExpiredTraces(
+          root,
+          index,
+          publishedAt,
+          retentionMs,
+          pruneIntervalMs
+        );
+        if (!pruned) {
+          void appendRanks(root, index, changes);
+        }
       });
     });
 
@@ -420,6 +547,8 @@ export function createLlmTraceRecorder(
           }
           const callId = claimed?.callId ?? requested;
           const directory = claimed?.directory ?? join(root, callId);
+          const releaseInFlight =
+            claimed === undefined ? undefined : markInFlight(root, callId);
           const base = {
             callId,
             requestId: requested,
@@ -496,6 +625,8 @@ export function createLlmTraceRecorder(
               // See above.
             }
             throw error;
+          } finally {
+            releaseInFlight?.();
           }
         },
       };

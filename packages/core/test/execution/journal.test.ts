@@ -1368,3 +1368,169 @@ test("registry rebuild pages through more than one pending batch", async () => {
     "exec_100"
   );
 });
+
+test("file journal prunes expired closed records while preserving pending, unknown, and unsettled records", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ludens-journal-retain-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  assert.throws(
+    () => createFileExecutionJournal({ dataDir: dir, retentionMs: -1 }),
+    (error: unknown) =>
+      error instanceof ExecutionError && error.code === "invalid_input"
+  );
+  assert.throws(
+    () => createFileExecutionJournal({ dataDir: dir, pruneIntervalMs: -1 }),
+    (error: unknown) =>
+      error instanceof ExecutionError && error.code === "invalid_input"
+  );
+
+  const day = 24 * 60 * 60 * 1_000;
+  const retentionMs = 7 * day;
+  let now = 1_700_000_000_000;
+  const journal = createFileExecutionJournal({
+    dataDir: dir,
+    retentionMs,
+    pruneIntervalMs: 0,
+    clock: () => now,
+  });
+
+  // 1. Old completed + settled record -> eligible for pruning after 7d.
+  await journal.reserve(
+    control({
+      executionId: "exec_old_closed",
+      origin: origin({ toolCallId: "call_old_closed" }),
+      idempotencyKey: "key_old_closed",
+      requestFingerprint: "fp_old_closed",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await journal.compareAndSet(
+    control({
+      executionId: "exec_old_closed",
+      origin: origin({ toolCallId: "call_old_closed" }),
+      idempotencyKey: "key_old_closed",
+      requestFingerprint: "fp_old_closed",
+      version: 1,
+      phase: "accepted",
+      knowledge: "known",
+      lastKnown: {
+        executionId: "exec_old_closed",
+        status: "completed",
+        observedAt: now,
+        summary: "done",
+      },
+      createdAt: now,
+      updatedAt: now,
+    }),
+    0
+  );
+
+  // 2. Old record with unsettled notification -> MUST stay!
+  const unsettledOrigin = origin({ toolCallId: "call_old_unsettled" });
+  const unsettledNotice = {
+    ...notice("notice_1", "exec_old_unsettled"),
+    notice: {
+      ...notice("notice_1", "exec_old_unsettled").notice,
+      origin: unsettledOrigin,
+    },
+  };
+  await journal.reserve(
+    control({
+      executionId: "exec_old_unsettled",
+      origin: unsettledOrigin,
+      idempotencyKey: "key_old_unsettled",
+      requestFingerprint: "fp_old_unsettled",
+      createdAt: now,
+      updatedAt: now,
+      notifications: [unsettledNotice],
+    })
+  );
+  await journal.compareAndSet(
+    control({
+      executionId: "exec_old_unsettled",
+      origin: unsettledOrigin,
+      idempotencyKey: "key_old_unsettled",
+      requestFingerprint: "fp_old_unsettled",
+      version: 1,
+      phase: "accepted",
+      knowledge: "known",
+      lastKnown: {
+        executionId: "exec_old_unsettled",
+        status: "completed",
+        observedAt: now,
+        summary: "done",
+      },
+      notifications: [unsettledNotice],
+      createdAt: now,
+      updatedAt: now,
+    }),
+    0
+  );
+
+  // 3. Old running/unknown record -> MUST stay!
+  await journal.reserve(
+    control({
+      executionId: "exec_old_unknown",
+      origin: origin({ toolCallId: "call_old_unknown" }),
+      idempotencyKey: "key_old_unknown",
+      requestFingerprint: "fp_old_unknown",
+      knowledge: "unknown",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Advance past 7 days and close a fresh record -> sweeps exec_old_closed only.
+  now += retentionMs + 1_000;
+  await journal.reserve(
+    control({
+      executionId: "exec_fresh_closed",
+      origin: origin({ toolCallId: "call_fresh_closed" }),
+      idempotencyKey: "key_fresh_closed",
+      requestFingerprint: "fp_fresh_closed",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await journal.compareAndSet(
+    control({
+      executionId: "exec_fresh_closed",
+      origin: origin({ toolCallId: "call_fresh_closed" }),
+      idempotencyKey: "key_fresh_closed",
+      requestFingerprint: "fp_fresh_closed",
+      version: 1,
+      phase: "accepted",
+      knowledge: "known",
+      lastKnown: {
+        executionId: "exec_fresh_closed",
+        status: "completed",
+        observedAt: now,
+        summary: "done",
+      },
+      createdAt: now,
+      updatedAt: now,
+    }),
+    0
+  );
+
+  assert.equal(await journal.get("exec_old_closed"), null);
+  assert.ok(await journal.get("exec_old_unsettled"));
+  assert.ok(await journal.get("exec_old_unknown"));
+  assert.ok(await journal.get("exec_fresh_closed"));
+  assert.deepEqual(
+    (await readdir(dir)).sort(),
+    ["exec_fresh_closed.json", "exec_old_unknown.json", "exec_old_unsettled.json"]
+  );
+
+  // Reopening after another 8 days prunes exec_fresh_closed on startup load.
+  now += retentionMs + day;
+  const reopened = createFileExecutionJournal({
+    dataDir: dir,
+    retentionMs,
+    clock: () => now,
+  });
+  assert.equal(await reopened.get("exec_fresh_closed"), null);
+  assert.ok(await reopened.get("exec_old_unsettled"));
+  assert.ok(await reopened.get("exec_old_unknown"));
+});

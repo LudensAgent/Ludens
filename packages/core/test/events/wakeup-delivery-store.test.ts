@@ -442,3 +442,77 @@ test("a delivery key reuses the accepted Turn through the file store", async () 
     await rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("the file wakeup delivery store prunes expired delivered and permanent-failed records while preserving active stages", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-wakeup-retain-"));
+  try {
+    assert.throws(
+      () => createFileWakeupDeliveryStore({ dataDir, retentionMs: -1 }),
+      isInvalidInput
+    );
+    assert.throws(
+      () => createFileWakeupDeliveryStore({ dataDir, pruneIntervalMs: -1 }),
+      isInvalidInput
+    );
+
+    const day = 24 * 60 * 60 * 1_000;
+    const retentionMs = 7 * day;
+    let now = 1_700_000_000_000;
+    const store = createFileWakeupDeliveryStore({
+      dataDir,
+      retentionMs,
+      pruneIntervalMs: 0,
+      clock: () => now,
+    });
+
+    await store.save(
+      "ses_1:old_delivered",
+      deliveryRecord("ses_1:old_delivered", "ses_1", {
+        stage: "delivered",
+        updatedAt: now,
+      })
+    );
+    await store.save(
+      "ses_1:old_perm_failed",
+      deliveryRecord("ses_1:old_perm_failed", "ses_1", {
+        stage: "failed",
+        failureKind: "permanent",
+        lastError: "rejected",
+        updatedAt: now,
+      })
+    );
+    await store.save(
+      "ses_1:old_run_accepted",
+      deliveryRecord("ses_1:old_run_accepted", "ses_1", {
+        stage: "run_accepted",
+        updatedAt: now,
+      })
+    );
+    await store.save(
+      "ses_1:old_retryable",
+      deliveryRecord("ses_1:old_retryable", "ses_1", {
+        stage: "failed",
+        failureKind: "retryable",
+        lastError: "busy",
+        updatedAt: now,
+      })
+    );
+
+    now += retentionMs + 1_000;
+    await store.save(
+      "ses_1:fresh_delivered",
+      deliveryRecord("ses_1:fresh_delivered", "ses_1", {
+        stage: "delivered",
+        updatedAt: now,
+      })
+    );
+
+    assert.equal(await store.find("ses_1:old_delivered"), null);
+    assert.equal(await store.find("ses_1:old_perm_failed"), null);
+    assert.ok(await store.find("ses_1:old_run_accepted"));
+    assert.ok(await store.find("ses_1:old_retryable"));
+    assert.ok(await store.find("ses_1:fresh_delivered"));
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});

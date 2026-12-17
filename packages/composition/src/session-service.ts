@@ -154,6 +154,7 @@ import type { RegistryContext } from "@ludensagent/capabilities/registry";
 import {
   createToolAccessPolicy,
   DEFAULT_ALLOWED_TOOLS,
+  SKILL_DERIVATION_TOOL_NAMES,
 } from "@ludensagent/composition/access-policy";
 import {
   createGoalProgressTracker,
@@ -478,6 +479,7 @@ export interface SessionService {
       readonly severity: string;
       readonly occurrences: number;
     }>;
+    readonly skillDerivationEnabled?: boolean;
     readonly activeReflexCount?: number;
     readonly exploredEnvelope?: WorkspaceSpaceFrontierEnvelope;
     readonly stageCurrentMethod?: StageMethodAuditItem;
@@ -611,6 +613,7 @@ export interface SessionService {
 }
 
 interface LearningRuntime {
+  readonly enabled: boolean;
   triage?: LearningTriageSubagent;
   readonly hub: LearningSignalHub;
   observe(fact: LearningFact): ReturnType<LearningSignalHub["observe"]>;
@@ -634,6 +637,7 @@ async function flushLearningOnClose(learning: LearningRuntime | undefined) {
   await learning.pendingFlush.catch(() => undefined);
   await learning.pendingWorldChanges.catch(() => undefined);
   learning.phase = "closed";
+  if (!learning.enabled) return;
   await learning.hub.flush();
 }
 
@@ -2754,8 +2758,8 @@ export function createSessionService(
       throw new SessionServiceError(
         "package_not_enabled",
         adapterVersion === undefined
-          ? `package ${packageId} is ${entry.state}`
-          : `package ${packageId}@${adapterVersion} is ${entry.state}`
+          ? `package ${packageId} is ${entry.state} (expected enabled)`
+          : `package ${packageId}@${adapterVersion} is ${entry.state} (expected enabled)`
       );
     }
   };
@@ -2996,6 +3000,7 @@ export function createSessionService(
           scopeId: record.world.worldKey,
         };
       const reflexEnabled = spec.driver.reflexEnabled !== false;
+      const skillDerivationEnabled = spec.driver.skillDerivationEnabled === true;
       const reflexStore = reflexEnabled
         ? createReflexStore({ dataDir: options.dataDir, clock })
         : undefined;
@@ -3056,7 +3061,7 @@ export function createSessionService(
       );
       const learningNamespaces = [...spec.grants.allowedNamespaces];
       const learningReader =
-        learningNamespaces.length === 0
+        !skillDerivationEnabled || learningNamespaces.length === 0
           ? undefined
           : createSkillLifecycleReader({
               registry: sessionRegistry,
@@ -3075,15 +3080,21 @@ export function createSessionService(
               clock,
               maxRefs: 32,
             });
-      const learningTools = createLearningTools({
-        hub: learningHub,
-        sessionKey: record.sessionKey,
-        clock,
-      });
-      const learningPackage = createLearningToolPackage();
+      const learningTools = skillDerivationEnabled
+        ? createLearningTools({
+            hub: learningHub,
+            sessionKey: record.sessionKey,
+            clock,
+          })
+        : [];
+      const learningPackage = skillDerivationEnabled
+        ? createLearningToolPackage()
+        : undefined;
       const learning: LearningRuntime = {
+        enabled: skillDerivationEnabled,
         hub: learningHub,
         observe(fact) {
+          if (!skillDerivationEnabled) return Promise.resolve([]);
           const result = learningHub.observe(record.sessionKey, fact);
           if (learning.phase !== "closed") return result;
           // A Run or execution can finish collecting its evidence after the shutdown flush.
@@ -3654,7 +3665,9 @@ export function createSessionService(
           SKILL_QUEUE_NEXT_TOOL_NAME,
           CONTEXT_STATE_TOOL_NAMES.workspace,
           CONTEXT_STATE_TOOL_NAMES.agenda,
-          LEARNING_OPPORTUNITY_TOOL_NAMES.opportunities,
+          ...(skillDerivationEnabled
+            ? [LEARNING_OPPORTUNITY_TOOL_NAMES.opportunities]
+            : []),
         ],
         drainWakeupSignals: (reasoningMode) =>
           service.drainSignals(
@@ -3666,14 +3679,20 @@ export function createSessionService(
         },
         additionalToolPackages: [
           ...(reflexPackage === undefined ? [] : [reflexPackage]),
-          learningPackage,
+          ...(learningPackage === undefined ? [] : [learningPackage]),
         ],
         additionalPreloadedPackageIds: reflexEnabled ? ["reflex"] : [],
         additionalSources: (context) => [
-          {
-            source: learning.eventSource.source,
-            normalizer: learning.eventSource.normalizerFor(context.sessionId),
-          },
+          ...(skillDerivationEnabled
+            ? [
+                {
+                  source: learning.eventSource.source,
+                  normalizer: learning.eventSource.normalizerFor(
+                    context.sessionId
+                  ),
+                },
+              ]
+            : []),
           ...(reflexDesignEventSource === undefined
             ? []
             : [
@@ -3689,7 +3708,14 @@ export function createSessionService(
           [externalSignals?.consumeForContext(), peerChat.consumeForContext()]
             .filter((signal): signal is ContextSignal => signal !== undefined),
         accessPolicy: createToolAccessPolicy({
-          ...(reflexEnabled && { allowedTools: [...DEFAULT_ALLOWED_TOOLS, ...Object.values(REFLEX_TOOL_NAMES)] }),
+          allowedTools: [
+            ...(skillDerivationEnabled
+              ? DEFAULT_ALLOWED_TOOLS
+              : DEFAULT_ALLOWED_TOOLS.filter(
+                  (toolName) => !SKILL_DERIVATION_TOOL_NAMES.has(toolName)
+                )),
+            ...(reflexEnabled ? Object.values(REFLEX_TOOL_NAMES) : []),
+          ],
           isMacroRetrospectiveActive: isMacroRetrospectiveRunActive,
         }),
         onSignal: (signal) => {
@@ -3700,33 +3726,35 @@ export function createSessionService(
             goalProgress.recordSetback({ summary: signal.summary });
           }
           affectController?.recordSignal(signal, offlineIntervalsRef.current, pausedIntervalsRef.current);
-          void (async () => {
-            const observed = await learning.observe({
-              source: "event",
-              at: signalNow,
-              data: {
-                eventId: signal.id,
-                type: signal.type,
-                fields: isRecord(signal.payload) ? signal.payload : {},
-                ...(typeof signal.summary === "string" &&
-                signal.summary.trim().length > 0
-                  ? { summary: signal.summary }
-                  : {}),
-              },
-            });
-            if (
-              observed.some((entry) => entry.severity === "severe") &&
-              hazardTracker.isSafeForReview(clock())
-            ) {
-              const wakeups = await learning.hub.drainWakeups(
-                record.sessionKey,
-                clock()
-              );
-              emitLearningWakeups(learning, wakeups);
-            }
-          })().catch((error: unknown) =>
-            options.onLearningError?.(record.sessionKey, error)
-          );
+          if (skillDerivationEnabled) {
+            void (async () => {
+              const observed = await learning.observe({
+                source: "event",
+                at: signalNow,
+                data: {
+                  eventId: signal.id,
+                  type: signal.type,
+                  fields: isRecord(signal.payload) ? signal.payload : {},
+                  ...(typeof signal.summary === "string" &&
+                  signal.summary.trim().length > 0
+                    ? { summary: signal.summary }
+                    : {}),
+                },
+              });
+              if (
+                observed.some((entry) => entry.severity === "severe") &&
+                hazardTracker.isSafeForReview(clock())
+              ) {
+                const wakeups = await learning.hub.drainWakeups(
+                  record.sessionKey,
+                  clock()
+                );
+                emitLearningWakeups(learning, wakeups);
+              }
+            })().catch((error: unknown) =>
+              options.onLearningError?.(record.sessionKey, error)
+            );
+          }
           for (const listener of signalListeners) {
             try {
               listener(signal);
@@ -3780,32 +3808,37 @@ export function createSessionService(
         },
         model,
         blueprintModel: tracedBaseModel,
-        skillAuthorStore: createFileSkillAuthorJobStore({
-          dataDir: options.dataDir,
-        }),
-        skillAuthorScopeKey: record.sessionKey,
-        onSkillAuthorUpdated: (job) => {
-          handle?.record({
-            kind: "skill:lifecycle",
-            at: clock(),
-            payload: {
-              observationId: `skauth:${job.jobId}:${job.updatedAt}`,
-              source: "subagent",
-              operation: `author_${job.mode}`,
-              ...(job.candidateRef === undefined
-                ? {}
-                : { ref: job.candidateRef }),
-              objectId: job.jobId,
-              recordedAt: job.updatedAt,
-              status: job.status,
-            },
-          });
-        },
-        onSkillAuthorCompleted: (job) => {
-          if (job.status === "completed" || job.status === "failed") {
-            learning.eventSource.emitSkillAuthorResult(job);
-          }
-        },
+        skillDerivationEnabled,
+        ...(skillDerivationEnabled
+          ? {
+              skillAuthorStore: createFileSkillAuthorJobStore({
+                dataDir: options.dataDir,
+              }),
+              skillAuthorScopeKey: record.sessionKey,
+              onSkillAuthorUpdated: (job: SkillAuthorJobRecord) => {
+                handle?.record({
+                  kind: "skill:lifecycle",
+                  at: clock(),
+                  payload: {
+                    observationId: `skauth:${job.jobId}:${job.updatedAt}`,
+                    source: "subagent",
+                    operation: `author_${job.mode}`,
+                    ...(job.candidateRef === undefined
+                      ? {}
+                      : { ref: job.candidateRef }),
+                    objectId: job.jobId,
+                    recordedAt: job.updatedAt,
+                    status: job.status,
+                  },
+                });
+              },
+              onSkillAuthorCompleted: (job: SkillAuthorJobRecord) => {
+                if (job.status === "completed" || job.status === "failed") {
+                  learning.eventSource.emitSkillAuthorResult(job);
+                }
+              },
+            }
+          : {}),
         ...(reflexDesignSubagent === undefined
           ? {}
           : {
@@ -3815,7 +3848,11 @@ export function createSessionService(
         isMacroRetrospectiveActive: isMacroRetrospectiveRunActive,
         prompts: createCompositionPrompts(
           profile.persona,
-          { ...(spec.actionThought && { actionThought: spec.actionThought }), ...(affectEnabled && { affect: spec.affect }) }
+          {
+            ...(spec.actionThought && { actionThought: spec.actionThought }),
+            ...(affectEnabled && { affect: spec.affect }),
+            skillDerivationEnabled,
+          }
         ),
         profiles,
         session:
@@ -4507,6 +4544,7 @@ export function createSessionService(
         (tool) => tool.name === LEARNING_OPPORTUNITY_TOOL_NAMES.opportunities
       );
       if (
+        skillDerivationEnabled &&
         handle.learningTriageTools !== undefined &&
         tracedBaseModel !== undefined &&
         learningOpportunitiesTool !== undefined
@@ -5690,10 +5728,13 @@ export function createSessionService(
       }
       const at = now ?? clock();
       const sid = session.handle.sessionId;
+      const skillDerivationEnabled = session.spec.driver.skillDerivationEnabled === true;
       const [dropped, openAgenda, opportunities, orders, activeWorkspace] = await Promise.all([
         session.agendaStore.list({ status: "dropped", limit: 5 }).catch(() => []),
         session.agendaStore.list({ status: "open", limit: 10 }).catch(() => []),
-        session.learning?.hub.list(sessionKey, { limit: 20 }).catch(() => []) ?? Promise.resolve([]),
+        skillDerivationEnabled
+          ? session.learning?.hub.list(sessionKey, { limit: 20 }).catch(() => []) ?? Promise.resolve([])
+          : Promise.resolve([]),
         session.reflexStore?.list(sessionKey).catch(() => []) ?? Promise.resolve(undefined),
         session.workspaceStore.getActive(sid).catch(() => null),
       ]);
@@ -5801,6 +5842,7 @@ export function createSessionService(
       return {
         ...(droppedAgendaAlternatives.length > 0 && { droppedAgendaAlternatives }),
         ...(openLearningOpportunities.length > 0 && { openLearningOpportunities }),
+        skillDerivationEnabled,
         ...(activeReflexCount !== undefined && { activeReflexCount }),
         ...(exploredEnvelope !== undefined && { exploredEnvelope }),
         ...(durableDepletions.length > 0 && { durableDepletions }),
@@ -6285,6 +6327,7 @@ export function createSessionService(
       if (
         session === undefined ||
         learning === undefined ||
+        !learning.enabled ||
         learning.phase !== "open" ||
         closing !== undefined
       ) {

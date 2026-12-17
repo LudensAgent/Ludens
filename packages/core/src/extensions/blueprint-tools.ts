@@ -265,8 +265,15 @@ export function createInMemorySpatialBlueprintStore(): SpatialBlueprintStore {
       return records.delete(blueprintId);
     },
     async saveProgress(progress) {
-      progresses.set(progress.blueprintId, progress);
       const existing = records.get(progress.blueprintId);
+      if (
+        existing !== undefined &&
+        (existing.revision !== progress.revision ||
+          (existing.status === "abandoned" && progress.status === "in_progress"))
+      ) {
+        return;
+      }
+      progresses.set(progress.blueprintId, progress);
       if (existing !== undefined) {
         records.set(progress.blueprintId, withBlueprintProgress(existing, progress));
       }
@@ -5517,9 +5524,18 @@ export function createBlueprintTools(
             : record.spaceId;
           if (context.signal.aborted) return cancelled();
           let updated = { ...record, ...lifecycle, ...(spaceId === undefined ? {} : { spaceId }) };
-          if (record.progress !== undefined && operation === "resume") {
-            const { statusReason: _oldProgressReason, completionBaseline: _oldBaseline, ...checkpoint } = record.progress;
-            updated = { ...updated, progress: { ...checkpoint, ...lifecycle } };
+          if (record.progress !== undefined) {
+            const { statusReason: _oldProgressReason, completionBaseline, ...checkpoint } = record.progress;
+            updated = {
+              ...updated,
+              progress: {
+                ...checkpoint,
+                ...(operation === "resume" || operation === "abandon" || completionBaseline === undefined
+                  ? {}
+                  : { completionBaseline }),
+                ...lifecycle,
+              },
+            };
           }
           const { saved, reconciliation } = await saveBlueprint(updated, args, context.signal);
           return boundedResponse(

@@ -400,7 +400,7 @@ export function createMemoryResourceProvider(
             if (request.ref.section !== undefined) {
               throw new ExtensionError(
                 "unsupported_operation",
-                "memory read does not support document sections",
+                "memory read does not support document sections; omit ref.section to read the full memory entry",
               );
             }
             if (request.mode !== "exact") {
@@ -595,7 +595,7 @@ export function createKnowledgeResourceProvider(
       if (request.ref.section !== undefined) {
         throw new ExtensionError(
           "unsupported_operation",
-          "knowledge read does not support document sections",
+          "knowledge read does not support document sections; omit ref.section to read the full document",
         );
       }
       // The P3 exact-read port cannot resolve "latest"; serving an anchored

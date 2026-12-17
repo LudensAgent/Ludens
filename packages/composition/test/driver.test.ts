@@ -953,6 +953,26 @@ describe("Session Driver", () => {
     assert.match(parsed.note ?? "", /durableDepletions.*upfront tier, capability, or infrastructure upgrade/);
     assert.match(parsed.note ?? "", /milestoneOps.*parentMilestoneId/);
     assert.match(parsed.note ?? "", /setbacksBySpace.*isolated recent tool friction/);
+    assert.match(parsed.note ?? "", /skill__author/);
+  });
+
+  it("omits skill__author guidance from macro retrospective note when skillDerivationEnabled is false", async (t) => {
+    const { driver, service, runs } = signalDriverFixture(undefined, {
+      continuationState: () => ({ inFlight: null, queued: null }),
+      retrospectiveContext: async () => ({
+        skillDerivationEnabled: false,
+        activeReflexCount: 0,
+      }),
+    });
+    const key = "session-1";
+    queueRetrospective(service, undefined, { expectedStages: 2, closedStagesWithoutMilestone: 2 });
+    t.after(() => driver.stop(key));
+    await driver.start(key);
+    await driver.tick(key);
+    assert.equal(runs.length, 1);
+    const parsed = JSON.parse(runs[0].signals![0].summary) as { readonly note?: string };
+    assert.doesNotMatch(parsed.note ?? "", /skill__author/);
+    assert.match(parsed.note ?? "", /reflex__design/);
   });
 
   for (const failed of [false, true]) {

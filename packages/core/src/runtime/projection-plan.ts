@@ -564,6 +564,19 @@ export async function buildProjectionPlan(
         ? boundary.minProjectedChars
         : deps.options.minProjectedChars;
     if (content.length < effectiveMinChars) {
+      // Preserve previously recorded first-seen projections monotonically even
+      // when another mode's boundary cutoff raises effectiveMinChars, so
+      // cross-mode switches never un-fold a reference back to full inline and
+      // invalidate the shared KV-cache prefix.
+      const stored = deps.options.decisions?.get(message.id);
+      if (stored !== undefined) {
+        recordDecision(
+          message.id,
+          contentHashOf(content),
+          entry.sequence,
+          undefined
+        );
+      }
       continue;
     }
     const metadata = message.metadata;

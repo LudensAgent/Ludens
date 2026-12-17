@@ -517,6 +517,7 @@ export interface DriverConfigView {
   readonly modeDefaults?: Readonly<Record<string, "fast" | "deliberate">>;
   readonly reflexEnabled?: boolean;
   readonly reflexCooldownSeconds?: number;
+  readonly skillDerivationEnabled?: boolean;
 }
 
 export interface AgendaItemView {

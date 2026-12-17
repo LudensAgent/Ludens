@@ -413,4 +413,54 @@ describe("createDirectorySpatialBlueprintStore", () => {
       updatedAt: 6_000,
     });
   });
+
+  it("ignores saveProgress writes once a blueprint is abandoned so progress.json never drifts back to in_progress", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-bp-abandoned-guard-"));
+    t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+    const blueprintsDir = join(dir, "blueprints");
+    const store = createDirectorySpatialBlueprintStore(blueprintsDir);
+    const base = makeLargeBuilding(2, 1, 2);
+    const abandoned: SpatialBlueprintRecord = {
+      ...base,
+      blueprintId: "retired-crater",
+      revision: 2,
+      status: "abandoned",
+      statusReason: "Backfilled externally",
+      updatedAt: 10_000,
+      progress: {
+        blueprintId: "retired-crater",
+        revision: 2,
+        status: "abandoned",
+        statusReason: "Backfilled externally",
+        totalCells: 4,
+        matchedCells: 4,
+        missingCells: 0,
+        misplacedCells: 0,
+        unobservedCells: 0,
+        updatedAt: 10_000,
+      },
+    };
+    await store.save(abandoned);
+
+    // Delayed integrity patrol attempts to write in_progress progress for the same revision.
+    await store.saveProgress!({
+      blueprintId: "retired-crater",
+      revision: 2,
+      status: "in_progress",
+      statusReason: "Observed structural damage: 2/4 intact solid cells breached",
+      totalCells: 4,
+      matchedCells: 2,
+      missingCells: 2,
+      misplacedCells: 0,
+      unobservedCells: 0,
+      updatedAt: 32_000,
+    });
+
+    const metaOnDisk = JSON.parse(await readFile(join(blueprintsDir, "retired-crater", "meta.json"), "utf8"));
+    const progressOnDisk = JSON.parse(await readFile(join(blueprintsDir, "retired-crater", "progress.json"), "utf8"));
+    assert.equal(metaOnDisk.status, "abandoned");
+    assert.equal(progressOnDisk.status, "abandoned");
+    assert.equal(progressOnDisk.statusReason, "Backfilled externally");
+    assert.equal(progressOnDisk.updatedAt, 10_000);
+  });
 });

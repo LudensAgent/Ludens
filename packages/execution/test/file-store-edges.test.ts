@@ -356,3 +356,79 @@ test("material lookup and binding do not enumerate unrelated historical records"
   assert.equal((await store.findByExecutionId("exec-63"))?.version, 1);
   assert.ok(largestEnumeration < history.length, "enumerated the entire material history");
 });
+
+test("file material store prunes expired terminal materials on load and update while preserving pending records", async (t) => {
+  const dir = await tempDir();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  assert.throws(
+    () => createFileExecutionMaterialStore({ dataDir: dir, retentionMs: -1 }),
+    { code: "invalid_input" },
+  );
+  assert.throws(
+    () => createFileExecutionMaterialStore({ dataDir: dir, pruneIntervalMs: -1 }),
+    { code: "invalid_input" },
+  );
+
+  const day = 24 * 60 * 60 * 1_000;
+  let now = 1_700_000_000_000;
+  const retentionMs = 7 * day;
+  const store = createFileExecutionMaterialStore({
+    dataDir: dir,
+    retentionMs,
+    pruneIntervalMs: 0,
+    clock: () => now,
+  });
+
+  const base = material();
+  const oldTerminal: ExecutionMaterial = {
+    ...base,
+    materialRef: "mat_old_done",
+    executionId: "exec_old_done",
+    createdAt: now,
+    updatedAt: now,
+    report: { ...base.report, materialRef: "mat_old_done", status: "completed" },
+  };
+  const oldPending: ExecutionMaterial = {
+    ...base,
+    materialRef: "mat_old_running",
+    executionId: "exec_old_running",
+    createdAt: now,
+    updatedAt: now,
+    report: { ...base.report, materialRef: "mat_old_running", status: "running" },
+  };
+  await store.create(oldTerminal);
+  await store.create(oldPending);
+
+  // Advance past 7 days and write a fresh terminal material -> prunes oldTerminal only.
+  now += retentionMs + 1_000;
+  const freshTerminal: ExecutionMaterial = {
+    ...base,
+    materialRef: "mat_fresh_done",
+    executionId: "exec_fresh_done",
+    createdAt: now,
+    updatedAt: now,
+    report: { ...base.report, materialRef: "mat_fresh_done", status: "completed" },
+  };
+  await store.create(freshTerminal);
+
+  assert.equal(await store.get("mat_old_done"), null, "expired terminal material must be pruned");
+  assert.equal(await store.findByExecutionId("exec_old_done"), null);
+  assert.ok(await store.get("mat_old_running"), "pending material must never be pruned");
+  assert.ok(await store.get("mat_fresh_done"), "recent terminal material must be retained");
+  assert.deepEqual(
+    (await readdir(dir)).sort(),
+    ["mat_fresh_done.json", "mat_old_running.json"],
+  );
+
+  // Reopen another 8 days later -> startup load prunes mat_fresh_done, still keeps mat_old_running.
+  now += retentionMs + day;
+  const reopened = createFileExecutionMaterialStore({
+    dataDir: dir,
+    retentionMs,
+    clock: () => now,
+  });
+  assert.equal(await reopened.get("mat_fresh_done"), null);
+  assert.ok(await reopened.get("mat_old_running"));
+  assert.deepEqual(await readdir(dir), ["mat_old_running.json"]);
+});

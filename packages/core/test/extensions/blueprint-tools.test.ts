@@ -7009,4 +7009,82 @@ describe("blueprint__plan", () => {
     assert.equal(unphasedRes.countsScope, "blueprint");
     assert.equal(unphasedRes.materialProgressScope, "blueprint");
   });
+
+  it("syncs progress status and clears stale baselines on pause and abandon, and blocks saveProgress on abandoned records", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const initial = parseSpatialBlueprintRecord({
+      blueprintId: "crater_fill_sync",
+      revision: 1,
+      title: "Crater fill",
+      status: "in_progress",
+      statusReason: "Observed structural damage: 1/2 intact solid cells breached",
+      updatedAt: 100,
+      cells: [
+        { x: 0, y: 0, z: 0, expect: "dirt" },
+        { x: 1, y: 0, z: 0, expect: "dirt" },
+      ],
+      progress: {
+        blueprintId: "crater_fill_sync",
+        revision: 1,
+        status: "in_progress",
+        statusReason: "Observed structural damage: 1/2 intact solid cells breached",
+        updatedAt: 100,
+        totalCells: 2,
+        matchedCells: 1,
+        missingCells: 1,
+        misplacedCells: 0,
+        unobservedCells: 0,
+        completionBaseline: {
+          completedAt: 50,
+          intactSolidKeys: ["0,0,0", "1,0,0"],
+          matchedSolidCount: 2,
+          toleratedWrongMaterialCount: 0,
+          toleratedOccupiedEmptyCount: 0,
+        },
+      },
+    });
+    await store.save(initial);
+    let now = 200;
+    const [tool] = createBlueprintTools({ store, clock: () => now });
+
+    // Pause updates progress status/revision/reason while keeping completionBaseline intact.
+    const paused = parseBody<Record<string, unknown>>(
+      await tool!.handler({ operation: "pause", blueprintId: "crater_fill_sync", reason: "gathering dirt" }, CTX),
+    );
+    assert.equal(paused.operation, "pause");
+    const afterPause = await store.get("crater_fill_sync");
+    assert.equal(afterPause?.status, "paused");
+    assert.equal(afterPause?.progress?.status, "paused");
+    assert.equal(afterPause?.progress?.revision, 2);
+    assert.equal(afterPause?.progress?.statusReason, "gathering dirt");
+    assert.ok(afterPause?.progress?.completionBaseline !== undefined);
+
+    // Abandon updates progress status/revision/reason and clears completionBaseline.
+    now = 300;
+    await tool!.handler({ operation: "abandon", blueprintId: "crater_fill_sync", reason: "backfilled externally" }, CTX);
+    const afterAbandon = await store.get("crater_fill_sync");
+    assert.equal(afterAbandon?.status, "abandoned");
+    assert.equal(afterAbandon?.progress?.status, "abandoned");
+    assert.equal(afterAbandon?.progress?.revision, 3);
+    assert.equal(afterAbandon?.progress?.statusReason, "backfilled externally");
+    assert.equal(afterAbandon?.progress?.completionBaseline, undefined);
+
+    // A stale or delayed saveProgress on an abandoned blueprint is ignored.
+    await store.saveProgress!({
+      blueprintId: "crater_fill_sync",
+      revision: 3,
+      status: "in_progress",
+      statusReason: "Observed structural damage: 1/2 intact solid cells breached",
+      updatedAt: 500,
+      totalCells: 2,
+      matchedCells: 1,
+      missingCells: 1,
+      misplacedCells: 0,
+      unobservedCells: 0,
+    });
+    const finalRecord = await store.get("crater_fill_sync");
+    assert.equal(finalRecord?.status, "abandoned");
+    assert.equal(finalRecord?.progress?.status, "abandoned");
+    assert.equal(finalRecord?.progress?.updatedAt, 300);
+  });
 });

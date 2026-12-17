@@ -26,6 +26,7 @@ const MATERIAL_FORMAT_VERSION = 1;
 const MAX_PENDING_PAGE = 100;
 const MAX_CACHED_TERMINAL_MATERIALS = 512;
 const MATERIAL_LOAD_BATCH = 32;
+const DEFAULT_MATERIAL_PRUNE_INTERVAL_MS = 60 * 60 * 1_000;
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -437,7 +438,13 @@ interface MaterialPersistence {
   load(visit: (material: ExecutionMaterial, fileName: string) => void): Promise<void>;
   loadOne(fileName: string, materialRef: string): Promise<ExecutionMaterial>;
   save(material: ExecutionMaterial): Promise<void>;
-  remove(materialRef: string): Promise<void>;
+  remove(materialRef: string, fileName?: string): Promise<void>;
+}
+
+interface MaterialRetentionPolicy {
+  readonly retentionMs?: number;
+  readonly pruneIntervalMs?: number;
+  readonly clock?: () => number;
 }
 
 type DurableMaterialEntry = Pick<
@@ -448,11 +455,16 @@ type DurableMaterialEntry = Pick<
 
 function createStoreWithPersistence(
   persistence?: MaterialPersistence,
+  retention?: MaterialRetentionPolicy,
 ): ExecutionMaterialStore {
   const materials = new Map<string, ExecutionMaterial | DurableMaterialEntry>();
   const executionIdToMaterialId = new Map<string, string>();
   const pending = new Map<string, ExecutionMaterial>();
   const terminals = new Map<string, ExecutionMaterial>();
+  const retentionMs = retention?.retentionMs ?? 0;
+  const pruneIntervalMs = retention?.pruneIntervalMs ?? DEFAULT_MATERIAL_PRUNE_INTERVAL_MS;
+  const clock = retention?.clock ?? Date.now;
+  let lastPrunedAtMs: number | undefined;
   let loaded = persistence === undefined;
   let lifecycle: Promise<void> = Promise.resolve();
 
@@ -554,6 +566,45 @@ function createStoreWithPersistence(
       }
     }
     loaded = true;
+    await pruneExpired(true);
+  };
+
+  const pruneExpired = async (force: boolean): Promise<void> => {
+    if (persistence === undefined || retentionMs <= 0) return;
+    const now = clock();
+    const cutoffMs = now - retentionMs;
+    if (cutoffMs <= 0) return;
+    if (!force && lastPrunedAtMs !== undefined && now - lastPrunedAtMs < pruneIntervalMs) {
+      return;
+    }
+    lastPrunedAtMs = now;
+    const expired: { readonly ref: string; readonly executionId: string | null; readonly fileName?: string }[] = [];
+    for (const [ref, entry] of materials) {
+      if (pending.has(ref)) continue;
+      if ("report" in entry && !isTerminalMaterial(entry)) continue;
+      if (entry.updatedAt < cutoffMs) {
+        expired.push({
+          ref,
+          executionId: entry.executionId,
+          ...("fileName" in entry ? { fileName: entry.fileName } : {}),
+        });
+      }
+    }
+    for (const item of expired) {
+      try {
+        await persistence.remove(item.ref, item.fileName);
+        materials.delete(item.ref);
+        terminals.delete(item.ref);
+        if (
+          item.executionId !== null &&
+          executionIdToMaterialId.get(item.executionId) === item.ref
+        ) {
+          executionIdToMaterialId.delete(item.executionId);
+        }
+      } catch {
+        // Best-effort retention cleanup; keep entry indexed if disk removal fails.
+      }
+    }
   };
 
   const create = (
@@ -596,6 +647,9 @@ function createStoreWithPersistence(
       const stored = cloneMaterial(material);
       await persistence?.save(stored);
       remember(stored);
+      if (isTerminalMaterial(stored)) {
+        await pruneExpired(false);
+      }
       return { kind: "created", material: cloneMaterial(stored) };
     });
 
@@ -687,6 +741,9 @@ function createStoreWithPersistence(
       const stored = cloneMaterial(material);
       await persistence?.save(stored);
       remember(stored);
+      if (isTerminalMaterial(stored)) {
+        await pruneExpired(false);
+      }
     });
 
   const listPending = (limit: number): Promise<ExecutionMaterial[]> =>
@@ -742,6 +799,11 @@ export function createInMemoryExecutionMaterialStore(): ExecutionMaterialStore {
 
 export interface FileExecutionMaterialStoreOptions {
   readonly dataDir: string;
+  /** Maximum age of terminal material files to retain on disk; omitted or 0 disables pruning. */
+  readonly retentionMs?: number;
+  /** Minimum interval between retention pruning sweeps. Defaults to 1 hour. */
+  readonly pruneIntervalMs?: number;
+  readonly clock?: () => number;
 }
 
 function fileNameFor(materialRef: string): string {
@@ -778,6 +840,28 @@ export function createFileExecutionMaterialStore(
     );
   }
   const dataDir = options.dataDir;
+  if (
+    options.retentionMs !== undefined &&
+    (typeof options.retentionMs !== "number" ||
+      !Number.isFinite(options.retentionMs) ||
+      options.retentionMs < 0)
+  ) {
+    throw executionFailure(
+      "invalid_input",
+      "file material store retentionMs must be a non-negative finite number",
+    );
+  }
+  if (
+    options.pruneIntervalMs !== undefined &&
+    (typeof options.pruneIntervalMs !== "number" ||
+      !Number.isFinite(options.pruneIntervalMs) ||
+      options.pruneIntervalMs < 0)
+  ) {
+    throw executionFailure(
+      "invalid_input",
+      "file material store pruneIntervalMs must be a non-negative finite number",
+    );
+  }
   let prepared: Promise<void> | undefined;
 
   const ensureDir = async (): Promise<void> => {
@@ -877,10 +961,10 @@ export function createFileExecutionMaterialStore(
       }
     },
 
-    async remove(materialRef) {
+    async remove(materialRef, fileName) {
       try {
         await ensureDir();
-        await rm(join(dataDir, fileNameFor(materialRef)), { force: true });
+        await rm(join(dataDir, fileName ?? fileNameFor(materialRef)), { force: true });
       } catch (error) {
         throw executionFailure(
           "persistence_failure",
@@ -889,6 +973,10 @@ export function createFileExecutionMaterialStore(
         );
       }
     },
+  }, {
+    ...(options.retentionMs === undefined ? {} : { retentionMs: options.retentionMs }),
+    ...(options.pruneIntervalMs === undefined ? {} : { pruneIntervalMs: options.pruneIntervalMs }),
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
   });
 }
 

@@ -11,7 +11,10 @@ import { promisify } from "node:util";
 import type { ModelProvider } from "@ludensagent/core/providers";
 import type { ModelResponse } from "@ludensagent/core/protocol";
 
-import { createLlmTraceRecorder } from "@ludensagent/composition/llm-trace";
+import {
+  createLlmTraceRecorder,
+  DEFAULT_LLM_TRACE_RETENTION_MS,
+} from "@ludensagent/composition/llm-trace";
 
 const NOW = 1_700_000_000_000;
 
@@ -721,6 +724,125 @@ describe("LLM trace isolation and edge cases", () => {
         () =>
           createLlmTraceRecorder({ dataDir: "", sessionKey: "session-1" }),
         /dataDir and sessionKey/
+      );
+      assert.throws(
+        () =>
+          createLlmTraceRecorder({
+            dataDir: dir,
+            sessionKey: "session-1",
+            retentionMs: -1,
+          }),
+        /retentionMs/
+      );
+      assert.throws(
+        () =>
+          createLlmTraceRecorder({
+            dataDir: dir,
+            sessionKey: "session-1",
+            pruneIntervalMs: Number.NaN,
+          }),
+        /pruneIntervalMs/
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("prunes expired completed traces after retentionMs (default 7d), compacts ranks, preserves in-flight traces, and allows retentionMs=0", async () => {
+    assert.equal(DEFAULT_LLM_TRACE_RETENTION_MS, 7 * 24 * 60 * 60 * 1_000);
+    const dir = await mkdtemp(join(tmpdir(), "ludens-llm-trace-retain-"));
+    try {
+      let now = NOW;
+      const recorder = createLlmTraceRecorder({
+        dataDir: dir,
+        sessionKey: "session-1",
+        clock: () => now,
+        pruneIntervalMs: 0,
+      });
+
+      let releaseInFlight!: () => void;
+      const inFlightGate = new Promise<void>((resolve) => {
+        releaseInFlight = resolve;
+      });
+      const wrapped = recorder.wrap(
+        provider(async (request) => {
+          if (request.requestId === "mcall_inflight") {
+            await inFlightGate;
+          }
+          return response();
+        })
+      );
+
+      // Day 0: one completed trace and one long-running in-flight trace.
+      await wrapped.generate({
+        requestId: "mcall_old",
+        model: "fast",
+        messages: [],
+        tools: [],
+        maxOutputTokens: 8,
+      });
+      const inFlightPromise = wrapped.generate({
+        requestId: "mcall_inflight",
+        model: "fast",
+        messages: [],
+        tools: [],
+        maxOutputTokens: 8,
+      });
+      // Allow claimDirectory + input write to settle.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      // Advance past 7 days + 1s and write a fresh trace.
+      now += DEFAULT_LLM_TRACE_RETENTION_MS + 1_000;
+      await wrapped.generate({
+        requestId: "mcall_fresh",
+        model: "fast",
+        messages: [],
+        tools: [],
+        maxOutputTokens: 8,
+      });
+
+      const listed = await recorder.list(10);
+      assert.deepEqual(
+        listed.map((entry) => entry.callId),
+        ["mcall_fresh"]
+      );
+      const traceRoot = join(dir, "sessions", "session-1", "llm-traces");
+      assert.equal(existsSync(join(traceRoot, "mcall_old")), false, "expired completed trace must be removed");
+      assert.equal(existsSync(join(traceRoot, "mcall_inflight")), true, "in-flight trace directory must not be pruned");
+      const ranksText = await readFile(join(traceRoot, "@ranks-v1.jsonl"), "utf8");
+      assert.ok(!ranksText.includes("mcall_old"), "compacted ranks file must drop pruned callIds");
+      assert.ok(ranksText.includes("mcall_fresh"));
+
+      releaseInFlight();
+      await inFlightPromise;
+
+      // retentionMs=0 disables pruning completely.
+      const keepAll = createLlmTraceRecorder({
+        dataDir: dir,
+        sessionKey: "session-keep",
+        clock: () => now,
+        retentionMs: 0,
+        pruneIntervalMs: 0,
+      });
+      const keepWrapped = keepAll.wrap(provider(async () => response()));
+      await keepWrapped.generate({
+        requestId: "keep_1",
+        model: "fast",
+        messages: [],
+        tools: [],
+        maxOutputTokens: 8,
+      });
+      now += DEFAULT_LLM_TRACE_RETENTION_MS * 2;
+      await keepWrapped.generate({
+        requestId: "keep_2",
+        model: "fast",
+        messages: [],
+        tools: [],
+        maxOutputTokens: 8,
+      });
+      assert.deepEqual(
+        (await keepAll.list(10)).map((entry) => entry.callId),
+        ["keep_2", "keep_1"]
       );
     } finally {
       await rm(dir, { recursive: true, force: true });

@@ -31,6 +31,13 @@ import type {
 import { SCHEDULE_WAKEUP_TOOL_NAME } from "@ludensagent/composition/wakeups";
 import { SKILL_QUEUE_NEXT_TOOL_NAME } from "@ludensagent/composition/continuation";
 
+export const SKILL_DERIVATION_TOOL_NAMES: ReadonlySet<string> = new Set([
+  SKILL_MANAGE_TOOL_NAME,
+  SKILL_AUTHOR_TOOL_NAME,
+  LEARNING_OPPORTUNITY_TOOL_NAMES.opportunities,
+  LEARNING_OPPORTUNITY_TOOL_NAMES.flag,
+]);
+
 export const DEFAULT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
   SKILL_EXECUTE_TOOL_NAME,
   SKILL_SEQUENCE_TOOL_NAME,
