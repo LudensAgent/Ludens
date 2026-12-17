@@ -1088,7 +1088,7 @@ describe("Session Spec store", () => {
     });
   });
 
-  it("propagates template maxOutputTokens into default context.budget when context is omitted, while rejecting explicit mismatches", () => {
+  it("propagates template maxOutputTokens and context.budget.maxOutputTokens symmetrically when only one is supplied, while rejecting explicit mismatches", () => {
     const built = buildSessionReasoningProfiles({
       provider: { providerId: "deepseek" },
       fast: "deepseek-flash",
@@ -1100,6 +1100,36 @@ describe("Session Spec store", () => {
     assert.equal(built.fast.context.budget.maxOutputTokens, 4_000);
     assert.equal(built.deliberate.maxOutputTokens, 12_000);
     assert.equal(built.deliberate.context.budget.maxOutputTokens, 12_000);
+
+    const contextOnly = buildSessionReasoningProfiles({
+      provider: { providerId: "deepseek" },
+      fast: "deepseek-flash",
+      deliberate: "deepseek-flash",
+      fastTemplate: {
+        context: {
+          mode: "fast",
+          budget: { maxInputTokens: 32_000, maxOutputTokens: 2_048 },
+          maxHistoryMessages: 40,
+          maxDynamicEntries: 16,
+          retrieval: "minimal",
+        },
+      },
+      deliberateTemplate: {
+        context: {
+          mode: "deliberate",
+          budget: { maxInputTokens: 64_000, maxOutputTokens: 6_144 },
+          maxHistoryMessages: 80,
+          historyRetainMessages: 24,
+          maxDynamicEntries: 24,
+          retrieval: "full",
+        },
+      },
+    });
+    assert.equal(contextOnly.fast.maxOutputTokens, 2_048);
+    assert.equal(contextOnly.fast.context.budget.maxOutputTokens, 2_048);
+    assert.equal(contextOnly.fast.context.historyRetainMessages, 12);
+    assert.equal(contextOnly.deliberate.maxOutputTokens, 6_144);
+    assert.equal(contextOnly.deliberate.context.budget.maxOutputTokens, 6_144);
 
     assert.throws(
       () =>
