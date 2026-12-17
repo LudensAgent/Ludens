@@ -6989,17 +6989,17 @@ describe("createSessionRuntime", () => {
         expected: 'mode:str{"b"|"a"|"c"|"d"|"e"|"f"}, level:int[1..3]{1|3}, active:bool{false}',
       },
       {
-        label: "renders up to ten enum values and keeps the 76-character tag boundary",
+        label: "renders up to ten enum values and keeps the 100-character tag boundary",
         schema: {
           type: "object",
           fields: {
             level: { type: "number", minimum: 1, maximum: 7, enum: [1, 2, 3, 4, 5, 6, 7] },
-            long: { type: "string", enum: ["0".repeat(73)] },
-            fits: { type: "string", enum: ["0".repeat(72)] },
+            long: { type: "string", enum: ["0".repeat(97)] },
+            fits: { type: "string", enum: ["0".repeat(96)] },
             empty: { type: "string", enum: [] },
           },
         },
-        expected: `level:num[1..7]{1|2|3|4|5|6|7}, long:str, fits:str{"${"0".repeat(72)}"}, empty:str`,
+        expected: `level:num[1..7]{1|2|3|4|5|6|7}, long:str, fits:str{"${"0".repeat(96)}"}, empty:str`,
       },
       {
         label: "shows finite array limits and renders array item tags",
@@ -7132,7 +7132,7 @@ describe("createSessionRuntime", () => {
         expected: "a:{b:{c:obj,list:arr}}",
       },
       {
-        label: "omits array item tags when the item summary exceeds the per-array cap",
+        label: "omits array item tags when no item object field fits the per-array cap",
         schema: {
           type: "object",
           fields: {
@@ -7142,12 +7142,7 @@ describe("createSessionRuntime", () => {
               items: {
                 type: "object",
                 fields: {
-                  alphaBravo: { type: "string" },
-                  bravoBravo: { type: "string" },
-                  gammaBravo: { type: "string" },
-                  deltaBravo: { type: "string" },
-                  epochBravo: { type: "string" },
-                  zetaBravo: { type: "string" },
+                  ["x".repeat(110)]: { type: "string" },
                 },
               },
             },
@@ -7347,6 +7342,54 @@ describe("createSessionRuntime", () => {
         },
         maxFields: 3,
         expected: "requiredSlot:int, fallback?:bool, budget?:{maxSteps?:int}",
+      },
+      {
+        label: "array of objects packs within array item cap instead of collapsing to bare arr<=N",
+        schema: {
+          type: "object",
+          fields: {
+            steps: {
+              type: "array",
+              maxItems: 48,
+              items: {
+                type: "object",
+                fields: {
+                  kind: { type: "string", enum: ["place", "mine", "use_item"] },
+                  position: {
+                    type: "object",
+                    fields: { x: { type: "number", integer: true } },
+                    optional: [],
+                  },
+                  positions: { type: "array", maxItems: 48, items: { type: "object", fields: {}, optional: [] } },
+                  item: { type: "string" },
+                  tool: { type: "object", fields: { item: { type: "string" } }, optional: [] },
+                  extraA: { type: "string" },
+                  extraB: { type: "string" },
+                },
+                optional: ["position", "positions", "item", "tool", "extraA", "extraB"],
+              },
+            },
+            furnaceSteps: {
+              type: "array",
+              maxItems: 32,
+              items: {
+                type: "object",
+                fields: {
+                  kind: {
+                    type: "string",
+                    enum: ["inspect", "put_input", "put_fuel", "wait_output", "take_output", "take_input", "take_fuel"],
+                  },
+                  count: { type: "number", integer: true, minimum: 1, maximum: 4096 },
+                },
+                optional: ["count"],
+              },
+            },
+          },
+          optional: ["furnaceSteps"],
+        },
+        maxFields: 7,
+        expected:
+          'steps:arr<=48[{kind:str{"place"|"mine"|"use_item"},position?:obj,positions?:arr<=48,item?:str,tool?:obj,extraA?:str,...}], furnaceSteps?:arr<=32[{kind:str{"inspect"|"put_input"|"put_fuel"|"wait_output"|"take_output"|"take_input"|"take_fuel"},...}]',
       },
     ];
     for (const entry of paramCases) {

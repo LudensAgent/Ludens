@@ -211,7 +211,8 @@ const MAX_LITERAL_SUMMARY_CHARS = 180;
 const MAX_STORED_JOBS = 32;
 const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_MAX_DURATION_MS = 90_000;
-const DEFAULT_MAX_OUTPUT_TOKENS = 2_500;
+const DEFAULT_MAX_OUTPUT_TOKENS = 8_000;
+const MAX_LENGTH_RETRY_OUTPUT_TOKENS = 16_000;
 const MAX_SKILL_DESCRIPTION_CHARS = 220;
 const RECENT_TAIL_WINDOW_MS = 5 * 60_000;
 const REFLEX_IR_LIMITS = {
@@ -1628,6 +1629,7 @@ export function createReflexDesignSubagent(
 
       let compiled: CompiledReflexDesignResult | null = null;
       let lastError = "reflex design failed";
+      let attemptMaxOutputTokens = maxOutputTokens;
 
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         controller.signal.throwIfAborted();
@@ -1638,9 +1640,9 @@ export function createReflexDesignSubagent(
           {
             requestId: `${initial.jobId}_a${attempt}`,
             model: options.modelName,
-            messages,
+            messages: [...messages],
             tools: [],
-            maxOutputTokens,
+            maxOutputTokens: attemptMaxOutputTokens,
             ...(reasoning === undefined ? {} : { reasoning }),
             metadata: { purpose: "reflex_design" },
           },
@@ -1655,6 +1657,26 @@ export function createReflexDesignSubagent(
           content: rawContent.length > 0 ? rawContent : "(empty response)",
           createdAt: clock(),
         });
+
+        if (response.finishReason === "length") {
+          lastError = `model output was truncated at maxOutputTokens=${attemptMaxOutputTokens} (finishReason=length)`;
+          if (attempt < maxAttempts) {
+            if (attemptMaxOutputTokens < MAX_LENGTH_RETRY_OUTPUT_TOKENS) {
+              attemptMaxOutputTokens = Math.min(
+                MAX_LENGTH_RETRY_OUTPUT_TOKENS,
+                Math.max(attemptMaxOutputTokens * 2, attemptMaxOutputTokens + 2_000),
+              );
+            }
+            messages.push({
+              id: `u${attempt}`,
+              role: "user",
+              content:
+                "Your previous response was truncated by the output token limit (finishReason=length). Keep internal reasoning minimal and return ONLY one complete compact JSON object with no extra whitespace or prose.",
+              createdAt: clock(),
+            });
+          }
+          continue;
+        }
 
         try {
           const parsedJson = extractSingleJsonObject(rawContent);

@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { readSkillSequenceArguments } from "@ludensagent/core/skill-execution/arguments.ts";
+import {
+  readSkillSequenceArguments,
+  readSkillStartArguments,
+} from "@ludensagent/core/skill-execution/arguments.ts";
+import { createSkillExecutionTools } from "@ludensagent/core/skill-execution/tools.ts";
 
 const SKILL = {
   namespace: "fixture.game",
@@ -258,4 +262,61 @@ test("rejects malformed sequence payloads at the tool boundary", () => {
       label
     );
   }
+});
+
+test("defaults omitted inputs and step ids safely while surfacing targeted top-level and schema diagnostics", () => {
+  const startNoInputs = readSkillStartArguments({ skill: SKILL });
+  assert.deepEqual(startNoInputs.inputs, {});
+  assert.throws(() => readSkillStartArguments({ skill: SKILL, inputs: null }), /inputs must be an object/);
+
+  const autoIds = readSkillSequenceArguments({
+    steps: [
+      { skill: SKILL },
+      { id: "step_1", skill: SKILL },
+      { skill: SKILL, inputs: { dist: 2 } },
+    ],
+  });
+  assert.deepEqual(
+    autoIds.steps.map((step) => step.callId),
+    ["step_2", "step_1", "step_3"]
+  );
+  assert.deepEqual(autoIds.steps[0]?.inputs, {});
+  assert.deepEqual(autoIds.steps[1]?.inputs, {});
+  assert.deepEqual(autoIds.steps[2]?.inputs, { dist: { type: "literal", value: 2 } });
+
+  assert.throws(
+    () => readSkillSequenceArguments({ steps: [{ skill: SKILL }], inputs: { a: 1 } }),
+    /not accepted at the top level of skill__sequence; pass steps:/
+  );
+  assert.throws(
+    () => readSkillSequenceArguments({ steps: [{ inputs: {} }] }),
+    /steps\[0\]\.skill is required/
+  );
+  assert.throws(
+    () => readSkillSequenceArguments({ steps: [{ id: "dup", skill: SKILL }, { id: "dup", skill: SKILL }] }),
+    /steps\[1\]\.id must be a unique 1-64 char identifier/
+  );
+
+  // Verify tool JSON Schema matches runtime validator (no unsupported "truthy" cmp, inputs/id optional).
+  const tools = createSkillExecutionTools({
+    execution: {} as never,
+    runtime: {} as never,
+    materialStore: {} as never,
+    adapter: {} as never,
+    resolve: {} as never,
+    environmentFor: async () => ({}) as never,
+  });
+  const executeTool = tools.find((tool) => tool.name === "skill__execute");
+  const sequenceTool = tools.find((tool) => tool.name === "skill__sequence");
+  assert.deepEqual(executeTool?.parameters?.required, ["skill"]);
+  const stepSchema = (sequenceTool?.parameters?.properties as Record<string, Record<string, unknown>>)?.steps
+    ?.items as Record<string, unknown>;
+  assert.deepEqual(stepSchema?.required, ["skill"]);
+  const cmpEnum = (
+    ((stepSchema?.properties as Record<string, Record<string, unknown>>)?.when
+      ?.properties as Record<string, Record<string, unknown>>)?.cmp
+      ?.enum as readonly string[]
+  );
+  assert.ok(!cmpEnum.includes("truthy"), `unexpected truthy in cmp enum: ${cmpEnum.join(",")}`);
+  assert.deepEqual(cmpEnum, ["eq", "neq", "gt", "gte", "lt", "lte", "exists"]);
 });

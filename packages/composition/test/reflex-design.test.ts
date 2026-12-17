@@ -1838,4 +1838,72 @@ describe("reflex__design IR compiler subagent", () => {
       }
     });
   });
+
+  it("defaults maxOutputTokens to 8000 and escalates with compact JSON guidance on finishReason=length", async () => {
+    await withTempDir(async (dataDir) => {
+      const store = createReflexStore({ dataDir });
+      const captured: ModelRequest[] = [];
+      const completed: ReflexDesignJobRecord[] = [];
+      let call = 0;
+      const validCompact = JSON.stringify({
+        status: "ok",
+        summary: "Compact guard on approach",
+        orders: [
+          {
+            eventType: "entity.approached",
+            conditions: [{ field: "payload.entityType", op: "eq", value: "hostile" }],
+            program: {
+              type: "call",
+              id: "guard",
+              skill: "combat.guard",
+              inputs: { durationMs: 1_500 },
+            },
+          },
+        ],
+      });
+      const subagent = createReflexDesignSubagent({
+        sessionKey: "sess-len",
+        store,
+        model: {
+          id: "len-fake",
+          async generate(request) {
+            captured.push(request);
+            call += 1;
+            if (call === 1) {
+              return {
+                finishReason: "length",
+                content: '{"status":"ok","summary":"cut off',
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            return {
+              finishReason: "stop",
+              content: validCompact,
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+        modelName: "test-model",
+        domain: TEST_DOMAIN,
+        listSkillContracts: () => TEST_SKILLS,
+        onJobCompleted: (job) => completed.push(job),
+      });
+      try {
+        const res = await subagent.tool.handler(
+          { intent: "Guard when hostile approaches" },
+          toolContext("sess-len"),
+        );
+        assert.equal(res.status, "completed");
+        const job = await waitForCompletion(completed, 1);
+        assert.equal(job.status, "completed", job.errorMessage);
+        assert.equal(captured[0]?.maxOutputTokens, 8_000);
+        assert.equal(captured[1]?.maxOutputTokens, 16_000);
+        const retryMsg = String(captured[1]?.messages.at(-1)?.content ?? "");
+        assert.match(retryMsg, /finishReason=length/);
+        assert.match(retryMsg, /compact JSON/i);
+      } finally {
+        await subagent.dispose();
+      }
+    });
+  });
 });

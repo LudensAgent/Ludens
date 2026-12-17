@@ -2530,27 +2530,46 @@ test("a pending nested derived call resolves remaining paths across closures", a
   await runtime.shutdown();
 });
 
-test("multi-step sequence terminal summary preserves up to 200 chars per step before bounding", async () => {
-  const longEyeSummary =
-    "use_item ender_eye observed eye_of_ender entityId=462666: bearing=193.4° S, outcome=dropped (dropEntityId=462670 at (823.58,88.00,-1426.82); landed on grass_block)";
-  const overLimitSummary = "x".repeat(260);
-  let calls = 0;
-  const ir = document(sequence(call("throw"), call("obs")));
-  const { runtime, executionId } = await executeDerived(ir, {
-    adapterOptions: {
-      invoke: async (request) => {
-        calls += 1;
-        return {
-          ...completedResult(request.operationId),
-          summary: calls === 1 ? longEyeSummary : overLimitSummary,
-        };
+test("multi-step sequence terminal summary bounds prior steps at 200 chars and allocates remaining budget to the final step", async () => {
+  const cases = [
+    {
+      label: "short prior step lets a 700-char final observation summary fit verbatim inline",
+      firstSummary:
+        "use_item ender_eye observed eye_of_ender entityId=462666: bearing=193.4° S, outcome=dropped (dropEntityId=462670 at (823.58,88.00,-1426.82); landed on grass_block)",
+      secondSummary: `inspect_box: ${"b".repeat(680)} END_MARKER`,
+      assertText: (text: string) => {
+        assert.ok(text.includes("bearing=193.4° S"), text);
+        assert.ok(text.includes("outcome=dropped (dropEntityId=462670"), text);
+        assert.ok(text.includes("END_MARKER"), text);
       },
     },
-  });
-  const done = await waitForStatus(runtime, executionId, "completed");
-  const text = done?.summary ?? "";
-  assert.ok(text.includes("bearing=193.4° S"), text);
-  assert.ok(text.includes("outcome=dropped (dropEntityId=462670"), text);
-  assert.ok(text.includes("obs: " + "x".repeat(197) + "..."), text);
-  await runtime.shutdown();
+    {
+      label: "oversized prior step is bounded at 200 chars while oversized final step caps at 1000 chars",
+      firstSummary: "a".repeat(260),
+      secondSummary: "x".repeat(1_200),
+      assertText: (text: string) => {
+        assert.ok(text.includes("throw: " + "a".repeat(197) + "..."), text);
+        assert.ok(text.includes("obs: " + "x".repeat(997) + "..."), text);
+      },
+    },
+  ] as const;
+
+  for (const entry of cases) {
+    let calls = 0;
+    const ir = document(sequence(call("throw"), call("obs")));
+    const { runtime, executionId } = await executeDerived(ir, {
+      adapterOptions: {
+        invoke: async (request) => {
+          calls += 1;
+          return {
+            ...completedResult(request.operationId),
+            summary: calls === 1 ? entry.firstSummary : entry.secondSummary,
+          };
+        },
+      },
+    });
+    const done = await waitForStatus(runtime, executionId, "completed");
+    entry.assertText(done?.summary ?? "");
+    await runtime.shutdown();
+  }
 });

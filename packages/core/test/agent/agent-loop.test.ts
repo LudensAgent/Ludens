@@ -1268,3 +1268,83 @@ test("preemptSignal interrupts an in-flight model call without aborting active t
     }
   }
 });
+
+test("length retries escalate maxOutputTokens boundedly and validate lengthRetryMaxOutputTokens", async (t) => {
+  await t.test("rejects invalid lengthRetryMaxOutputTokens", async () => {
+    const harness = await createAgentHarness({ responses: [textResponse("ok")] });
+    t.after(harness.cleanup);
+    assert.throws(
+      () =>
+        createAgentLoop({
+          ...loopDependenciesOf(harness),
+          maxLengthRetries: 1,
+          lengthRetryMaxOutputTokens: 0,
+        }),
+      /lengthRetryMaxOutputTokens must be a positive integer/
+    );
+  });
+
+  const cases: readonly {
+    readonly label: string;
+    readonly baseMaxOutputTokens: number;
+    readonly ceiling?: number;
+    readonly maxLengthRetries: number;
+    readonly responses: readonly ReturnType<typeof textResponse>[];
+    readonly expectedLimits: readonly number[];
+  }[] = [
+    {
+      label: "doubles 2048 -> 4096 -> 8192 across two length retries",
+      baseMaxOutputTokens: 2_048,
+      maxLengthRetries: 2,
+      responses: [
+        textResponse("cut 1", "length"),
+        textResponse("cut 2", "length"),
+        textResponse("done"),
+      ],
+      expectedLimits: [2_048, 4_096, 8_192],
+    },
+    {
+      label: "caps escalation at custom lengthRetryMaxOutputTokens ceiling",
+      baseMaxOutputTokens: 4_000,
+      ceiling: 6_000,
+      maxLengthRetries: 1,
+      responses: [textResponse("cut", "length"), textResponse("done")],
+      expectedLimits: [4_000, 6_000],
+    },
+    {
+      label: "never shrinks a request already above the default ceiling",
+      baseMaxOutputTokens: 24_000,
+      maxLengthRetries: 1,
+      responses: [textResponse("cut", "length"), textResponse("done")],
+      expectedLimits: [24_000, 24_000],
+    },
+  ];
+
+  for (const entry of cases) {
+    await t.test(entry.label, async () => {
+      const harness = await createAgentHarness({ responses: [...entry.responses] });
+      t.after(harness.cleanup);
+      const baseDeps = loopDependenciesOf(harness);
+      const loop = createAgentLoop({
+        ...baseDeps,
+        requestBuilder: {
+          async build(input, abortSignal) {
+            const req = await baseDeps.requestBuilder.build(input, abortSignal);
+            return { ...req, maxOutputTokens: entry.baseMaxOutputTokens };
+          },
+        },
+        maxLengthRetries: entry.maxLengthRetries,
+        ...(entry.ceiling === undefined
+          ? {}
+          : { lengthRetryMaxOutputTokens: entry.ceiling }),
+      });
+
+      const result = await loop.run(runInputOf(harness), signal());
+      assert.equal(result.status, "completed");
+      assert.deepEqual(
+        harness.provider.requests.map((req) => req.maxOutputTokens),
+        entry.expectedLimits
+      );
+    });
+  }
+});

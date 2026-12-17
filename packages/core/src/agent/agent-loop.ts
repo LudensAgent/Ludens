@@ -65,9 +65,26 @@ const LENGTH_RETRY_NOTICE =
   "[Runtime notice] Previous response in this Run hit the output token limit before emitting a complete tool call or final reply. " +
   "Keep internal reasoning brief and emit one concrete tool call or concise response now.";
 
+const DEFAULT_LENGTH_RETRY_MAX_OUTPUT_TOKENS = 16_384;
+
+function escalatedLengthRetryMaxOutputTokens(
+  current: number | undefined,
+  retryAttempt: number,
+  ceiling: number
+): number | undefined {
+  if (!isPositiveInteger(current) || current >= ceiling) {
+    return current;
+  }
+  const scaled = current * Math.pow(2, retryAttempt);
+  const linear = current + 2_048 * retryAttempt;
+  return Math.min(ceiling, Math.max(scaled, linear));
+}
+
 function withLengthRetryNotice(
   request: ModelRequest,
-  clock: () => number
+  clock: () => number,
+  retryAttempt: number,
+  maxOutputTokensCeiling: number
 ): ModelRequest {
   // Copy after assembly so the notice never enters the transcript or Epoch Anchor.
   const messages = [...request.messages];
@@ -90,7 +107,16 @@ function withLengthRetryNotice(
       createdAt: clock(),
     });
   }
-  return { ...request, messages };
+  const maxOutputTokens = escalatedLengthRetryMaxOutputTokens(
+    request.maxOutputTokens,
+    retryAttempt,
+    maxOutputTokensCeiling
+  );
+  return {
+    ...request,
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+    messages,
+  };
 }
 
 /**
@@ -468,9 +494,16 @@ function mapRunStatus(outcome: RunOutcome): RunStatus {
 export function createAgentLoop(
   deps: AgentLoopDependencies
 ): AgentLoop {
-  const { maxLengthRetries = 0, minCallHeadroomMs } = deps;
+  const {
+    maxLengthRetries = 0,
+    lengthRetryMaxOutputTokens = DEFAULT_LENGTH_RETRY_MAX_OUTPUT_TOKENS,
+    minCallHeadroomMs,
+  } = deps;
   if (!isNonNegativeInteger(maxLengthRetries)) {
     throw invalidInput("maxLengthRetries must be a non-negative integer");
+  }
+  if (!isPositiveInteger(lengthRetryMaxOutputTokens)) {
+    throw invalidInput("lengthRetryMaxOutputTokens must be a positive integer");
   }
   if (minCallHeadroomMs !== undefined && !isNonNegativeInteger(minCallHeadroomMs)) {
     throw invalidInput("minCallHeadroomMs must be a non-negative integer");
@@ -767,7 +800,12 @@ export function createAgentLoop(
             }
 
             const request = lengthRetryPending
-              ? withLengthRetryNotice(buildResult.value, clock)
+              ? withLengthRetryNotice(
+                  buildResult.value,
+                  clock,
+                  lengthRetries,
+                  lengthRetryMaxOutputTokens
+                )
               : buildResult.value;
             lengthRetryPending = false;
             const preemptSignal = input.preemptSignal;

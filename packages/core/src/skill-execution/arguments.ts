@@ -142,7 +142,8 @@ export function readSkillStartArguments(
       );
     }
   }
-  if (!isRecord(value.inputs)) {
+  const rawInputs = value.inputs === undefined ? {} : value.inputs;
+  if (!isRecord(rawInputs)) {
     throw new ExecutionError(
       "invalid_input",
       "inputs must be an object",
@@ -151,7 +152,7 @@ export function readSkillStartArguments(
   const focusRef = normalizeFocusRef(value.focusRef);
   return {
     skill: readSkillRef(value.skill, resolveSkillHandle),
-    inputs: value.inputs,
+    inputs: rawInputs,
     ...(focusRef === undefined ? {} : { focusRef }),
     ...(readReplaceActive(value.replaceActive) ? { replaceActive: true } : {}),
   };
@@ -313,6 +314,9 @@ function readStepInputs(
   value: unknown,
   path: string,
 ): Readonly<Record<string, SkillValueExpression>> {
+  if (value === undefined) {
+    return {};
+  }
   if (!isRecord(value)) {
     throw new ExecutionError(
       "invalid_input",
@@ -432,6 +436,12 @@ export function readSkillSequenceArguments(
 ): SkillSequenceArguments {
   for (const key of Object.keys(value)) {
     if (!["steps", "limits", "thought", "focusRef", "replaceActive"].includes(key)) {
+      if (key === "inputs" || key === "skill") {
+        throw new ExecutionError(
+          "invalid_input",
+          `argument ${key} is not accepted at the top level of skill__sequence; pass steps: [{ skill: "<skillId>", inputs: { ... } }]`,
+        );
+      }
       throw new ExecutionError(
         "invalid_input",
         `argument ${key} is not accepted by the skill bridge`,
@@ -445,8 +455,14 @@ export function readSkillSequenceArguments(
   ) {
     throw new ExecutionError(
       "invalid_input",
-      `steps must contain 1-${MAX_SEQUENCE_STEPS} entries`,
+      `steps must contain 1-${MAX_SEQUENCE_STEPS} entries like [{ skill: "<skillId>", inputs: { ... } }]`,
     );
+  }
+  const reservedExplicitIds = new Set<string>();
+  for (const raw of value.steps) {
+    if (isRecord(raw) && isNonEmptyString(raw.id) && SEQUENCE_PLAN_ID_PATTERN.test(raw.id)) {
+      reservedExplicitIds.add(raw.id);
+    }
   }
   const ids = new Set<string>();
   const steps = value.steps.map((raw, index) => {
@@ -467,7 +483,15 @@ export function readSkillSequenceArguments(
         );
       }
     }
-    if (
+    let callId: string;
+    if (raw.id === undefined) {
+      let suffix = index + 1;
+      callId = `step_${suffix}`;
+      while (ids.has(callId) || reservedExplicitIds.has(callId)) {
+        suffix += 1;
+        callId = `step_${suffix}`;
+      }
+    } else if (
       !isNonEmptyString(raw.id) ||
       !SEQUENCE_PLAN_ID_PATTERN.test(raw.id) ||
       ids.has(raw.id)
@@ -476,10 +500,18 @@ export function readSkillSequenceArguments(
         "invalid_input",
         `${path}.id must be a unique 1-64 char identifier`,
       );
+    } else {
+      callId = raw.id;
     }
-    ids.add(raw.id);
+    ids.add(callId);
+    if (raw.skill === undefined) {
+      throw new ExecutionError(
+        "invalid_input",
+        `${path}.skill is required (each step needs { skill: "<skillId>", inputs?: { ... } })`,
+      );
+    }
     return {
-      callId: raw.id,
+      callId,
       skill: readSkillRef(raw.skill, resolveSkillHandle),
       inputs: readStepInputs(raw.inputs, `${path}.inputs`),
       ...(raw.when === undefined

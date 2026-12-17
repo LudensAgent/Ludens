@@ -691,7 +691,7 @@ function workspaceParameters(resourceMetrics?: ResourceMetricCatalog): Record<st
         type: "string",
         enum: ["survival_urgent", "prerequisite", "blocked", "reprioritize"],
       },
-      switchReason: { type: "string" },
+      switchReason: planText,
       milestones: {
         type: "array",
         items: {
@@ -732,12 +732,15 @@ function workspaceParameters(resourceMetrics?: ResourceMetricCatalog): Record<st
         description:
           "3-6 verifiable steps for this single stage only.",
       },
-      currentMethod: { type: "string" },
-      revisionReason: { type: "string" },
+      currentMethod: {
+        ...planText,
+        description: `Concise active method (<= ${MAX_PLAN_TEXT_CHARS} chars).`,
+      },
+      revisionReason: planText,
       checklistOps: {
         type: "array",
         description:
-          "Activate to focus. Replace via add/drop with revisionReason. Then close the workspace and create a new one.",
+          "Activate to focus. No update op: revise an item via drop + add with revisionReason. Then close the workspace and create a new one.",
         items: {
           type: "object",
           properties: {
