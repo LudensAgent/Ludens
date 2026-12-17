@@ -1333,10 +1333,10 @@ function resolveBlueprintDesignerReasoning(
 }
 
 const MAX_COMPACT_ENUM_VALUES = 10;
-const MAX_COMPACT_ENUM_TAG_CHARS = 76;
+const MAX_COMPACT_ENUM_TAG_CHARS = 100;
 const MAX_COMPACT_OBJECT_FIELDS = 6;
 const MAX_COMPACT_OBJECT_SUMMARY_CHARS = 112;
-const MAX_COMPACT_ARRAY_ITEM_CHARS = 72;
+const MAX_COMPACT_ARRAY_ITEM_CHARS = 112;
 const MAX_COMPACT_DEPTH = 2;
 const OPTIONAL_BOOL_ALTERNATIVE_RE = /,\s*or\s+([A-Za-z_][A-Za-z0-9_]*)=true\s*$/;
 const COMPACT_OMIT_OPTIONAL_RE =
@@ -1374,6 +1374,7 @@ function compactEnumTag(
 function compactSchemaBodyTag(
   schema: ContractDefinition["input"],
   depth: number,
+  maxObjectChars = MAX_COMPACT_OBJECT_SUMMARY_CHARS,
 ): string | undefined {
   switch (schema.type) {
     case "string":
@@ -1398,7 +1399,7 @@ function compactSchemaBodyTag(
       return "null";
     case "object": {
       if (depth >= MAX_COMPACT_DEPTH) return "obj";
-      return compactObjectTag(schema, depth + 1) ?? "obj";
+      return compactObjectTag(schema, depth + 1, maxObjectChars) ?? "obj";
     }
     case "array": {
       const tag =
@@ -1406,7 +1407,11 @@ function compactSchemaBodyTag(
           ? `arr<=${schema.maxItems}`
           : "arr";
       if (depth >= MAX_COMPACT_DEPTH) return tag;
-      const itemTag = compactSchemaBodyTag(schema.items, depth + 1);
+      const itemTag = compactSchemaBodyTag(
+        schema.items,
+        depth + 1,
+        MAX_COMPACT_ARRAY_ITEM_CHARS,
+      );
       if (
         itemTag === undefined ||
         itemTag === "obj" ||
@@ -1453,15 +1458,18 @@ function compactObjectFieldEntries(
 function compactObjectTag(
   schema: Extract<ContractDefinition["input"], { type: "object" }>,
   fieldDepth: number,
+  maxChars = MAX_COMPACT_OBJECT_SUMMARY_CHARS,
 ): string | undefined {
   const entries = compactObjectFieldEntries(schema);
   if (entries.length === 0) return undefined;
   const parts: string[] = [];
-  for (const [name, field] of entries) {
+  for (let index = 0; index < entries.length; index += 1) {
+    const [name, field] = entries[index]!;
     if (parts.length >= MAX_COMPACT_OBJECT_FIELDS) break;
     const rendered = `${name}${compactSchemaTypeTag(field, fieldDepth)}`;
-    const candidate = `{${[...parts, rendered].join(",")}}`;
-    if (candidate.length > MAX_COMPACT_OBJECT_SUMMARY_CHARS) break;
+    const hasMore = index < entries.length - 1;
+    const candidate = `{${[...parts, rendered].join(",")}${hasMore ? ",..." : ""}}`;
+    if (candidate.length > maxChars) break;
     parts.push(rendered);
   }
   if (parts.length === 0) return undefined;

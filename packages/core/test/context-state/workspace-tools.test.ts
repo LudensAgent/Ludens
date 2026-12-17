@@ -744,7 +744,7 @@ test("workspace tools declare session side effects and no permissions", () => {
   assert.match(tool.description, /long-horizon project milestones.*bounded execution stage/);
   const properties = tool.parameters.properties as Record<
     string,
-    { description?: string }
+    { description?: string; maxLength?: number }
   >;
   assert.match(
     properties.goal?.description ?? "",
@@ -755,6 +755,11 @@ test("workspace tools declare session side effects and no permissions", () => {
     properties.checklistOps?.description ?? "",
     /close the workspace and create a new one/
   );
+  assert.match(properties.checklistOps?.description ?? "", /No update op/i);
+  assert.equal(properties.currentMethod?.maxLength, 240);
+  assert.match(properties.currentMethod?.description ?? "", /240/);
+  assert.equal(properties.revisionReason?.maxLength, 240);
+  assert.equal(properties.switchReason?.maxLength, 240);
   assert.equal(tool.sideEffect, "session");
   assert.deepEqual(tool.permissions, []);
   assert.equal(tool.availability, "available");

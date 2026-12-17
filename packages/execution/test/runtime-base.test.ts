@@ -173,7 +173,7 @@ test("base root executes through the Adapter Port and reports bounded facts", as
     cursor = next.cursor;
   }
   assert.ok(assembled.includes("\"root\""));
-  assert.ok(assembled.includes("\"status\": \"completed\""));
+  assert.ok(assembled.includes("\"status\":\"completed\""));
   await runtime.shutdown();
 });
 
@@ -781,7 +781,34 @@ test("terminal summaries include compact verified outcome details and bound larg
     assert.match(movedStatus?.summary ?? "", /Moved 4\.06 blocks southwest/);
     assert.match(movedStatus?.summary ?? "", /output=\{"movedBlocks":4\.06/);
 
-    // 2. Oversized plain-object output selects bounded fields instead of dropping everything.
+    // 1b. Medium structured output (between 220 and 560 chars) fits inline without omitting fields.
+    const mediumAdapter = createFakeAdapter({
+      result: {
+        operationId: "op",
+        status: "completed",
+        summary: "Inspected workstation",
+        output: {
+          station: "furnace",
+          inputSlot: "raw_iron x12",
+          fuelSlot: "coal x6",
+          outputSlot: "iron_ingot x4",
+          detail: "m".repeat(260),
+        },
+        observedAt: 1_000,
+        evidence: [],
+        consumedEffects: [],
+        effectsKnown: true,
+      },
+    });
+    const medium = await startExecution(runtime, store, {
+      adapter: mediumAdapter.port,
+      executionId: "exec-outcome-medium",
+    });
+    const mediumStatus = await waitForStatus(runtime, medium.executionId, "completed");
+    assert.match(mediumStatus?.summary ?? "", /"outputSlot":"iron_ingot x4"/);
+    assert.doesNotMatch(mediumStatus?.summary ?? "", /omitted/);
+
+    // 2. Oversized plain-object output (> 560 chars) selects bounded fields instead of dropping everything.
     const largeAdapter = createFakeAdapter({
       result: {
         operationId: "op",
@@ -790,7 +817,7 @@ test("terminal summaries include compact verified outcome details and bound larg
         output: {
           movedBlocks: 1.5,
           stopReason: "arrived",
-          hugeBlob: "x".repeat(400),
+          hugeBlob: "x".repeat(600),
         },
         observedAt: 1_000,
         evidence: [],
@@ -824,7 +851,7 @@ test("terminal summaries include compact verified outcome details and bound larg
           effectsKnown: true,
           produced: "item_a",
           count: 4,
-          hugeDetail: "z".repeat(300),
+          hugeDetail: "z".repeat(600),
         },
         observedAt: 1_000,
         evidence: [],
@@ -839,7 +866,7 @@ test("terminal summaries include compact verified outcome details and bound larg
     const envelopedStatus = await waitForStatus(runtime, enveloped.executionId, "completed");
     assert.match(envelopedStatus?.summary ?? "", /"produced":"item_a"/);
     assert.match(envelopedStatus?.summary ?? "", /"count":4/);
-    assert.match(envelopedStatus?.summary ?? "", /\(\+3 fields omitted\)/);
+    assert.match(envelopedStatus?.summary ?? "", /\(\+1 field omitted\)/);
 
     // 2c. Small plain objects (including domain `status`), non-plain `toJSON()`
     // objects, arrays, oversized arrays, primitives, and non-serializable
@@ -878,7 +905,7 @@ test("terminal summaries include compact verified outcome details and bound larg
       {
         label: "oversized single domain field falls back to bounded text",
         executionId: "exec-outcome-single-blob",
-        output: { hugeBlob: "y".repeat(400) },
+        output: { hugeBlob: "y".repeat(700) },
         expectMatch: /output=\{"hugeBlob":"y+\.{3}/,
       },
       {

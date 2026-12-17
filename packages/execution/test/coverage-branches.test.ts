@@ -465,7 +465,8 @@ test("material store lists non-terminal material in stable order", async () => {
     pending.map((material) => material.materialRef),
     [first.materialRef, second.materialRef].sort(),
   );
-  assert.ok(serializeReport(first).includes("\"status\": \"queued\""));
+  assert.ok(serializeReport(first).includes("\"status\":\"queued\""));
+  assert.ok(!serializeReport(first).includes("\n  "));
 
   const terminal = {
     ...first,

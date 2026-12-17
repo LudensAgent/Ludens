@@ -1309,7 +1309,7 @@ export function createSkillExecutionTools(
               },
             ],
           },
-          inputs: { type: "object" },
+          inputs: { type: "object", description: "Skill input object (defaults to {} when omitted)." },
           replaceActive: replaceActiveProperty,
           ...focusRefProperty,
           ...(options.includeThoughtArgument === true
@@ -1321,7 +1321,7 @@ export function createSkillExecutionTools(
               }
             : {}),
         },
-        required: ["skill", "inputs"],
+        required: ["skill"],
         additionalProperties: !advertiseFocusRef,
       },
       category: "capability",
@@ -1338,7 +1338,7 @@ export function createSkillExecutionTools(
     {
       name: SKILL_SEQUENCE_TOOL_NAME,
       description:
-        "Run 1-16 ordered Skills back-to-back in one continuous execution without pausing for an LLM turn between steps (e.g., move -> multiple actions -> move). Pass replaceActive: true to cancel and replace an in-flight execution. Stops on failure or false/unknown `when`. Later inputs may reference prior step outputs with {\"$from\":{\"step\":\"<id>\",\"path\":\"<field>\"}}.",
+        "Run 1-16 ordered Skills back-to-back in one continuous execution without pausing for an LLM turn between steps (e.g., move -> multiple actions -> move). Best for deterministic local chains; navigation steps may stop early at a frontier or occlusion before later fixed-target steps. Pass replaceActive: true to cancel and replace an in-flight execution. Stops on failure or false/unknown `when`. Later inputs may reference prior step outputs with {\"$from\":{\"step\":\"<id>\",\"path\":\"<field>\"}}.",
       parameters: {
         type: "object",
         properties: {
@@ -1347,7 +1347,7 @@ export function createSkillExecutionTools(
             items: {
               type: "object",
               properties: {
-                id: { type: "string" },
+                id: { type: "string", description: "Optional step id (defaults to step_1..step_N); required only when referenced by later $from/when." },
                 skill: {
                   oneOf: [
                     { type: "string" },
@@ -1363,7 +1363,7 @@ export function createSkillExecutionTools(
                     },
                   ],
                 },
-                inputs: { type: "object" },
+                inputs: { type: "object", description: "Step input object (defaults to {} when omitted)." },
                 when: {
                   type: "object",
                   properties: {
@@ -1371,14 +1371,14 @@ export function createSkillExecutionTools(
                     path: { type: "string" },
                     cmp: {
                       type: "string",
-                      enum: ["eq", "neq", "gt", "gte", "lt", "lte", "exists", "truthy"],
+                      enum: ["eq", "neq", "gt", "gte", "lt", "lte", "exists"],
                     },
                     value: {},
                   },
                   required: ["step", "path", "cmp"],
                 },
               },
-              required: ["id", "skill", "inputs"],
+              required: ["skill"],
             },
           },
           limits: {

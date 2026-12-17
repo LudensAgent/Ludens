@@ -625,7 +625,7 @@ test("stable tools resolve, persist material before P6, and report", async () =>
     assembled += page.content;
     cursor = page.metadata?.cursor as string | undefined;
   }
-  assert.ok(assembled.includes("\"status\": \"completed\""));
+  assert.ok(assembled.includes("\"status\":\"completed\""));
 
   const record = await value.journal.get(executionId);
   const notices = record?.notifications ?? [];
@@ -1098,7 +1098,7 @@ test("the stable start payload rejects model-supplied environment fields", () =>
       },
     },
     { label: "inputs array", value: { skill: REF, inputs: [] } },
-    { label: "inputs missing", value: { skill: REF } },
+    { label: "inputs null", value: { skill: REF, inputs: null } },
   ];
   for (const entry of cases) {
     assert.throws(
@@ -1108,6 +1108,7 @@ test("the stable start payload rejects model-supplied environment fields", () =>
       entry.label,
     );
   }
+  assert.deepEqual(readSkillStartArguments({ skill: REF }).inputs, {});
 });
 
 test("the L4 port verifies capability, material, and request identity", async () => {
@@ -2872,7 +2873,7 @@ test("skill__result suppresses in-flight JSON dumps and rejects repeated same-tu
     );
     assert.equal(terminalReport.status, "completed");
     assert.equal(terminalReport.metadata?.executionStatus, "completed");
-    assert.equal(terminalReport.content.includes("\"status\": \"completed\""), true);
+    assert.equal(terminalReport.content.includes("\"status\":\"completed\""), true);
   } finally {
     await value.execution.shutdown();
   }

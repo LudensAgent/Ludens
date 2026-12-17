@@ -161,6 +161,12 @@ export interface AgentLoopDependencies {
   maxLengthRetries?: number;
 
   /**
+   * Optional ceiling for bounded `maxOutputTokens` escalation on length-limit
+   * retries. Defaults to 16384; never shrinks an already-higher request limit.
+   */
+  lengthRetryMaxOutputTokens?: number;
+
+  /**
    * Yield the Run once remaining wall-clock time reaches this threshold after
    * a persisted tool batch. Zero disables the guard. Defaults to 15% of the
    * Run duration (capped at 20 seconds) for budgets of at least 30 seconds,

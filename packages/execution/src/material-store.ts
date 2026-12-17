@@ -894,5 +894,5 @@ export function createFileExecutionMaterialStore(
 
 /** The report is the authoritative executable result artifact. */
 export function serializeReport(material: ExecutionMaterial): string {
-  return JSON.stringify(material.report, null, 2);
+  return JSON.stringify(material.report);
 }

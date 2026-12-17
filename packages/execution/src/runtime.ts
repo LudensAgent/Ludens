@@ -445,7 +445,10 @@ function outcomeStatus(result: {
 const MAX_FAILURE_DETAIL_CHARS = 300;
 const MAX_OUTCOME_DETAIL_CHARS = 1_400;
 const MAX_MULTI_STEP_DETAIL_CHARS = 1_400;
-const MAX_OUTCOME_OUTPUT_CHARS = 220;
+const MAX_OUTCOME_OUTPUT_CHARS = 560;
+const MAX_OUTCOME_OUTPUT_FIELDS = 10;
+const MAX_PRIOR_STEP_SUMMARY_CHARS = 200;
+const MAX_FINAL_STEP_SUMMARY_CHARS = 1_000;
 
 function boundedText(message: string, maxChars: number): string {
   const detail = message.trim();
@@ -536,7 +539,7 @@ function compactVerifiedOutput(
       }
       kept[key] = value;
       count += 1;
-      if (count >= 6) {
+      if (count >= MAX_OUTCOME_OUTPUT_FIELDS) {
         break;
       }
     }
@@ -568,9 +571,26 @@ function verifiedOutcomeOutput(material: ExecutionMaterial): unknown {
 function formatMultiStepSummaries(
   calls: readonly ExecutionCallReport[],
 ): string {
-  const shown = calls
-    .slice(0, 6)
-    .map((call) => `${call.callId}: ${boundedText(call.summary, 200)}`);
+  const shownCalls = calls.slice(0, 6);
+  const shown: string[] = [];
+  let usedChars = 0;
+  for (let index = 0; index < shownCalls.length; index += 1) {
+    const call = shownCalls[index]!;
+    const isFinalShown = index === shownCalls.length - 1;
+    const prefix = `${call.callId}: `;
+    const overflowReserve = calls.length > 6 ? 16 : 0;
+    const remainingBudget =
+      MAX_MULTI_STEP_DETAIL_CHARS - 64 - overflowReserve - usedChars - prefix.length;
+    const stepLimit = isFinalShown
+      ? Math.max(
+          MAX_PRIOR_STEP_SUMMARY_CHARS,
+          Math.min(MAX_FINAL_STEP_SUMMARY_CHARS, remainingBudget),
+        )
+      : MAX_PRIOR_STEP_SUMMARY_CHARS;
+    const entry = `${prefix}${boundedText(call.summary, stepLimit)}`;
+    shown.push(entry);
+    usedChars += entry.length + 2;
+  }
   if (calls.length > 6) {
     shown.push(`+${calls.length - 6} more`);
   }
