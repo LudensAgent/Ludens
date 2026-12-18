@@ -354,13 +354,22 @@ async function readMatchingPackageVersion(
 /**
  * Resolves a host package's installed version without relying on `"./package.json"`
  * or `"."` being exposed in its `exports` map (many internal Ludens workspace
- * packages intentionally omit `"./package.json"` or `"."` exports).
+ * packages intentionally omit `"./package.json"` or `"."` exports). Supports both
+ * standard `node_modules/<pkg>/package.json` trees and the standalone CLI
+ * `dist/runtime/<pkg>/package.json` layout.
  */
 export async function defaultReadHostPackageVersion(
-  packageName: string
+  packageName: string,
+  startDir = dirname(fileURLToPath(import.meta.url))
 ): Promise<string | undefined> {
   const segments = packageName.split("/");
-  let currentDir = dirname(fileURLToPath(import.meta.url));
+  if (
+    segments.length === 0 ||
+    segments.some((segment) => segment.length === 0 || segment === "." || segment === "..")
+  ) {
+    return undefined;
+  }
+  let currentDir = startDir;
   for (let depth = 0; depth < 16; depth += 1) {
     const selfVersion = await readMatchingPackageVersion(
       join(currentDir, "package.json"),
@@ -368,6 +377,13 @@ export async function defaultReadHostPackageVersion(
     );
     if (selfVersion !== undefined) {
       return selfVersion;
+    }
+    const directVersion = await readMatchingPackageVersion(
+      join(currentDir, ...segments, "package.json"),
+      packageName
+    );
+    if (directVersion !== undefined) {
+      return directVersion;
     }
     const depVersion = await readMatchingPackageVersion(
       join(currentDir, "node_modules", ...segments, "package.json"),

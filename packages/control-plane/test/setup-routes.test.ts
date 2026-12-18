@@ -1019,6 +1019,38 @@ describe("setup routes & plugin installer", () => {
         await defaultReadHostPackageVersion("@ludensagent/nonexistent-host-pkg"),
         undefined
       );
+      assert.equal(
+        await defaultReadHostPackageVersion("../package.json"),
+        undefined
+      );
+
+      // Standalone CLI runtime layout: dist/runtime/@ludensagent/<pkg>/package.json (no node_modules)
+      const standaloneRuntimeRoot = join(tempRoot, "standalone-cli", "dist", "runtime");
+      const standaloneControlPlaneDist = join(
+        standaloneRuntimeRoot,
+        "@ludensagent",
+        "control-plane",
+        "dist"
+      );
+      const standaloneCapsDir = join(
+        standaloneRuntimeRoot,
+        "@ludensagent",
+        "capabilities"
+      );
+      await mkdir(standaloneControlPlaneDist, { recursive: true });
+      await mkdir(standaloneCapsDir, { recursive: true });
+      await writeFile(
+        join(standaloneCapsDir, "package.json"),
+        JSON.stringify({ name: "@ludensagent/capabilities", version: "0.1.1" }),
+        "utf8"
+      );
+      assert.equal(
+        await defaultReadHostPackageVersion(
+          "@ludensagent/capabilities",
+          standaloneControlPlaneDist
+        ),
+        "0.1.1"
+      );
 
       assert.equal(satisfiesSemverRange("0.1.0", "^0.1.0"), true);
       assert.equal(satisfiesSemverRange("0.1.1", "^0.1.0"), true);
