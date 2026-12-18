@@ -465,3 +465,112 @@ test("agenda tool supports atomic batch status updates, mixed batch ops, and act
   assert.equal((await fallbackBase.get("ag_2"))?.note, "updated via fallback");
   assert.equal((await fallbackBase.get("ag_3"))?.text, "gamma");
 });
+
+test("agenda checkAfterSeconds supports non-blocking reminders, due-first ordering, clearing, persistence, and validation", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "agenda-check-after-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const filePath = join(dir, "agenda.json");
+  const base = 1_700_000_000_000;
+  let now = base;
+  const persistence = createFileAgendaPersistence({ filePath });
+  const store = createAgendaStore({ persistence, clock: () => now });
+  const [tool] = createAgendaTools({ store, clock: () => now });
+  const call = (args: Record<string, unknown>) =>
+    tool.handler(args, { ...testContext(), toolCallId: "call_reminder" });
+
+  // Add item with non-blocking checkAfterSeconds alongside a regular soon item.
+  const addLater = await call({
+    operation: "add",
+    text: "Check irrigated plot maturity",
+    horizon: "later",
+    checkAfterSeconds: 600,
+  });
+  assert.equal(addLater.status, "completed", addLater.content);
+  const [addedReminder] = JSON.parse(addLater.content).items as Array<AgendaItem>;
+  assert.equal(addedReminder.id, "ag_1");
+  assert.equal(addedReminder.checkAfterAt, base + 600_000);
+
+  now = base + 1_000;
+  const addSoon = await call({ operation: "add", text: "Smelt iron batch", horizon: "soon" });
+  assert.equal(addSoon.status, "completed", addSoon.content);
+
+  // Deduplicating a live item with checkAfterSeconds refreshes its reminder timestamp.
+  now = base + 5_000;
+  const dedup = await call({
+    operation: "add",
+    text: "check irrigated plot maturity",
+    checkAfterSeconds: 300,
+  });
+  assert.equal(dedup.status, "completed", dedup.content);
+  assert.equal(JSON.parse(dedup.content).items[0].checkAfterAt, base + 305_000);
+
+  // Before due: soon item sorts ahead of later reminder; list reports due=false and checkInSeconds.
+  now = base + 105_000;
+  const beforeList = JSON.parse((await call({ operation: "list", status: "open" })).content).items as Array<
+    AgendaItem & { due?: boolean; checkInSeconds?: number }
+  >;
+  assert.deepEqual(beforeList.map((i) => i.id), ["ag_2", "ag_1"]);
+  const beforeRem = beforeList.find((i) => i.id === "ag_1")!;
+  assert.equal(beforeRem.due, false);
+  assert.equal(beforeRem.checkInSeconds, 200);
+  assert.equal(beforeList.find((i) => i.id === "ag_2")?.due, undefined);
+
+  // Once due: due item sorts FIRST even though horizon is "later"; list reports due=true and omits checkInSeconds.
+  now = base + 305_000;
+  const afterList = JSON.parse((await call({ operation: "list", status: "open" })).content).items as Array<
+    AgendaItem & { due?: boolean; checkInSeconds?: number }
+  >;
+  assert.deepEqual(afterList.map((i) => i.id), ["ag_1", "ag_2"]);
+  assert.equal(afterList[0].due, true);
+  assert.equal(afterList[0].checkInSeconds, undefined);
+  const openSummaries = await store.listOpen(1);
+  assert.deepEqual(openSummaries.map((i) => i.id), ["ag_1"]);
+  assert.equal(openSummaries[0].checkAfterAt, base + 305_000);
+
+  // Reload from disk preserves checkAfterAt; corrupted checkAfterAt fails load.
+  const reopened = createAgendaStore({ persistence: createFileAgendaPersistence({ filePath }), clock: () => now });
+  assert.equal((await reopened.get("ag_1"))?.checkAfterAt, base + 305_000);
+
+  // Batch add + update (snooze and clear via 0).
+  now = base + 400_000;
+  const batchRes = await call({
+    operation: "batch",
+    ops: [
+      { op: "update", id: "ag_1", checkAfterSeconds: 0 },
+      { op: "add", text: "Check smelter output", horizon: "soon", checkAfterSeconds: 90 },
+    ],
+  });
+  assert.equal(batchRes.status, "completed", batchRes.content);
+  assert.equal((await store.get("ag_1"))?.checkAfterAt, undefined);
+  assert.equal((await store.get("ag_3"))?.checkAfterAt, base + 490_000);
+
+  // Standalone update sets reminder, and activating/closing clears it.
+  const setRes = await call({ operation: "update", id: "ag_2", checkAfterSeconds: 120 });
+  assert.equal(setRes.status, "completed", setRes.content);
+  assert.equal((await store.get("ag_2"))?.checkAfterAt, base + 520_000);
+  await store.activateForWorkspace("ag_2", "ws_smelt");
+  assert.equal((await store.get("ag_2"))?.checkAfterAt, undefined);
+  await store.setStatus("ag_3", "done");
+  assert.equal((await store.get("ag_3"))?.checkAfterAt, undefined);
+
+  // Invalid checkAfterSeconds inputs.
+  for (const args of [
+    { operation: "add", text: "Zero delay on add", checkAfterSeconds: 0 },
+    { operation: "add", text: "Negative delay", checkAfterSeconds: -10 },
+    { operation: "add", text: "Float delay", checkAfterSeconds: 12.5 },
+    { operation: "add", text: "Over max delay", checkAfterSeconds: 86_401 },
+    { operation: "update", id: "ag_1", checkAfterSeconds: -1 },
+    { operation: "update", id: "ag_1", checkAfterSeconds: 86_401 },
+    { operation: "batch", ops: [{ op: "add", text: "Bad batch add", checkAfterSeconds: 0 }] },
+  ]) {
+    const res = await call(args);
+    assert.equal(res.metadata?.errorCode, "invalid_request", JSON.stringify(args));
+  }
+
+  // Corrupted persisted checkAfterAt is rejected.
+  const raw = JSON.parse(await readFile(filePath, "utf8")) as AgendaRecord;
+  for (const bad of [0, -1, 1.5, "100", null]) {
+    await writeFile(filePath, JSON.stringify({ ...raw, items: [{ ...raw.items[0], checkAfterAt: bad }] }));
+    await assert.rejects(persistence.load(), /Invalid persisted agenda/, String(bad));
+  }
+});

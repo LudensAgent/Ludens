@@ -532,6 +532,8 @@ export interface CreateSessionRuntimeInput {
   readonly toolPackages?: MindRuntimeToolPackageOptions;
   readonly readAffectState?: () => AffectCognitionState | undefined;
   readonly readObservedExpenditureBaseline?: () => ObservedExpenditureBaseline | undefined;
+  /** Called with scheduled idle-wait delta in ms (positive on schedule, negative on early-replace clamp). */
+  readonly onIdleWaitRecorded?: (deltaMs: number, at: number) => void;
   readonly onExecutionOutcome?: (outcome: {
     skillId: string;
     status: string;
@@ -4026,13 +4028,13 @@ export async function createSessionRuntime(
     manifest: {
       id: "memory-access",
       version: "1.0.0",
-      title: "Long-term memory recording and economic analysis",
+      title: "Long-term memory recording",
       description:
-        "Persist durable cross-session observations, lessons, storage notes, and economic/route cost-yield facts via memory__record, and run explicit economics/environment analysis via cognitive__analyze.",
-      tags: ["memory", "record", "economics", "storage", "lessons", "cognitive"],
-      toolNames: ["memory__record", "memory__retire", "cognitive__analyze"],
+        "Persist durable cross-session observations, lessons, storage notes, and economic/route cost-yield facts via memory__record and memory__retire.",
+      tags: ["memory", "record", "storage", "lessons"],
+      toolNames: ["memory__record", "memory__retire"],
       quickGuide:
-        `memory__record saves cross-session observations and lessons with kind (experience|semantic|procedural), claim (fact|interpretation|summary|hypothesis), optional volatility ('durable' vs 'volatile' for depletable/transient snapshots), and optional supersedes (doc_... handle from Refs: on recalled [memory] entries or resource__query). Verify mechanics via resource__query(source:'knowledge') before claim:'fact'; scope cost/ROI as hypothesis. Use memory__retire(target: 'doc_...', reason) to soft-retire a disproven or stale memory without writing a placeholder. Recall memories with resource__query (provider ${memoryProviderId}; returns short ref and relative age). ${STAGE_LEDGER_GUIDE} workspace.needs distinguishes carried and verified stock from remembered storage (unverified). You may compare round-trip cost, the Gathering burn-rate fact, carry capacity, and wear when sizing a batch. The Exploration drain fact and revisited sectors can inform route reuse. Anchors and promoteToParent can retain observed junctions/frontier endpoints and retire disproven ones (removeAnchorIds, removeFindingIds, removeConstraintIds). For holdings, stock-gap/trade-off comparisons, or location details use cognitive__analyze (operation:'context', moduleIds:['economics'] or ['environment'], inputRefs:[], optional stockTargets/candidates).`,
+        `memory__record saves cross-session observations and lessons with kind (experience|semantic|procedural), claim (fact|interpretation|summary|hypothesis), optional volatility ('durable' vs 'volatile' for depletable/transient snapshots), and optional supersedes (doc_... handle from Refs: on recalled [memory] entries or resource__query). Verify mechanics via resource__query(source:'knowledge') before claim:'fact'; scope cost/ROI as hypothesis. Use memory__retire(target: 'doc_...', reason) to soft-retire a disproven or stale memory without writing a placeholder. Recall memories with resource__query (provider ${memoryProviderId}; returns short ref and relative age). ${STAGE_LEDGER_GUIDE} For explicit stock-gap or candidate trade-off analysis, load cognitive-learning (cognitive__analyze) on demand.`,
       documents: [],
     },
     documents: [],
@@ -4245,11 +4247,14 @@ export async function createSessionRuntime(
                       );
                       const reduced = replacedEntry.seconds - actualSeconds;
                       replacedEntry.seconds = actualSeconds;
-                      if (replacedEntry.inStreak && reduced > 0) {
-                        idleWaitScheduledSeconds = Math.max(
-                          0,
-                          idleWaitScheduledSeconds - reduced
-                        );
+                      if (reduced > 0) {
+                        if (replacedEntry.inStreak) {
+                          idleWaitScheduledSeconds = Math.max(
+                            0,
+                            idleWaitScheduledSeconds - reduced
+                          );
+                        }
+                        input.onIdleWaitRecorded?.(-reduced * 1_000, now);
                       }
                     }
                   }
@@ -4270,6 +4275,7 @@ export async function createSessionRuntime(
                         : now + rounded * 1_000;
                     consecutiveIdleWakeups += 1;
                     idleWaitScheduledSeconds += rounded;
+                    input.onIdleWaitRecorded?.(rounded * 1_000, now);
                     idleWakeupHistory.push({
                       ...(wakeupId === undefined ? {} : { id: wakeupId }),
                       at: now,
@@ -4747,19 +4753,13 @@ export async function createSessionRuntime(
             const windowNote =
               windowSeconds > idleWaitScheduledSeconds ||
               windowCount > consecutiveIdleWakeups
-                ? ` (~${Math.max(1, Math.round(windowSeconds / 60))}m total scheduled wait in the last 15m across ${windowCount} wakeups)`
+                ? ` (~${Math.max(1, Math.round(windowSeconds / 60))}m in last 15m across ${windowCount} wakeups)`
                 : "";
-            const escalatedReviewNote = shouldEscalateIdleWakeup(
-              windowSeconds,
-              windowCount
-            )
-              ? " Review current state, available local resources/actions, or another agenda item before scheduling another idle wait."
-              : "";
             out.push({
               id: "session:idle-wait",
               kind: "observation",
               source: "runtime",
-              summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled ${wakeupNoun} (${durationText} scheduled)${windowNote} with no completed non-read-only skill execution in between. Continuing to wait, choosing bounded non-conflicting work (including via setDetour / focusRef:"detour"), or suspending the stage for another context__agenda item is your choice; background world timers also advance while you act.${escalatedReviewNote}`,
+              summary: `Idle wait fact: ${consecutiveIdleWakeups} consecutive scheduled ${wakeupNoun} (${durationText} scheduled)${windowNote}, 0 mutating actions in between. World timers also advance while you act; use context__agenda(checkAfterSeconds) for non-blocking reminders.`,
               createdAt: now,
             });
           } else if (hasRollingIdleWaitThreshold(windowSeconds, windowCount)) {
@@ -4768,7 +4768,7 @@ export async function createSessionRuntime(
               id: "session:idle-wait",
               kind: "observation",
               source: "runtime",
-              summary: `Idle wait fact: ~${windowMinutes}m total scheduled wait across ${windowCount} wakeups in the last 15m (interleaved actions did not clear the rolling wait total). Continuing to wait, choosing bounded non-conflicting work (including via setDetour / focusRef:"detour"), or suspending the stage for another context__agenda item is your choice; background world timers also advance while you act. Review current state, available local resources/actions, or another agenda item before scheduling another idle wait.`,
+              summary: `Idle wait fact: ~${windowMinutes}m total scheduled wait across ${windowCount} wakeups in the last 15m (interleaved actions did not clear rolling wait). World timers also advance while you act; use context__agenda(checkAfterSeconds) for non-blocking reminders.`,
               createdAt: now,
             });
           }

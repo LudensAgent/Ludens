@@ -4564,3 +4564,124 @@ test("supports metric displayLabel, horizontalBearingLabels, open split headers,
   assert.ok(goalLine.endsWith("..."), goalLine);
   assert.doesNotMatch(goalLine, /riverba\.\.\.|terr\.\.\.|cultiv\.\.\./, goalLine);
 });
+
+test("due agenda reminders surface in volatile focus without mutating cached body, and approach ledger renders idleWaitMs", () => {
+  const base = 1_700_000_000_000;
+  const openAgendas = [
+    {
+      id: "ag_1",
+      text: "Check irrigated wheat plot",
+      kind: "goal" as const,
+      horizon: "later" as const,
+      status: "open" as const,
+      attempts: 0,
+      updatedAt: base,
+      checkAfterAt: base + 15 * 60_000,
+    },
+    {
+      id: "ag_2",
+      text: "Check smelter output",
+      kind: "goal" as const,
+      horizon: "soon" as const,
+      status: "open" as const,
+      attempts: 0,
+      updatedAt: base,
+      checkAfterAt: base + 90_000,
+    },
+  ];
+  const stage = workspaceOf({
+    horizon: "stage",
+    createdAt: base,
+    checklist: [{ id: "c1", text: "Mine iron", status: "active", updatedAt: base }],
+  });
+
+  // Before any reminder is due: cached body shows static check delay, volatile focus has no Due agenda line.
+  const before = renderWorkingContextSplit(stage, undefined, { openAgendas, now: base + 60_000 });
+  assert.ok(before.body?.includes("ag_1 [goal, later, check +15m]: Check irrigated wheat plot"), before.body);
+  assert.ok(before.body?.includes("ag_2 [goal, soon, check +90s]: Check smelter output"), before.body);
+  assert.ok(!before.activeFocus.includes("Due agenda:"), before.activeFocus);
+
+  // After ag_2 is due (and ag_1 not yet): cached body stays byte-identical (KV-cache safe), volatile focus surfaces ag_2 [DUE].
+  const mid = renderWorkingContextSplit(stage, undefined, { openAgendas, now: base + 150_000 });
+  assert.equal(mid.body, before.body, "cached workspace body must not change when reminder becomes due");
+  assert.ok(mid.activeFocus.includes("Due agenda: ag_2 [DUE] Check smelter output (+1m)"), mid.activeFocus);
+  assert.ok(!mid.activeFocus.includes("ag_1 [DUE]"), mid.activeFocus);
+
+  // No-active-workspace view also surfaces due reminders in stateSummary.
+  const noStage = mergeNoActiveWorkspaceFocus({}, undefined, { openAgendas, now: base + 17 * 60_000 });
+  assert.ok(noStage.stateSummary?.includes("Due agenda: ag_2 [DUE] Check smelter output (+15m); ag_1 [DUE] Check irrigated wheat plot (+2m)"), noStage.stateSummary);
+
+  // Approach ledger renders idleWaitMs inline only when >= 60_000ms (both current approach and projectSinceLastMilestone).
+  const parentProject = workspaceOf({ workspaceId: "ws_proj", horizon: "project", goal: "Main quest" });
+  const withIdle = renderWorkingContextSplit(stage, undefined, {
+    parentProject,
+    approachLedgerFact: {
+      projectWorkspaceId: "ws_proj",
+      approachId: "app_1",
+      closedStagesWithoutMilestone: 2,
+      stagesSinceLastRetrospective: 2,
+      totalOnlineMs: 40 * 60_000,
+      reworkAndUpkeepOnlineMs: 10 * 60_000,
+      idleWaitMs: 6 * 60_000,
+      totalMovementOnlineMs: 0,
+      totalKnownCommuteM: 0,
+      detourCount: 0,
+      setbackCount: 0,
+      byGoalKind: {},
+      topLosses: [],
+      projectSinceLastMilestone: {
+        onlineMs: 90 * 60_000,
+        approachSwitches: 1,
+        setbacks: 2,
+        stagesInterruptedBySetback: 1,
+        closedStages: 3,
+        reworkOnlineMs: 20 * 60_000,
+        idleWaitMs: 12 * 60_000,
+      },
+    },
+  });
+  assert.match(withIdle.activeFocus, /~6min idle wait/, withIdle.activeFocus);
+  assert.match(withIdle.activeFocus, /since last milestone:.*~12min idle wait/, withIdle.activeFocus);
+
+  // Sub-minute idleWaitMs is omitted to avoid noise.
+  const subMinuteIdle = renderWorkingContextSplit(stage, undefined, {
+    parentProject,
+    approachLedgerFact: {
+      projectWorkspaceId: "ws_proj",
+      approachId: "app_1",
+      closedStagesWithoutMilestone: 1,
+      stagesSinceLastRetrospective: 1,
+      totalOnlineMs: 10 * 60_000,
+      reworkAndUpkeepOnlineMs: 0,
+      idleWaitMs: 45_000,
+      totalMovementOnlineMs: 0,
+      totalKnownCommuteM: 0,
+      detourCount: 0,
+      setbackCount: 0,
+      byGoalKind: {},
+      topLosses: [],
+    },
+  });
+  assert.doesNotMatch(subMinuteIdle.activeFocus, /idle wait/, subMinuteIdle.activeFocus);
+
+  // Zero closed stages still renders Approach ledger once idleWaitMs >= 60_000ms.
+  const openStageIdle = renderWorkingContextSplit(stage, undefined, {
+    parentProject,
+    approachLedgerFact: {
+      projectWorkspaceId: "ws_proj",
+      approachId: "app_1",
+      closedStagesWithoutMilestone: 0,
+      stagesSinceLastRetrospective: 0,
+      totalOnlineMs: 0,
+      reworkAndUpkeepOnlineMs: 0,
+      idleWaitMs: 180_000,
+      totalMovementOnlineMs: 0,
+      totalKnownCommuteM: 0,
+      detourCount: 0,
+      setbackCount: 0,
+      byGoalKind: {},
+      topLosses: [],
+    },
+  });
+  assert.match(openStageIdle.body + openStageIdle.activeFocus, /0 closed stages in current approach, ~3min idle wait/);
+});

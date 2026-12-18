@@ -3988,13 +3988,12 @@ describe("createSessionRuntime", () => {
         assert.match(planning, /anchors.*(?:route.*junction|junction.*route)/i);
         assert.match(memory, /memory__retire/);
         assert.ok(seenByCall[0]!.includes("memory__retire"), "memory__retire should be visible in preloaded memory-access tools");
-        assert.match(memory, /<runtime_context>.*remembered.*unverified/i);
-        for (const guide of [planning, memory]) {
-          assert.match(guide, /optional goalKind.*exploration.*gathering.*construction.*production.*combat.*general/i);
-          assert.match(guide, /Gathering burn-rate fact/);
-          assert.match(guide, /Exploration drain fact/);
-          assert.match(guide, /promoteToParent/);
-        }
+        assert.match(memory, /load cognitive-learning \(cognitive__analyze\) on demand/);
+        assert.match(planning, /optional goalKind.*exploration.*gathering.*construction.*production.*combat.*general/i);
+        assert.match(planning, /Gathering burn-rate fact/);
+        assert.match(planning, /Exploration drain fact/);
+        assert.match(planning, /promoteToParent/);
+        assert.match(memory, /optional goalKind.*exploration.*gathering.*construction.*production.*combat.*general/i);
         assert.match(blueprint, /^\[spatial-blueprint@[^\]]+\] blueprint__design\b/);
         assert.match(blueprint, /access stairs, ramps, bridges, portal\/anchor landing pads/);
         assert.match(blueprint, /Also fits compact temporary shelters, multi-layer walls\/roofs, and half-built sites.*already-placed cells reconcile as matched.*body-overlap.*support-face visibility.*roof-vantage limits/);
@@ -4018,7 +4017,6 @@ describe("createSessionRuntime", () => {
         for (const preloadedTool of [
           "skill__manage",
           "memory__record",
-          "cognitive__analyze",
           "blueprint__design",
           "blueprint__plan",
         ]) {
@@ -4027,6 +4025,11 @@ describe("createSessionRuntime", () => {
             `call 1 missing preloaded ${preloadedTool} in ${seenByCall[0]?.join(",")}`
           );
         }
+        assert.equal(
+          seenByCall[0]?.includes("cognitive__analyze"),
+          false,
+          "cognitive__analyze should stay on-demand in cognitive-learning"
+        );
         assert.equal(
           seenByCall[0]?.includes("learning__propose"),
           false,
@@ -6548,6 +6551,7 @@ describe("createSessionRuntime", () => {
         clock: () => 1_000,
       });
       let modelCalls = 0;
+      let runAnalyzed = false;
       const toolResults: string[] = [];
       let systemMessages = "";
       let observed = false;
@@ -6563,18 +6567,18 @@ describe("createSessionRuntime", () => {
           models: { fast: "fast-model", deliberate: "deliberate-model" },
           fast: {
             ...DEFAULT_FAST_REASONING_TEMPLATE,
-            maxModelCalls: 3,
+            maxModelCalls: 4,
             context: {
               ...DEFAULT_FAST_REASONING_TEMPLATE.context,
               budget: {
                 ...DEFAULT_FAST_REASONING_TEMPLATE.context.budget,
-                maxInputTokens: 32_000,
+                maxInputTokens: 40_000,
               },
             },
           },
           deliberate: {
             ...DEFAULT_DELIBERATE_REASONING_TEMPLATE,
-            maxModelCalls: 3,
+            maxModelCalls: 4,
           },
         }),
         contextState: {
@@ -6586,12 +6590,29 @@ describe("createSessionRuntime", () => {
           id: "fake",
           async generate(request) {
             modelCalls += 1;
-            if (modelCalls % 2 === 1) {
-              if (modelCalls === 1) {
-                systemMessages = request.messages
-                  .map((m) => m.content ?? "")
-                  .join("\n");
-              }
+            if (modelCalls === 1) {
+              systemMessages = request.messages
+                .map((m) => m.content ?? "")
+                .join("\n");
+            }
+            const hasCognitiveAnalyze = (request.tools ?? []).some(
+              (tool) => tool.name === "cognitive__analyze"
+            );
+            if (!hasCognitiveAnalyze) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: `call-load-cog-${modelCalls}`,
+                    name: "system_tools__load",
+                    arguments: { packageId: "cognitive-learning" },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            if (!runAnalyzed) {
+              runAnalyzed = true;
               return {
                 finishReason: "tool_calls",
                 toolCalls: [
@@ -6608,6 +6629,7 @@ describe("createSessionRuntime", () => {
                 metadata: { providerId: "fake", model: request.model },
               };
             }
+            runAnalyzed = false;
             const lastTool = [...request.messages]
               .reverse()
               .find((m) => m.role === "tool" && typeof m.content === "string");
@@ -6627,7 +6649,7 @@ describe("createSessionRuntime", () => {
         await handle.runtime.run({
           trigger: { type: "user_input", content: "check economics before workspace" },
         });
-        assert.match(systemMessages, /stockTargets\/candidates/);
+        assert.match(systemMessages, /load cognitive-learning \(cognitive__analyze\) on demand/);
         assert.equal(toolResults.length, 1);
         assert.doesNotMatch(toolResults[0]!, /economic-project-need-1/);
         assert.doesNotMatch(toolResults[0]!, /economic\.expenditure\.baseline/);

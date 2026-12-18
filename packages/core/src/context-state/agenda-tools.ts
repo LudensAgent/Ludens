@@ -33,18 +33,24 @@ function parseAgendaBatchOp(value: unknown, limits: AgendaLimits): AgendaBatchOp
   if (!isRecord(value)) throw new WorkingContextError("invalid_request", "agenda batch op must be an object");
   const { op, id } = value;
   assertAgendaFields(value, limits);
-  const { text, kind, horizon, note } = value;
+  const { text, kind, horizon, note, checkAfterSeconds } = value;
   if (op === "add") {
     if (text === undefined) throw new WorkingContextError("invalid_request", "text is required for add op");
-    return { op, text, ...(kind && { kind }), ...(horizon && { horizon }), ...(note && { note }) };
+    return {
+      op, text, ...(kind && { kind }), ...(horizon && { horizon }), ...(note && { note }),
+      ...(checkAfterSeconds !== undefined && { checkAfterSeconds }),
+    };
   }
   if (op === "update" || op === "done" || op === "drop") {
     if (typeof id !== "string" || !id.trim()) throw new WorkingContextError("invalid_request", "id is required");
     if (op === "update") {
-      if (text === undefined && note === undefined && kind === undefined && horizon === undefined) {
+      if (text === undefined && note === undefined && kind === undefined && horizon === undefined && checkAfterSeconds === undefined) {
         throw new WorkingContextError("invalid_request", "update requires a change");
       }
-      return { op, id, ...(text && { text }), ...(kind && { kind }), ...(horizon && { horizon }), ...(note && { note }) };
+      return {
+        op, id, ...(text && { text }), ...(kind && { kind }), ...(horizon && { horizon }), ...(note && { note }),
+        ...(checkAfterSeconds !== undefined && { checkAfterSeconds }),
+      };
     }
     return { op, id, ...(note && { note }) };
   }
@@ -80,11 +86,17 @@ export function createAgendaTools(options: { store: AgendaStore; limits?: Partia
     kind: { type: "string", enum: [...AGENDA_KINDS] },
     horizon: { type: "string", enum: [...AGENDA_HORIZONS] },
     note: { type: "string", minLength: 1, maxLength: limits.maxNoteChars },
+    checkAfterSeconds: {
+      type: "integer",
+      minimum: 0,
+      maximum: limits.maxCheckAfterSeconds,
+      description: `Optional non-blocking reminder delay in seconds (1..${limits.maxCheckAfterSeconds}; 0 on update clears it). Does not pause actions; surfaces as [DUE] once elapsed.`,
+    },
   };
   const name = CONTEXT_STATE_TOOL_NAMES.agenda;
   return [{
     name,
-    description: "Record future stage goals, ideas, and open questions. Observed facts, hazards, and blockers belong in workspace findings or memory. Use add (single text or items), update, done/drop (id or ids), batch (mixed ops), or list.",
+    description: "Record future stage goals, ideas, open questions, or non-blocking timed reminders (checkAfterSeconds; surfaces [DUE] without pausing actions). Observed facts, hazards, and blockers belong in workspace findings or memory. Use add (single text or items), update, done/drop (id or ids), batch (mixed ops), or list.",
     category: "memory", executionMode: "immediate", sideEffect: "session", metadata: { contextState: "agenda" },
     permissions: [], version: "1.0.0", availability: "available",
     parameters: {
@@ -146,8 +158,11 @@ export function createAgendaTools(options: { store: AgendaStore; limits?: Partia
                   : "text is required",
               );
             }
-            const { text, kind, horizon, note } = value;
-            return { text, ...(kind && { kind }), ...(horizon && { horizon }), ...(note && { note }) };
+            const { text, kind, horizon, note, checkAfterSeconds } = value;
+            return {
+              text, ...(kind && { kind }), ...(horizon && { horizon }), ...(note && { note }),
+              ...(checkAfterSeconds !== undefined && { checkAfterSeconds }),
+            };
           });
           return completedToolResult(name, { items: await store.add(items) }, { operation });
         }
@@ -169,10 +184,17 @@ export function createAgendaTools(options: { store: AgendaStore; limits?: Partia
           const items = (await store.list({ status, ...(limit === undefined ? {} : { limit }) })).map(item => {
             const createdAge = formatAgendaRelativeAge(now, item.createdAt);
             const updatedAge = formatAgendaRelativeAge(now, item.updatedAt);
+            const hasReminder = item.checkAfterAt !== undefined;
+            const due = hasReminder ? now >= item.checkAfterAt! : undefined;
+            const checkInSeconds = hasReminder && !due
+              ? Math.ceil((item.checkAfterAt! - now) / 1_000)
+              : undefined;
             return {
               ...item,
               ...(createdAge === undefined ? {} : { createdAge }),
               ...(updatedAge === undefined ? {} : { updatedAge }),
+              ...(due === undefined ? {} : { due }),
+              ...(checkInSeconds === undefined ? {} : { checkInSeconds }),
             };
           });
           return completedToolResult(name, { items }, { operation });
@@ -194,9 +216,12 @@ export function createAgendaTools(options: { store: AgendaStore; limits?: Partia
         }
         if (typeof id !== "string" || !id.trim()) throw new WorkingContextError("invalid_request", "id is required");
         assertAgendaFields(args, limits);
-        const { text, kind, horizon, note } = args;
+        const { text, kind, horizon, note, checkAfterSeconds } = args;
         if (operation === "update") {
-          const item = await store.update({ id, ...(text && { text }), ...(kind && { kind }), ...(horizon && { horizon }), ...(note && { note }) });
+          const item = await store.update({
+            id, ...(text && { text }), ...(kind && { kind }), ...(horizon && { horizon }), ...(note && { note }),
+            ...(checkAfterSeconds !== undefined && { checkAfterSeconds }),
+          });
           return completedToolResult(name, { item }, { operation });
         }
         if (operation === "done" || operation === "drop") {
