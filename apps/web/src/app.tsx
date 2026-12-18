@@ -67,7 +67,7 @@ import pkg from "../package.json";
 import logoUrl from "./assets/logo.svg";
 import styles from "./app.module.css";
 
-const APP_VERSION = typeof pkg.version === "string" && pkg.version.length > 0 ? pkg.version : "0.1.0";
+const APP_VERSION = typeof pkg.version === "string" && pkg.version.length > 0 ? pkg.version : "0.1.1";
 
 interface NavItem {
   readonly page: View["page"];

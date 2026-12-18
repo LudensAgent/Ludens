@@ -1,6 +1,6 @@
 {
   "name": "@ludensagent/core",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Ludens core: human-like mind, layered memory, learned code skills, body runtime, LLM layer, agent archive, and the two minimal IO interfaces.",
   "repository": {
     "type": "git",
@@ -60,9 +60,9 @@
     "bench:cache": "node bench/cache-replay.ts"
   },
   "dependencies": {
-    "@ludensagent/capabilities": "0.1.0",
-    "@ludensagent/cognitive-resources": "0.1.0",
-    "@ludensagent/execution": "0.1.0"
+    "@ludensagent/capabilities": "0.1.1",
+    "@ludensagent/cognitive-resources": "0.1.1",
+    "@ludensagent/execution": "0.1.1"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",

@@ -1,6 +1,6 @@
 {
   "name": "@ludensagent/composition",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Application composition for Ludens: adapter host/lease, shared deployment stores, and per-Session runtime assembly.",
   "license": "Apache-2.0",
   "repository": {
@@ -66,13 +66,13 @@
     "test": "node --test \"test/**/*.test.ts\""
   },
   "dependencies": {
-    "@ludensagent/capabilities": "0.1.0",
-    "@ludensagent/cognitive-resources": "0.1.0",
-    "@ludensagent/core": "0.1.0",
-    "@ludensagent/execution": "0.1.0"
+    "@ludensagent/capabilities": "0.1.1",
+    "@ludensagent/cognitive-resources": "0.1.1",
+    "@ludensagent/core": "0.1.1",
+    "@ludensagent/execution": "0.1.1"
   },
   "devDependencies": {
-    "@ludensagent/gridworld-adapter": "0.1.0",
+    "@ludensagent/gridworld-adapter": "0.1.1",
     "@types/node": "^24.19.2",
     "typescript": "~5.9.2"
   }

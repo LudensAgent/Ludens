@@ -819,7 +819,7 @@ export function createSessionBackupManager(
   options: SessionBackupManagerOptions
 ): SessionBackupManager {
   const clock = options.clock ?? Date.now;
-  const ludensVersion = options.ludensVersion ?? "0.1.0";
+  const ludensVersion = options.ludensVersion ?? "0.1.1";
   const memoryBackend = options.memoryBackend ?? (() => "sqlite");
   const maintenanceLocks = new Set<string>();
 

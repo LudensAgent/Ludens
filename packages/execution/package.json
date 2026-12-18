@@ -1,6 +1,6 @@
 {
   "name": "@ludensagent/execution",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Game-agnostic Skill execution runtime (L4) for Ludens.",
   "license": "Apache-2.0",
   "repository": {
@@ -33,7 +33,7 @@
     "test": "node --test \"test/**/*.test.ts\""
   },
   "dependencies": {
-    "@ludensagent/capabilities": "0.1.0"
+    "@ludensagent/capabilities": "0.1.1"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

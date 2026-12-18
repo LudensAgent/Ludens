@@ -14,9 +14,7 @@
   </p>
 
   <p>
-    <!-- Uncomment when the paper is published:
-    <a href="https://arxiv.org/abs/XXXX.XXXXX"><img src="https://img.shields.io/badge/arXiv-XXXX.XXXXX-b31b1b?style=flat-square" alt="arXiv"></a>
-    -->
+    <a href="https://doi.org/10.2139/ssrn.7799520"><img src="https://img.shields.io/badge/DOI-10.2139%2Fssrn.7799520-b31b1b?style=flat-square" alt="DOI: 10.2139/ssrn.7799520"></a>
     <a href="https://ludensagent.com"><img src="https://img.shields.io/badge/website-ludensagent.com-427be9?style=flat-square" alt="Website"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2563eb?style=flat-square" alt="License: Apache-2.0"></a>
     <img src="https://img.shields.io/badge/node-%3E%3D24-339933?style=flat-square" alt="Node.js 24+">
@@ -90,7 +88,7 @@ npm start
 
 On first interactive launch, Ludens prompts once for a data directory (default `~/.ludens`, decoupled from the install folder) and remembers your choice; override anytime with `--data <dir>` or `LUDENS_DATA_DIR`.
 
-> `@ludensagent/web` depends on the published `@ludensagent/minecraft-3d-memory@0.11.8` package for offline Voxel Atlas pathfinding preview. To connect a live Minecraft Java 1.20.1 server, install `@ludensagent/minecraft-adapter` via the built-in Setup Wizard or [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts).
+> `@ludensagent/web` depends on the published `@ludensagent/minecraft-3d-memory@0.12.5` package for offline Voxel Atlas pathfinding preview. To connect a live Minecraft Java 1.20.1 server, install `@ludensagent/minecraft-adapter` via the built-in Setup Wizard or [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts).
 
 ## About Ludens
 
@@ -126,41 +124,8 @@ and adapter runtimes are linked statically through an operator-controlled catalo
 
 ## Paper
 
-> [!NOTE]
-> The **Ludens technical report / paper** is currently in preparation. Once released, the arXiv link, PDF, first-page preview and section-to-code index will be linked here.
-
-<!-- Paper card template — uncomment and fill in once the paper is published:
-<table>
-  <tr>
-    <td width="190" valign="top">
-      <a href="https://arxiv.org/abs/XXXX.XXXXX">
-        <img src="assets/images/paper-preview.png" alt="Ludens Paper Preview" width="190" />
-      </a>
-    </td>
-    <td valign="top">
-      <strong>Ludens: Full Paper Title</strong><br />
-      <sub>Author 1, Author 2, ...</sub><br /><br />
-      Concise 2–3 sentence abstract summarizing the motivation, architecture and key empirical findings.<br /><br />
-      <a href="https://arxiv.org/abs/XXXX.XXXXX">arXiv</a> ·
-      <a href="https://arxiv.org/pdf/XXXX.XXXXX.pdf">PDF</a> ·
-      <a href="https://ludensagent.com">Project Page</a> ·
-      <a href="#citation">BibTeX</a>
-    </td>
-  </tr>
-</table>
-
-<details>
-  <summary>Paper-to-Code map</summary>
-
-| Paper Section | Concept | Implementation |
-|---|---|---|
-| §3.1 | Autonomy Boundary & Skill Contracts | [`packages/capabilities`](packages/capabilities) |
-| §3.2 | Cache-Ordered Context Engine & Dual-Speed Reasoning | [`packages/core`](packages/core) |
-| §3.3 | Admitted Execution, Budgets & Effect Ledger | [`packages/execution`](packages/execution) |
-| §3.4 | Memory, Knowledge & Spatial Cognition | [`packages/cognitive-resources`](packages/cognitive-resources) |
-
-</details>
--->
+**Ludens: A Game-Agnostic, Autonomy-Preserving Runtime for Long-Horizon Real-Time LLM Agents**  
+Chenxi Xiong (2026) — [DOI: `10.2139/ssrn.7799520`](https://doi.org/10.2139/ssrn.7799520) · [SSRN](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7799520) · [Project Page](https://ludensagent.com) · [BibTeX](#citation)
 
 ## Features
 
@@ -338,14 +303,16 @@ Automated suites and scripted examples verify contracts, state transitions, perm
 
 ## Citation
 
-If you use Ludens in your research or engineering work, please cite this repository (or use GitHub's **Cite this repository** button via [`CITATION.cff`](CITATION.cff)):
+If you use Ludens in your research or engineering work, please cite our paper (or use GitHub's **Cite this repository** button via [`CITATION.cff`](CITATION.cff)):
 
 ```bibtex
-@software{ludens2026,
-  title  = {Ludens: A Game-Agnostic Autonomous Game Agent Framework},
-  author = {{Ludens Agent Contributors}},
-  year   = {2026},
-  url    = {https://github.com/LudensAgent/Ludens}
+@misc{xiong2026ludens,
+  title        = {Ludens: A Game-Agnostic, Autonomy-Preserving Runtime for Long-Horizon Real-Time LLM Agents},
+  author       = {Xiong, Chenxi},
+  year         = {2026},
+  howpublished = {SSRN},
+  doi          = {10.2139/ssrn.7799520},
+  url          = {https://doi.org/10.2139/ssrn.7799520}
 }
 ```
 

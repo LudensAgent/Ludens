@@ -1,8 +1,12 @@
 cff-version: 1.2.0
 title: "Ludens: A Game-Agnostic Autonomous Game Agent Framework"
-message: "If you use Ludens in your research or engineering work, please cite this repository."
+version: "0.1.1"
+message: "If you use Ludens in your research or engineering work, please cite our paper or this repository."
 type: software
 authors:
+  - family-names: "Xiong"
+    given-names: "Chenxi"
+    orcid: "https://orcid.org/0000-0002-5094-7468"
   - name: "Ludens Agent Contributors"
 repository-code: "https://github.com/LudensAgent/Ludens"
 url: "https://ludensagent.com"
@@ -13,3 +17,15 @@ keywords:
   - cognitive-architecture
   - llm-agent
   - typescript
+preferred-citation:
+  type: article
+  title: "Ludens: A Game-Agnostic, Autonomy-Preserving Runtime for Long-Horizon Real-Time LLM Agents"
+  authors:
+    - family-names: "Xiong"
+      given-names: "Chenxi"
+      orcid: "https://orcid.org/0000-0002-5094-7468"
+  year: 2026
+  doi: "10.2139/ssrn.7799520"
+  url: "https://doi.org/10.2139/ssrn.7799520"
+  publisher:
+    name: "SSRN"

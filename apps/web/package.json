@@ -1,6 +1,6 @@
 {
   "name": "@ludensagent/web",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -37,14 +37,14 @@
     "./styles/*": "./src/styles/*"
   },
   "dependencies": {
-    "@ludensagent/minecraft-3d-memory": "0.11.8",
+    "@ludensagent/minecraft-3d-memory": "0.12.5",
     "@sqlite.org/sqlite-wasm": "^3.54.1-build1",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "three": "^0.187.0"
   },
   "devDependencies": {
-    "@ludensagent/control-plane": "0.1.0",
+    "@ludensagent/control-plane": "0.1.1",
     "@types/react": "18.3.28",
     "@types/react-dom": "18.3.7",
     "@types/three": "^0.187.0",

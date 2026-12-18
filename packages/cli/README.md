@@ -22,7 +22,7 @@ npx @ludensagent/ludens
 On first interactive launch, `ludens` prompts once for a data storage directory (default `~/.ludens`) and saves your preference to `~/.ludens/launcher.json`. Override anytime with `--data <dir>` or `LUDENS_DATA_DIR`.
 
 Your browser will open `http://127.0.0.1:7777/` into the 4-step **Visual Setup Wizard** where you can:
-1. Install **Minecraft Java 1.20.1** (`@ludensagent/minecraft-adapter` + `@ludensagent/minecraft-3d-memory@0.11.8`) or enable the built-in **Gridworld** demo sandbox.
+1. Install **Minecraft Java 1.20.1** (`@ludensagent/minecraft-adapter`, with automatic version-isolated companion dependencies such as `@ludensagent/minecraft-3d-memory`) or enable the built-in **Gridworld** demo sandbox.
 2. Configure an LLM provider (**DeepSeek**, **OpenAI**, **OpenRouter**, **SiliconFlow**, **Ollama**, or any OpenAI-compatible endpoint).
 3. Select the memory backend (**Local SQLite** out of the box or optional **Hindsight**).
 4. Create your first autonomous Agent profile and start playing.
@@ -36,7 +36,8 @@ ludens setup --no-open --no-prompt             # Non-interactive launch
 ludens --help                                  # Full subcommand usage (setup/serve/supervise/daemon)
 ```
 
-## Source Repository & License
+## Paper, Source Repository & License
 
+- Paper: [Ludens: A Game-Agnostic, Autonomy-Preserving Runtime for Long-Horizon Real-Time LLM Agents](https://doi.org/10.2139/ssrn.7799520) (DOI: `10.2139/ssrn.7799520`)
 - Repository: <https://github.com/LudensAgent/Ludens>
 - License: **Apache License 2.0** (see `LICENSE` and `NOTICE`)

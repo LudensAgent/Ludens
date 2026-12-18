@@ -14,9 +14,7 @@
   </p>
 
   <p>
-    <!-- 论文发布后取消注释并替换为正式链接：
-    <a href="https://arxiv.org/abs/XXXX.XXXXX"><img src="https://img.shields.io/badge/arXiv-XXXX.XXXXX-b31b1b?style=flat-square" alt="arXiv"></a>
-    -->
+    <a href="https://doi.org/10.2139/ssrn.7799520"><img src="https://img.shields.io/badge/DOI-10.2139%2Fssrn.7799520-b31b1b?style=flat-square" alt="DOI: 10.2139/ssrn.7799520"></a>
     <a href="https://ludensagent.com"><img src="https://img.shields.io/badge/website-ludensagent.com-427be9?style=flat-square" alt="官网"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2563eb?style=flat-square" alt="Apache-2.0 协议"></a>
     <img src="https://img.shields.io/badge/node-%3E%3D24-339933?style=flat-square" alt="Node.js 24+">
@@ -90,7 +88,7 @@ npm start
 
 首次交互式启动时会提示确认一次数据存储目录（默认 `~/.ludens`，与安装目录解耦）并自动记住选择；后续可随时通过 `--data <目录>` 或环境变量 `LUDENS_DATA_DIR` 覆盖。
 
-> `@ludensagent/web` 依赖公开包 `@ludensagent/minecraft-3d-memory@0.11.8` 以提供 Voxel Atlas 离线寻路预览。如需接入真实的 Minecraft Java 1.20.1 服务器，可通过内置安装向导或 [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts) 安装 `@ludensagent/minecraft-adapter`。
+> `@ludensagent/web` 依赖公开包 `@ludensagent/minecraft-3d-memory@0.12.5` 以提供 Voxel Atlas 离线寻路预览。如需接入真实的 Minecraft Java 1.20.1 服务器，可通过内置安装向导或 [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts) 安装 `@ludensagent/minecraft-adapter`。
 
 ## 关于 Ludens
 
@@ -123,41 +121,8 @@ Ludens 是面向自主游戏 Agent 的通用框架，采用 TypeScript Monorepo 
 
 ## 论文
 
-> [!NOTE]
-> **Ludens 技术报告与论文** 正在整理发布中。上线后将在此补充 arXiv 链接、PDF 入口、首页预览卡片与论文章节—代码对照表。
-
-<!-- 论文发布后取消注释并填入正式信息：
-<table>
-  <tr>
-    <td width="190" valign="top">
-      <a href="https://arxiv.org/abs/XXXX.XXXXX">
-        <img src="assets/images/paper-preview.png" alt="Ludens 论文首页预览" width="190" />
-      </a>
-    </td>
-    <td valign="top">
-      <strong>Ludens: 论文完整标题</strong><br />
-      <sub>作者列表</sub><br /><br />
-      用 2–3 句话凝练概括研究动机、核心架构与关键实验结论。<br /><br />
-      <a href="https://arxiv.org/abs/XXXX.XXXXX">arXiv</a> ·
-      <a href="https://arxiv.org/pdf/XXXX.XXXXX.pdf">PDF</a> ·
-      <a href="https://ludensagent.com">项目主页</a> ·
-      <a href="#引用">BibTeX</a>
-    </td>
-  </tr>
-</table>
-
-<details>
-  <summary>论文章节与代码实现对照表</summary>
-
-| 论文章节 | 核心概念 | 代码位置 |
-|---|---|---|
-| §3.1 | 自主权边界与技能契约 | [`packages/capabilities`](packages/capabilities) |
-| §3.2 | 缓存稳定上下文引擎与双速推理 | [`packages/core`](packages/core) |
-| §3.3 | 准入式技能执行、预算与副作用台账 | [`packages/execution`](packages/execution) |
-| §3.4 | 记忆、知识库与空间认知 | [`packages/cognitive-resources`](packages/cognitive-resources) |
-
-</details>
--->
+**Ludens: A Game-Agnostic, Autonomy-Preserving Runtime for Long-Horizon Real-Time LLM Agents**  
+Chenxi Xiong (2026) — [DOI: `10.2139/ssrn.7799520`](https://doi.org/10.2139/ssrn.7799520) · [SSRN](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7799520) · [项目主页](https://ludensagent.com) · [BibTeX](#引用)
 
 ## 核心特性
 
@@ -334,14 +299,16 @@ npm run bench:cache --workspace @ludensagent/core
 
 ## 引用
 
-如果你的研究或工程项目使用了 Ludens，欢迎引用本仓库（也可通过仓库右侧由 [`CITATION.cff`](CITATION.cff) 生成的 **Cite this repository** 按钮一键复制）：
+如果你的研究或工程项目使用了 Ludens，欢迎引用我们的论文（也可通过仓库右侧由 [`CITATION.cff`](CITATION.cff) 生成的 **Cite this repository** 按钮一键复制）：
 
 ```bibtex
-@software{ludens2026,
-  title  = {Ludens: A Game-Agnostic Autonomous Game Agent Framework},
-  author = {{Ludens Agent Contributors}},
-  year   = {2026},
-  url    = {https://github.com/LudensAgent/Ludens}
+@misc{xiong2026ludens,
+  title        = {Ludens: A Game-Agnostic, Autonomy-Preserving Runtime for Long-Horizon Real-Time LLM Agents},
+  author       = {Xiong, Chenxi},
+  year         = {2026},
+  howpublished = {SSRN},
+  doi          = {10.2139/ssrn.7799520},
+  url          = {https://doi.org/10.2139/ssrn.7799520}
 }
 ```
 

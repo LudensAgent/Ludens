@@ -1,6 +1,6 @@
 {
   "name": "@ludensagent/ludens",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Game-agnostic autonomous game Agent framework — CLI launcher, local Control Plane, and Web Console.",
   "license": "Apache-2.0",
   "type": "module",
