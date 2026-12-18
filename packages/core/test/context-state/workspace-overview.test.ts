@@ -245,6 +245,25 @@ test("an open stage shows its terminal checklist and observed supply shortfalls 
   assert.match(renderWorkingContextOverview(exact, undefined, parts), /Reported carried shortfalls: lab:part-a short 3/);
   const ambiguous = workspaceOf({ needs: [{ resource: "lab:Part A", quantity: 4 }] });
   assert.match(renderWorkingContextOverview(ambiguous, undefined, parts), /carried quantity unknown/i);
+
+  for (const [label, resource, counts, expected, expectNoShortfalls] of [
+    ["qualified need matches unique bare inventory key", "supply:crystal", new Map([["crystal", 8]]), /Declared needs \(reported vs budget\): supply:crystal 8\/10 \[short 2\]/, false],
+    ["qualified need met by bare inventory key clears shortfall", "supply:crystal", new Map([["crystal", 10]]), /Declared needs \(reported vs budget\): supply:crystal 10\/10 \[met\]/, true],
+    ["qualified need does not cross-match foreign namespace", "supply:crystal", new Map([["other:crystal", 8]]), /Declared needs \(reported vs budget\): supply:crystal 0\/10 \[short 10\]/, false],
+    ["qualified need with foreign namespace and bare key stays unknown", "supply:crystal", new Map([["other:crystal", 5], ["crystal", 8]]), /carried quantity unknown/i, false],
+    ["qualified need with ambiguous normalized bare keys stays unknown", "lab:Part A", new Map([["part-a", 1], ["part_a", 3]]), /carried quantity unknown/i, false],
+    ["qualified need with empty local segment reports zero", "supply:", new Map([["crystal", 8]]), /Declared needs \(reported vs budget\): supply: 0\/10 \[short 10\]/, false],
+  ] as const) {
+    const overview = renderWorkingContextOverview(
+      workspaceOf({ needs: [{ resource, quantity: 10 }] }),
+      undefined,
+      { reportedAssetCounts: counts }
+    );
+    assert.match(overview, expected, label);
+    if (expectNoShortfalls) {
+      assert.doesNotMatch(overview, /shortfalls/i, label);
+    }
+  }
 });
 
 test("bounds retained findings, summary, checklist evidence, and uncertainties while keeping details readable", () => {
