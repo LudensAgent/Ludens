@@ -126,6 +126,45 @@
 .check { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
 .meta { font-size: 12.5px; }
 
+.versionCapsule {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: border-color var(--motion-fast), color var(--motion-fast), background-color var(--motion-fast);
+}
+
+.versionCapsule:hover {
+  border-color: var(--line-strong);
+  color: var(--ink);
+  background: var(--fill-hover);
+}
+
+.historicalVersionDetails {
+  margin-top: 6px;
+  font-size: 12.5px;
+}
+
+.historicalVersionDetails summary {
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.historicalVersionDetails summary:hover {
+  color: var(--ink);
+}
+
+.historicalVersionDetails select {
+  margin-top: 6px;
+}
+
 /* Session Tabs */
 .tabs {
   border-bottom: 1px solid var(--line);

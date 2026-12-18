@@ -47,6 +47,14 @@ const CODE_MESSAGES: Readonly<Record<string, MessageKey>> = {
   blueprint_not_found: "error.blueprint_not_found",
   voxel_map_capacity: "error.voxel_map_capacity",
   voxel_map_unsupported: "error.voxel_map_unsupported",
+  session_running: "error.session_running",
+  maintenance_in_progress: "error.maintenance_in_progress",
+  shared_memory_in_use: "error.shared_memory_in_use",
+  downgrade_requires_rollback: "error.downgrade_requires_rollback",
+  adapter_version_missing: "error.adapter_version_missing",
+  adapter_version_not_enabled: "error.adapter_version_not_enabled",
+  host_incompatible: "error.host_incompatible",
+  integrity_failed: "error.integrity_failed",
   internal_error: "error.internal_error",
 };
 

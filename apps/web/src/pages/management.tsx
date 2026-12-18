@@ -7,12 +7,20 @@ import type {
   PackageDetailView,
   PackageLifecycleEventView,
   PlanOutcomeView,
+  PluginUpdateInfoView,
   ProviderCheckResultWire,
   ProviderDraftWireView,
   ProviderWireView,
   ReasoningTemplateView,
 } from "@ludensagent/control-plane/api-types";
 import { isApiError } from "@ludensagent/web/api/client";
+import {
+  fetchPluginUpdates,
+  fetchSetupOperation,
+  ignorePluginUpdate,
+  startSetupPluginInstall,
+  type SetupOperationView,
+} from "@ludensagent/web/api/setup";
 import { useResource } from "@ludensagent/web/api/use-resource";
 import { useConsole } from "@ludensagent/web/console-context";
 import { formatIsoTime } from "@ludensagent/web/format";
@@ -96,9 +104,15 @@ function LifecycleResult({
   );
 }
 
-export function AdaptersPage({ packageId }: { packageId?: string }) {
+export function AdaptersPage({
+  packageId,
+  packageVersion,
+}: {
+  packageId?: string;
+  packageVersion?: string;
+}) {
   useLocale();
-  const { api, stream } = useConsole();
+  const { api, auth, stream } = useConsole();
   const toast = useToast();
   const snapshot = useStreamSnapshot(stream);
   const [dialog, setDialog] = useState<AdapterDialog | null>(null);
@@ -108,9 +122,29 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
     readonly operationId: string;
     readonly kind: string;
     readonly packageId: string;
+    readonly packageVersion?: string;
+  } | null>(null);
+  const [updates, setUpdates] = useState<readonly PluginUpdateInfoView[]>([]);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [customVersionByPlugin, setCustomVersionByPlugin] = useState<
+    Readonly<Record<string, string>>
+  >({});
+  const [installingUpdate, setInstallingUpdate] = useState<{
+    readonly pluginId: string;
+    readonly packageId: string;
+    readonly title: string;
+    readonly targetVersion: string;
+    readonly operation: SetupOperationView;
+  } | null>(null);
+  const [justInstalledGuide, setJustInstalledGuide] = useState<{
+    readonly packageId: string;
+    readonly title: string;
+    readonly version: string;
   } | null>(null);
   const lifecycle = useAction();
   const planning = useAction();
+  const defaultAction = useAction();
+  const updateAction = useAction();
   const writeKey = useRef<{ readonly scope: string; readonly key: string } | undefined>(undefined);
 
   const catalog = useResource(
@@ -128,7 +162,88 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
     health.reload();
   });
 
+  const loadUpdates = async (force = false, signal?: AbortSignal) => {
+    setCheckingUpdates(true);
+    try {
+      const next = await fetchPluginUpdates(auth.getToken(), { force, signal });
+      if (!signal?.aborted) {
+        setUpdates(next);
+      }
+    } finally {
+      if (!signal?.aborted) {
+        setCheckingUpdates(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadUpdates(false, controller.signal);
+    return () => controller.abort();
+  }, [auth]);
+
+  // Poll an in-flight plugin update installation from npm/registry until finished.
+  useEffect(() => {
+    if (installingUpdate === null || installingUpdate.operation.status !== "running") {
+      return;
+    }
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const opId = installingUpdate.operation.operationId;
+    const poll = async () => {
+      try {
+        const nextOp = await fetchSetupOperation(
+          auth.getToken(),
+          opId,
+          controller.signal
+        );
+        if (controller.signal.aborted) return;
+        setInstallingUpdate((current) =>
+          current === null ? null : { ...current, operation: nextOp }
+        );
+        if (nextOp.status === "running") {
+          timer = setTimeout(() => void poll(), 1_000);
+          return;
+        }
+        if (nextOp.status === "completed") {
+          setJustInstalledGuide({
+            packageId: installingUpdate.packageId,
+            title: installingUpdate.title,
+            version: installingUpdate.targetVersion,
+          });
+          toast.push(
+            tr(
+              `已安装 ${installingUpdate.title} v${installingUpdate.targetVersion}（旧版保留）`,
+              `Installed ${installingUpdate.title} v${installingUpdate.targetVersion} (previous versions kept)`
+            ),
+            "positive"
+          );
+          catalog.reload();
+          sessions.reload();
+          void loadUpdates(false);
+          window.dispatchEvent(new Event("ludens:plugin-updates-changed"));
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          timer = setTimeout(() => void poll(), 2_000);
+        }
+      }
+    };
+    timer = setTimeout(() => void poll(), 800);
+    return () => {
+      controller.abort();
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [installingUpdate?.operation.operationId, installingUpdate?.operation.status, auth]);
+
   const entries = catalog.data?.items ?? [];
+  const versionCountsByPackage = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const entry of entries) {
+      map.set(entry.packageId, (map.get(entry.packageId) ?? 0) + 1);
+    }
+    return map;
+  }, [entries]);
   const filteredEntries = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (q.length === 0) return entries;
@@ -136,31 +251,65 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
       (entry) =>
         entry.gameId.toLowerCase().includes(q) ||
         entry.packageId.toLowerCase().includes(q) ||
+        entry.packageVersion.toLowerCase().includes(q) ||
         entry.adapterId.toLowerCase().includes(q) ||
         entry.state.toLowerCase().includes(q)
     );
   }, [entries, query]);
-  const selectedId = packageId ?? entries[0]?.packageId;
-  const selectedEntry = entries.find((entry) => entry.packageId === selectedId);
+  const selectedEntry = useMemo(() => {
+    if (packageId === undefined) {
+      return entries[0];
+    }
+    if (packageVersion !== undefined) {
+      const exact = entries.find(
+        (entry) =>
+          entry.packageId === packageId && entry.packageVersion === packageVersion
+      );
+      if (exact !== undefined) return exact;
+    }
+    const matching = entries.filter((entry) => entry.packageId === packageId);
+    return (
+      matching.find((entry) => entry.isDefault === true) ??
+      matching[0]
+    );
+  }, [entries, packageId, packageVersion]);
+  const selectedId = selectedEntry?.packageId ?? packageId;
+  const selectedVersion = selectedEntry?.packageVersion;
+  const hasMultipleVersions =
+    selectedId !== undefined && (versionCountsByPackage.get(selectedId) ?? 0) > 1;
+  const versionParam = hasMultipleVersions ? selectedVersion : undefined;
+  const selectedSlotIdentity =
+    selectedId === undefined
+      ? undefined
+      : selectedVersion === undefined
+        ? selectedId
+        : `${selectedId}@${selectedVersion}`;
+
   const detail = useResource(
     (signal) =>
       selectedId === undefined
         ? Promise.resolve(null)
-        : api.getAdapter(selectedId, { signal }),
-    [selectedId]
+        : api.getAdapter(selectedId, {
+            signal,
+            ...(versionParam === undefined ? {} : { version: versionParam }),
+          }),
+    [selectedId, versionParam]
   );
   useGapReload(stream, detail.reload);
-  const selectedIdRef = useRef(selectedId);
+  const selectedSlotRef = useRef(selectedSlotIdentity);
   useEffect(() => {
-    selectedIdRef.current = selectedId;
-  }, [selectedId]);
+    selectedSlotRef.current = selectedSlotIdentity;
+  }, [selectedSlotIdentity]);
 
   // `useResource` keeps the previous payload while a new dependency loads;
-  // only accept a detail view that belongs to the currently selected package.
+  // only accept a detail view that belongs to the currently selected package slot.
   const detailView: PackageDetailView | null =
     detail.data !== undefined &&
     detail.data !== null &&
-    detail.data.packageId === selectedId
+    detail.data.packageId === selectedId &&
+    (versionParam === undefined ||
+      detail.data.catalog?.packageVersion === versionParam ||
+      detail.data.record?.packageVersion === versionParam)
       ? detail.data
       : null;
   const persistedSteps = detailView === null ? [] : stepRows(detailView);
@@ -245,18 +394,21 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
     setActive(null);
     setPolledEvent(undefined);
     writeKey.current = undefined;
-  }, [selectedId]);
+  }, [selectedSlotIdentity]);
 
   const startLifecycle = async (
     kind: "install" | "enable" | "disable" | "uninstall" | "retry"
   ) => {
     if (selectedId === undefined) return;
     setDialog(null);
-    const scopeKey = `${selectedId}:${kind}`;
+    const scopeKey = `${selectedSlotIdentity ?? selectedId}:${kind}`;
     if (writeKey.current?.scope !== scopeKey) {
       writeKey.current = { scope: scopeKey, key: newWriteKey() };
     }
-    const options = { idempotencyKey: writeKey.current.key };
+    const options = {
+      idempotencyKey: writeKey.current.key,
+      ...(versionParam === undefined ? {} : { version: versionParam }),
+    };
     const task =
       kind === "install"
         ? () => api.installAdapter(selectedId, options)
@@ -270,12 +422,13 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
     const result = await lifecycle.run(task);
     if (result !== undefined) {
       writeKey.current = undefined;
-      if (selectedIdRef.current === selectedId) {
+      if (selectedSlotRef.current === selectedSlotIdentity) {
         setPolledEvent(undefined);
         setActive({
           operationId: result.operationId,
           kind,
           packageId: selectedId,
+          ...(selectedVersion === undefined ? {} : { packageVersion: selectedVersion }),
         });
       }
       toast.push(
@@ -290,36 +443,117 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
 
   const runPlan = async () => {
     if (selectedId === undefined) return;
-    const result = await planning.run(() => api.planAdapter(selectedId));
+    const result = await planning.run(() =>
+      api.planAdapter(selectedId, versionParam === undefined ? undefined : { version: versionParam })
+    );
     if (result !== undefined) {
       setPlan(result.plan);
       setDialog("plan");
     }
   };
 
+  const handleSetDefaultVersion = async () => {
+    if (selectedEntry === undefined) return;
+    const result = await defaultAction.run(() =>
+      api.setDefaultAdapterVersion(
+        selectedEntry.packageId,
+        selectedEntry.packageVersion
+      )
+    );
+    if (result !== undefined) {
+      toast.push(
+        tr(
+          `已将 v${result.defaultVersion} 设为新建 Session 默认版本`,
+          `Set v${result.defaultVersion} as default for new sessions`
+        ),
+        "positive"
+      );
+      catalog.reload();
+      detail.reload();
+    }
+  };
+
+  const handleInstallUpstreamUpdate = async (
+    update: PluginUpdateInfoView,
+    explicitVersion?: string
+  ) => {
+    const targetVersion = explicitVersion?.trim() || update.latestVersion;
+    if (targetVersion === undefined || targetVersion.length === 0) return;
+    const displayTitle =
+      entries.find((e) => e.packageId === update.packageId)?.gameId ??
+      update.pluginId;
+    const op = await updateAction.run(() =>
+      startSetupPluginInstall(auth.getToken(), {
+        pluginId: update.pluginId,
+        source: "npm",
+        version: targetVersion,
+        setAsDefault: explicitVersion === undefined,
+      })
+    );
+    if (op !== undefined) {
+      setInstallingUpdate({
+        pluginId: update.pluginId,
+        packageId: update.packageId,
+        title: displayTitle,
+        targetVersion,
+        operation: op,
+      });
+    }
+  };
+
+  const handleIgnoreUpdate = async (
+    update: PluginUpdateInfoView,
+    version: string | null
+  ) => {
+    const res = await updateAction.run(() =>
+      ignorePluginUpdate(auth.getToken(), update.pluginId, version)
+    );
+    if (res !== undefined) {
+      toast.push(
+        version === null
+          ? tr("已恢复版本更新提示", "Update notice restored")
+          : tr(`已忽略 v${version} 的更新提示`, `Muted update notice for v${version}`),
+        "info"
+      );
+      await loadUpdates(false);
+      window.dispatchEvent(new Event("ludens:plugin-updates-changed"));
+    }
+  };
+
   const state = selectedEntry === undefined ? undefined : adapterState(selectedEntry.state);
   const inUse = selectedId === undefined
     ? []
-    : packageInUse(sessions.data?.items ?? [], selectedId);
+    : packageInUse(sessions.data?.items ?? [], selectedId, selectedVersion);
   const summary = uninstallSummary(detailView);
   const gateState = gate?.state ?? health.data?.gate;
   const gateActiveRuns = gate?.activeRuns ?? health.data?.activeRuns ?? 0;
   const gateBlocked = gateState !== undefined && gateState !== "open";
   const operationRunning = activeEvent?.status === "running";
+  const availableUpdates = updates.filter((u) => u.hasUpdate && u.latestVersion !== undefined);
 
   return (
     <div className="stack view-enter">
       <PageHeader
         title={tr("适配器", "Game Adapters")}
         description={tr(
-          "查看游戏包、知识资产和生命周期。安装不等于授权；授予仍按 Session 配置。",
-          "Manage game adapter packages, knowledge assets, and lifecycle. Permissions are still granted per session."
+          "查看游戏包、多版本共存状态、知识资产与生命周期。安装新版不会覆盖或中断已有 Session。",
+          "Manage game adapter packages, side-by-side versions, knowledge assets, and lifecycle. Installing a new version keeps existing sessions untouched."
         )}
         actions={
-          <button className="button sm" type="button" onClick={() => { catalog.reload(); sessions.reload(); }} disabled={catalog.loading}>
-            <IconRefresh size={14} />
-            <span>{tr("刷新", "Refresh")}</span>
-          </button>
+          <>
+            <button
+              className="button sm"
+              type="button"
+              onClick={() => void loadUpdates(true)}
+              disabled={checkingUpdates}
+            >
+              <span>{checkingUpdates ? tr("检查更新中…", "Checking…") : tr("检查更新", "Check Updates")}</span>
+            </button>
+            <button className="button sm" type="button" onClick={() => { catalog.reload(); sessions.reload(); }} disabled={catalog.loading}>
+              <IconRefresh size={14} />
+              <span>{tr("刷新", "Refresh")}</span>
+            </button>
+          </>
         }
       />
       {(gateBlocked || operationRunning) && (
@@ -335,6 +569,181 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
               )}
         </p>
       )}
+      {justInstalledGuide !== null && (
+        <div className={styles.postInstallBanner} role="status">
+          <div className={styles.updateInfo}>
+            <span className={styles.updateTitle}>
+              {tr(
+                `${justInstalledGuide.title} v${justInstalledGuide.version} 已安装并设为新建默认`,
+                `${justInstalledGuide.title} v${justInstalledGuide.version} installed as default for new sessions`
+              )}
+            </span>
+            <span className={styles.updateSub}>
+              {tr(
+                "原有的旧版本 Session 保持不变，可继续按原版本运行。若想尝试新版，可在总览或 Session 页面点击版本号进入「备份与版本」克隆试跑或先备份再升级。",
+                "Existing sessions stay pinned to their previous version. To try the new version, click a session's version pill to open Backups & Versions and clone or back up before upgrading."
+              )}
+            </span>
+          </div>
+          <div className="toolbar">
+            <a className="button sm" href="#/sessions">
+              {tr("查看 Session", "View Sessions")}
+            </a>
+            <button
+              className="button sm text"
+              type="button"
+              onClick={() => setJustInstalledGuide(null)}
+            >
+              {tr("知道了", "Got it")}
+            </button>
+          </div>
+        </div>
+      )}
+      {(updates.length > 0 || installingUpdate !== null) && (
+        <section
+          className={`panel ${styles.updateCard}`}
+          aria-label={tr("上游版本与指定版本安装", "Upstream & Versioned Install")}
+        >
+          <header className={styles.panelHeader}>
+            <div className={styles.panelTitle}>
+              <h2>
+                {availableUpdates.length > 0
+                  ? tr("上游新版本", "Upstream Releases")
+                  : tr("版本安装", "Versioned Install")}
+              </h2>
+            </div>
+            <span className="muted" style={{ fontSize: "12px" }}>
+              {tr("并存安装 · 保留现有版本", "Side-by-side install · keeps existing versions")}
+            </span>
+          </header>
+          <ErrorNote error={updateAction.error} />
+          {updates.map((update) => {
+            const busyForThis =
+              installingUpdate !== null &&
+              installingUpdate.pluginId === update.pluginId &&
+              installingUpdate.operation.status === "running";
+            const displayTitle =
+              entries.find((e) => e.packageId === update.packageId)?.gameId ??
+              update.pluginId;
+            const customVersion = customVersionByPlugin[update.pluginId] ?? "";
+            return (
+              <div key={update.pluginId} className={styles.updateRow}>
+                <div className={styles.updateInfo}>
+                  <div className={styles.updateTitle}>
+                    <span>{displayTitle}</span>
+                    {update.hasUpdate && update.latestVersion !== undefined && (
+                      <Badge tone="neutral">v{update.latestVersion}</Badge>
+                    )}
+                    {update.isIgnored && (
+                      <Badge tone="neutral">{tr("已忽略提示", "Muted")}</Badge>
+                    )}
+                  </div>
+                  <div className={styles.updateSub}>
+                    {tr(
+                      `本地已装：${update.installedVersions.length > 0 ? update.installedVersions.map((v) => `v${v}`).join("、") : "未安装"} · ${update.npmPackage}`,
+                      `Installed: ${update.installedVersions.length > 0 ? update.installedVersions.map((v) => `v${v}`).join(", ") : "none"} · ${update.npmPackage}`
+                    )}
+                  </div>
+                </div>
+                <div className="toolbar">
+                  {update.hasUpdate && update.latestVersion !== undefined && (
+                    <button
+                      className="button primary sm"
+                      type="button"
+                      disabled={busyForThis || updateAction.busy}
+                      onClick={() => void handleInstallUpstreamUpdate(update)}
+                    >
+                      {busyForThis
+                        ? tr("正在安装…", "Installing…")
+                        : tr(
+                            `安装 v${update.latestVersion}（保留旧版）`,
+                            `Install v${update.latestVersion} (keep old)`
+                          )}
+                    </button>
+                  )}
+                  <input
+                    type="text"
+                    className={styles.versionInput}
+                    aria-label={tr("指定版本号", "Specific version")}
+                    placeholder={tr("版本号，如 0.1.0", "Version, e.g. 0.1.0")}
+                    value={customVersion}
+                    onChange={(event) => {
+                      const val = event.currentTarget.value;
+                      setCustomVersionByPlugin((prev) => ({
+                        ...prev,
+                        [update.pluginId]: val,
+                      }));
+                    }}
+                  />
+                  <button
+                    className="button sm"
+                    type="button"
+                    disabled={
+                      busyForThis ||
+                      updateAction.busy ||
+                      customVersion.trim().length === 0
+                    }
+                    onClick={() =>
+                      void handleInstallUpstreamUpdate(update, customVersion)
+                    }
+                  >
+                    {tr("安装指定版本", "Install Version")}
+                  </button>
+                  {update.hasUpdate && update.latestVersion !== undefined && (
+                    update.isIgnored ? (
+                      <button
+                        className="button sm text"
+                        type="button"
+                        disabled={updateAction.busy}
+                        onClick={() => void handleIgnoreUpdate(update, null)}
+                      >
+                        {tr("取消忽略", "Unmute")}
+                      </button>
+                    ) : (
+                      <button
+                        className="button sm text"
+                        type="button"
+                        disabled={updateAction.busy}
+                        onClick={() =>
+                          void handleIgnoreUpdate(update, update.latestVersion ?? null)
+                        }
+                      >
+                        {tr("忽略此版本", "Mute this version")}
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          {installingUpdate !== null && (
+            <div className="stack-sm">
+              <progress
+                className={styles.progress}
+                value={installingUpdate.operation.progress}
+                max={100}
+                aria-label={tr("新版本安装进度", "New version install progress")}
+              />
+              <span className="muted" role="status">
+                {installingUpdate.operation.status === "running"
+                  ? tr(
+                      `正在安装 ${installingUpdate.title} v${installingUpdate.targetVersion}（${installingUpdate.operation.progress}%）…`,
+                      `Installing ${installingUpdate.title} v${installingUpdate.targetVersion} (${installingUpdate.operation.progress}%)…`
+                    )
+                  : installingUpdate.operation.status === "failed"
+                    ? tr(
+                        `安装失败：${installingUpdate.operation.error ?? "未知错误"}`,
+                        `Install failed: ${installingUpdate.operation.error ?? "Unknown error"}`
+                      )
+                    : tr(
+                        `${installingUpdate.title} v${installingUpdate.targetVersion} 安装完成。`,
+                        `${installingUpdate.title} v${installingUpdate.targetVersion} installed.`
+                      )}
+              </span>
+            </div>
+          )}
+        </section>
+      )}
       {catalog.error !== undefined && <ErrorNote error={catalog.error} />}
       <div className={styles.split}>
         <section className={`panel ${styles.section}`} aria-label={tr("游戏包目录", "Adapter Package Catalog")}>
@@ -349,7 +758,7 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
             <input
               type="search"
               aria-label={tr("筛选游戏包", "Filter adapter packages")}
-              placeholder={tr("搜索游戏 / 包 ID / 状态…", "Search game / package ID / state…")}
+              placeholder={tr("搜索游戏 / 包 ID / 版本 / 状态…", "Search game / package ID / version / state…")}
               value={query}
               onChange={(event) => setQuery(event.currentTarget.value)}
             />
@@ -380,16 +789,34 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
                 <tbody>
                   {filteredEntries.map((item) => {
                     const presentation = adapterState(item.state);
+                    const rowKey = item.slotKey ?? `${item.packageId}@${item.packageVersion}`;
+                    const multi = (versionCountsByPackage.get(item.packageId) ?? 0) > 1;
+                    const rowHref = multi
+                      ? `#/adapters/${encodeURIComponent(item.packageId)}?version=${encodeURIComponent(item.packageVersion)}`
+                      : `#/adapters/${encodeURIComponent(item.packageId)}`;
+                    const isSelected =
+                      selectedEntry?.packageId === item.packageId &&
+                      selectedEntry?.packageVersion === item.packageVersion;
                     return (
-                      <tr key={item.packageId} className={selectedEntry?.packageId === item.packageId ? styles.selectedRow : undefined}>
+                      <tr key={rowKey} className={isSelected ? styles.selectedRow : undefined}>
                         <th scope="row">
-                          <a className={styles.rowLink} href={`#/adapters/${encodeURIComponent(item.packageId)}`} aria-current={selectedEntry?.packageId === item.packageId ? "page" : undefined}>
+                          <a className={styles.rowLink} href={rowHref} aria-current={isSelected ? "page" : undefined}>
                             {item.gameId}
                           </a>
                           <span className={`mono muted ${styles.secondary}`}>{item.packageId} · {item.adapterId}</span>
                         </th>
                         <td>
-                          <span className="mono">{item.packageVersion}</span>
+                          <div className={styles.versionCell}>
+                            <span className="mono">{item.packageVersion}</span>
+                            {multi && item.isDefault === true && (
+                              <Badge tone="neutral">{tr("默认", "Default")}</Badge>
+                            )}
+                          </div>
+                          {(item.boundSessionCount ?? 0) > 0 && (
+                            <span className={`muted ${styles.secondary}`}>
+                              {tr(`${item.boundSessionCount} 个 Session`, `${item.boundSessionCount} session(s)`)}
+                            </span>
+                          )}
                           {item.upgradeAvailable && <div className={styles.secondary}><Badge tone="warning">{tr("有新版本（只读提示）", "Update available (read-only)")}</Badge></div>}
                         </td>
                         <td><Badge dot tone={presentation.tone}>{presentation.label}</Badge></td>
@@ -430,6 +857,9 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
                 <span className="mono muted">{selectedEntry.packageId} / {selectedEntry.packageVersion}</span>
               </div>
               <div className="toolbar">
+                {hasMultipleVersions && selectedEntry.isDefault === true && (
+                  <Badge tone="neutral">{tr("新建默认版本", "Default for new sessions")}</Badge>
+                )}
                 {state !== undefined && <Badge dot tone={state.tone}>{state.label}</Badge>}
                 {operationRunning && <Badge tone="info">{lifecycleOperationLabel(active?.kind)}</Badge>}
               </div>
@@ -444,6 +874,12 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
                   <div><dt>{tr("运行时版本", "Runtime Version")}</dt><dd className="mono">{selectedEntry.runtimeVersion}</dd></div>
                   <div><dt>{tr("游戏 ID", "Game ID")}</dt><dd className="mono">{selectedEntry.gameId}</dd></div>
                   <div><dt>{tr("模块", "Module")}</dt><dd className="mono">{selectedEntry.moduleId}</dd></div>
+                  {selectedEntry.boundSessionCount !== undefined && (
+                    <div><dt>{tr("绑定 Session 数", "Bound Sessions")}</dt><dd>{selectedEntry.boundSessionCount}</dd></div>
+                  )}
+                  {selectedEntry.backupRefCount !== undefined && (
+                    <div><dt>{tr("关联备份数", "Referenced Backups")}</dt><dd>{selectedEntry.backupRefCount}</dd></div>
+                  )}
                   <div className={styles.full}><dt>{tr("模块摘要", "Module Digest")}</dt><dd className="mono">{selectedEntry.moduleDigest}</dd></div>
                   <div className={styles.full}><dt>{tr("Manifest 摘要", "Manifest Digest")}</dt><dd className="mono">{selectedEntry.manifestDigest}</dd></div>
                   <div><dt>{tr("知识域", "Knowledge Domains")}</dt><dd>{detailView.record?.knowledgeDomains.join(" · ") || "—"}</dd></div>
@@ -524,7 +960,19 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
                 </>
               )}
               {selectedEntry.state === "enabled" && (
-                <button className="button" type="button" onClick={() => setDialog("disable")}>{tr("停用…", "Disable…")}</button>
+                <>
+                  {hasMultipleVersions && selectedEntry.isDefault !== true && (
+                    <button
+                      className="button primary"
+                      type="button"
+                      disabled={defaultAction.busy}
+                      onClick={() => void handleSetDefaultVersion()}
+                    >
+                      {tr("设为新建默认", "Set as Default")}
+                    </button>
+                  )}
+                  <button className="button" type="button" onClick={() => setDialog("disable")}>{tr("停用…", "Disable…")}</button>
+                </>
               )}
               {(selectedEntry.state === "install_failed" || selectedEntry.state === "uninstall_failed") && (
                 <button className="button primary" type="button" onClick={() => setDialog("retry")} disabled={lifecycle.busy}>
@@ -547,6 +995,7 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
             {activeEvent !== undefined && <LifecycleResult event={activeEvent} />}
             <ErrorNote error={lifecycle.error} />
             <ErrorNote error={planning.error} />
+            <ErrorNote error={defaultAction.error} />
           </section>
         )}
       </div>
@@ -635,6 +1084,14 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
             <p>{tr("以下 Session 仍引用该包：", "The following sessions still reference this package: ")}{inUse.map((key) => (
               <a key={key} className={styles.rowLink} href={`#/sessions/${encodeURIComponent(key)}`}>{key}</a>
             ))}{tr("。服务端会以 ", ". The server will reject uninstalling with ")}<code>sessions_active</code>{tr(" 拒绝卸载。", ".")}</p>
+          )}
+          {(selectedEntry.backupRefCount ?? 0) > 0 && (
+            <p className="note" role="alert">
+              {tr(
+                `注意：仍有 ${selectedEntry.backupRefCount} 份历史 Session 备份引用 v${selectedEntry.packageVersion}。卸载后这些备份文件不会被删除，但如需回滚到那些备份，必须先重新安装此版本。`,
+                `Note: ${selectedEntry.backupRefCount} historical Session backup(s) still reference v${selectedEntry.packageVersion}. Backup files are kept, but rolling back to them will require reinstalling this version.`
+              )}
+            </p>
           )}
           <p className="note">{tr("卸载要求包已停用，且没有未关闭的 Session 引用它。派生 skill 仍保留，但其依赖可能不可用。", "Uninstalling requires the package to be disabled with no active sessions referencing it. Derived skills are retained, but their dependencies may become unavailable.")}</p>
         </Modal>

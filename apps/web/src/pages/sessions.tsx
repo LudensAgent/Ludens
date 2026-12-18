@@ -77,6 +77,7 @@ import {
   SessionRunDetail,
 } from "@ludensagent/web/pages/session-run-detail";
 import { SessionSettingsModal } from "@ludensagent/web/pages/session-settings-modal";
+import { SessionBackupDrawer } from "@ludensagent/web/pages/session-backup-drawer";
 import { SessionSkillMetricsPanel } from "@ludensagent/web/pages/session-skill-metrics";
 import {
   MODE_LABELS,
@@ -343,6 +344,11 @@ export function SessionsPage() {
                       <td>{profileNames.get(session.profileId) ?? session.profileId}</td>
                       <td>
                         <code>{games.get(session.packageId) ?? session.packageId}</code>
+                        {session.adapterVersion !== undefined && (
+                          <span className="mono muted" style={{ marginLeft: 6, fontSize: "0.78rem" }}>
+                            v{session.adapterVersion}
+                          </span>
+                        )}
                       </td>
                       <td>
                         <code>{session.worldKey}</code>
@@ -423,6 +429,7 @@ export function SessionPage({
     "stop" | "interrupt" | "delete" | null
   >(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [backupDrawerOpen, setBackupDrawerOpen] = useState(false);
   const [skillMetricsReload, setSkillMetricsReload] = useState(0);
   const [runFilter, setRunFilter] = useState<"all" | "running" | "failed">("all");
   const [dockTab, setDockTab] = useState<"world" | "executions">("world");
@@ -474,6 +481,10 @@ export function SessionPage({
   const detail = useResource(
     (signal) => api.getSession(sessionKey, { signal }),
     [sessionKey]
+  );
+  const adaptersRes = useResource(
+    (signal) => api.listAdapters({ limit: 200 }, { signal }),
+    []
   );
   const runsRes = useResource(
     (signal) => api.listRuns(sessionKey, { limit: 50 }, { signal }),
@@ -930,18 +941,28 @@ export function SessionPage({
               <span>{tr("停止", "Stop")}</span>
             </button>
             {detail.data !== undefined && (
-              <button
-                className="button sm"
-                type="button"
-                onClick={() => setSettingsOpen(true)}
-              >
-                <IconSliders size={13} />
-                <span>
-                  {settingsEditable
-                    ? tr("Session 设置", "Session Settings")
-                    : tr("查看配置", "View Config")}
-                </span>
-              </button>
+              <>
+                <button
+                  className="button sm"
+                  type="button"
+                  onClick={() => setBackupDrawerOpen(true)}
+                >
+                  <IconClock size={13} />
+                  <span>{tr("备份与版本", "Backups & Versions")}</span>
+                </button>
+                <button
+                  className="button sm"
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                >
+                  <IconSliders size={13} />
+                  <span>
+                    {settingsEditable
+                      ? tr("Session 设置", "Session Settings")
+                      : tr("查看配置", "View Config")}
+                  </span>
+                </button>
+              </>
             )}
             {developerMode && (
               <>
@@ -989,6 +1010,16 @@ export function SessionPage({
         <Badge tone={phase.tone} dot live={phaseValue === "running"}>
           {phase.label}
         </Badge>
+        {state !== undefined && (
+          <button
+            type="button"
+            className={styles.versionCapsule}
+            title={tr("查看备份与版本信息", "View backups and adapter version")}
+            onClick={() => setBackupDrawerOpen(true)}
+          >
+            v{state.adapterVersion ?? adaptersRes.data?.items.find((a) => a.packageId === state.packageId)?.packageVersion ?? "0.1.0"}
+          </button>
+        )}
         {mode !== undefined && (
           <Badge tone="info">
             <IconBrain size={12} />
@@ -1683,6 +1714,19 @@ export function SessionPage({
           editable={settingsEditable}
           onSaved={refresh}
           onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
+      {/* Session Backup & Version Drawer */}
+      {backupDrawerOpen && state !== undefined && (
+        <SessionBackupDrawer
+          session={state}
+          adapters={adaptersRes.data?.items ?? []}
+          onClose={() => setBackupDrawerOpen(false)}
+          onChanged={() => {
+            refresh();
+            adaptersRes.reload();
+          }}
         />
       )}
 

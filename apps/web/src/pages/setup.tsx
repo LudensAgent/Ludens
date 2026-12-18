@@ -289,7 +289,6 @@ function defaultPluginsFromCatalog(): readonly SetupPluginView[] {
       id: "minecraft",
       packageId: "ludens.minecraft.java",
       npmPackage: "@ludensagent/minecraft-adapter",
-      companionPackage: "@ludensagent/minecraft-3d-memory@0.11.8",
       title: "Minecraft Java 1.20.1",
       subtitle: tr("官方 3D 沙盒适配器", "Official 3D Sandbox Adapter"),
       description: tr(

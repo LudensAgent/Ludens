@@ -117,6 +117,14 @@ const zhMessages = {
   "error.blueprint_not_found": "找不到该空间蓝图，可能已被清理或替换。",
   "error.voxel_map_capacity": "所选区域超过体素加载上限，请缩小选区或调整加载上限。",
   "error.voxel_map_unsupported": "该体素数据库结构不受当前查看器支持。",
+  "error.session_running": "该 Session 当前正在运行，请先停止后再执行此操作。",
+  "error.maintenance_in_progress": "该 Session 正在执行备份、回滚或迁移操作，请稍候完成。",
+  "error.shared_memory_in_use": "该 Session 使用的共享记忆分区正被其他运行中的 Session 占用，请先停止相关 Session 或勾选仅恢复会话数据。",
+  "error.downgrade_requires_rollback": "不支持直接向旧版本降级，请从历史备份执行「回滚」。",
+  "error.adapter_version_missing": "所需的适配器版本未安装在本地，请先在适配器页面重新安装该版本。",
+  "error.adapter_version_not_enabled": "目标适配器版本尚未启用，请先在适配器页面启用后再试。",
+  "error.host_incompatible": "该适配器版本与当前 Ludens 主程序版本不兼容，请先升级 Ludens 或选择兼容的适配器版本。",
+  "error.integrity_failed": "备份完整性校验失败（文件缺失或校验和不匹配），已中止恢复以保护当前数据。",
   "error.internal_error": "控制面内部错误，请查看服务日志。",
 } as const;
 
@@ -227,6 +235,14 @@ const enMessages: Readonly<Record<MessageKey, string>> = {
   "error.blueprint_not_found": "Spatial blueprint not found.",
   "error.voxel_map_capacity": "Selected region exceeds voxel capacity. Narrow the selection.",
   "error.voxel_map_unsupported": "Unsupported voxel database schema for this viewer.",
+  "error.session_running": "This Session is currently running. Stop it first before proceeding.",
+  "error.maintenance_in_progress": "A backup, restore, or migration is already in progress for this Session.",
+  "error.shared_memory_in_use": "The shared memory partition is currently in use by another running Session. Stop it first or restore session-local data only.",
+  "error.downgrade_requires_rollback": "Direct downgrade is not supported. Roll back from a pre-upgrade backup instead.",
+  "error.adapter_version_missing": "The required adapter version is not installed locally. Reinstall it on the Adapters page first.",
+  "error.adapter_version_not_enabled": "The target adapter version is not enabled yet. Enable it on the Adapters page first.",
+  "error.host_incompatible": "This adapter version is incompatible with the current Ludens host version. Update Ludens or pick a compatible adapter version.",
+  "error.integrity_failed": "Backup integrity verification failed (missing file or checksum mismatch). Restore aborted to protect current data.",
   "error.internal_error": "Internal control plane error. Check server logs.",
 };
 

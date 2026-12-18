@@ -6,6 +6,7 @@
  * `available: false`) without affecting existing console views or tests.
  */
 
+import type { PluginUpdateInfoView } from "@ludensagent/control-plane/api-types";
 import { ApiError } from "@ludensagent/web/api/client";
 import { API_PREFIX } from "@ludensagent/web/api/contract";
 import { tr } from "@ludensagent/web/i18n";
@@ -86,6 +87,8 @@ export interface SetupOperationView {
 export interface SetupInstallPluginRequest {
   readonly pluginId: string;
   readonly source: "npm" | "local" | "builtin";
+  readonly version?: string;
+  readonly setAsDefault?: boolean;
   readonly localPath?: string;
   readonly npmRegistry?: string;
 }
@@ -273,5 +276,46 @@ export function resetSetupMock(token: string | null): Promise<SetupStatusView> {
   return setupFetch<SetupStatusView>("POST", "/setup/mock/reset", {
     token,
     body: {},
+  });
+}
+
+export async function fetchPluginUpdates(
+  token: string | null,
+  options?: {
+    readonly force?: boolean;
+    readonly npmRegistry?: string;
+    readonly signal?: AbortSignal;
+  }
+): Promise<readonly PluginUpdateInfoView[]> {
+  const params = new URLSearchParams();
+  if (options?.force === true) params.set("force", "true");
+  if (options?.npmRegistry !== undefined && options.npmRegistry.trim().length > 0) {
+    params.set("npmRegistry", options.npmRegistry.trim());
+  }
+  const suffix = params.size > 0 ? `?${params.toString()}` : "";
+  try {
+    const res = await setupFetch<{ readonly updates: readonly PluginUpdateInfoView[] }>(
+      "GET",
+      `/setup/plugins/updates${suffix}`,
+      { token, signal: options?.signal }
+    );
+    return Array.isArray(res?.updates) ? res.updates : [];
+  } catch {
+    return [];
+  }
+}
+
+export function ignorePluginUpdate(
+  token: string | null,
+  pluginId: string,
+  version: string | null
+): Promise<{
+  readonly pluginId: string;
+  readonly packageId: string;
+  readonly ignoredVersion: string | null;
+}> {
+  return setupFetch("POST", `/setup/plugins/${encodeURIComponent(pluginId)}/ignore-update`, {
+    token,
+    body: { version },
   });
 }

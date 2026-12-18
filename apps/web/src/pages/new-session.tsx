@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type {
   AgentProfileView,
+  CatalogEntryView,
   SessionStateView,
 } from "@ludensagent/control-plane/api-types";
 import { describeApiError } from "@ludensagent/web/api/errors";
@@ -69,6 +70,18 @@ function randomWorldKey(): string {
   return `world-${noun}-${suffix}`;
 }
 
+function compareSemverDesc(a: string, b: string): number {
+  const re = /^(\d+)\.(\d+)\.(\d+)/;
+  const pa = re.exec(a);
+  const pb = re.exec(b);
+  if (pa === null || pb === null) return b.localeCompare(a);
+  for (let i = 1; i <= 3; i += 1) {
+    const diff = Number(pb[i]) - Number(pa[i]);
+    if (diff !== 0) return diff;
+  }
+  return b.localeCompare(a);
+}
+
 function FieldError({
   id,
   message,
@@ -94,6 +107,7 @@ export function NewSessionPage() {
   const [step, setStep] = useState(0);
   const [profileId, setProfileId] = useState("");
   const [packageId, setPackageId] = useState("");
+  const [adapterVersion, setAdapterVersion] = useState("");
   const [sessionKey, setSessionKey] = useState("");
   const [connectionValues, setConnectionValues] = useState<Record<string, string | boolean>>({});
   const [worldKey, setWorldKey] = useState("");
@@ -157,26 +171,76 @@ export function NewSessionPage() {
   const adapters = useResource((signal) => api.listAdapters({ limit: 200 }, { signal }), []);
   const profileList = profiles.data?.items ?? [];
   const allAdapters = adapters.data?.items ?? [];
-  const enabled = allAdapters.filter((entry) => entry.state === "enabled");
+  const enabled = useMemo(
+    () => allAdapters.filter((entry) => entry.state === "enabled"),
+    [allAdapters]
+  );
+
+  // Group adapters by packageId so the primary dropdown lists one entry per game,
+  // silently picking the default (or newest enabled) version slot.
+  const adapterGroups = useMemo(() => {
+    const map = new Map<string, CatalogEntryView[]>();
+    for (const entry of allAdapters) {
+      const list = map.get(entry.packageId) ?? [];
+      list.push(entry);
+      map.set(entry.packageId, list);
+    }
+    return [...map.entries()].map(([pkgId, versions]) => {
+      const sorted = [...versions].sort((a, b) =>
+        compareSemverDesc(a.packageVersion, b.packageVersion)
+      );
+      const enabledVersions = sorted.filter((v) => v.state === "enabled");
+      const defaultEntry =
+        enabledVersions.find((v) => v.isDefault === true) ??
+        enabledVersions[0] ??
+        sorted[0]!;
+      return {
+        packageId: pkgId,
+        gameId: defaultEntry.gameId,
+        versions: sorted,
+        enabledVersions,
+        defaultEntry,
+        hasEnabled: enabledVersions.length > 0,
+      };
+    });
+  }, [allAdapters]);
+
   const profile: AgentProfileView | undefined =
     profileList.find((entry) => entry.profileId === profileId) ?? profileList[0];
-  const adapter = enabled.find((entry) => entry.packageId === packageId) ?? enabled[0];
+  const selectedGroup =
+    adapterGroups.find((group) => group.packageId === packageId && group.hasEnabled) ??
+    adapterGroups.find((group) => group.hasEnabled);
+  const selectedPackageId = packageId || selectedGroup?.packageId || "";
+  const enabledVersionsForSelected = selectedGroup?.enabledVersions ?? [];
+  const adapter =
+    enabledVersionsForSelected.find((entry) => entry.packageVersion === adapterVersion) ??
+    selectedGroup?.defaultEntry;
+  const selectedAdapterVersion = adapter?.packageVersion ?? "";
+  const versionParam =
+    enabledVersionsForSelected.length > 1 && selectedAdapterVersion !== ""
+      ? selectedAdapterVersion
+      : undefined;
   const selectedProfileId = profileId || profile?.profileId || "";
-  const selectedPackageId = packageId || adapter?.packageId || "";
 
   const connectionSchema = useResource(
     (signal) =>
       selectedPackageId === ""
         ? Promise.resolve(null)
-        : api.connectionSchema(selectedPackageId, { signal }),
-    [selectedPackageId]
+        : api.connectionSchema(selectedPackageId, {
+            signal,
+            ...(versionParam === undefined ? {} : { version: versionParam }),
+          }),
+    [selectedPackageId, versionParam]
   );
   const packageDetail = useResource(
     (signal) =>
       selectedPackageId === ""
         ? Promise.resolve(null)
-        : api.getAdapter(selectedPackageId, { signal }),
-    [selectedPackageId]
+        : api.getAdapter(selectedPackageId, {
+            signal,
+            ...(versionParam === undefined ? {} : { version: versionParam }),
+          }),
+    [selectedPackageId, versionParam]
   );
 
   useEffect(() => {
@@ -221,10 +285,11 @@ export function NewSessionPage() {
   }, [profileId, profileList, sessionKey]);
 
   useEffect(() => {
-    if (packageId === "" && enabled[0] !== undefined) {
-      setPackageId(enabled[0].packageId);
+    if (packageId === "" && selectedGroup !== undefined) {
+      setPackageId(selectedGroup.packageId);
+      setAdapterVersion(selectedGroup.defaultEntry.packageVersion);
     }
-  }, [packageId, enabled]);
+  }, [packageId, selectedGroup]);
 
   useEffect(() => {
     setSchema(undefined);
@@ -232,7 +297,7 @@ export function NewSessionPage() {
     setConnectionValues({});
     setNamespaces("");
     setErrors({});
-  }, [selectedPackageId]);
+  }, [selectedPackageId, versionParam]);
 
   useEffect(() => {
     const data = connectionSchema.data;
@@ -376,6 +441,7 @@ export function NewSessionPage() {
       sessionKey,
       profile: selectedProfile,
       packageId: selectedAdapter.packageId,
+      adapterVersion: selectedAdapter.packageVersion,
       connection,
       worldKey,
       objective,
@@ -647,20 +713,48 @@ export function NewSessionPage() {
                   <select
                     name="package"
                     value={selectedPackageId}
-                    onChange={(event) => setPackageId(event.currentTarget.value)}
+                    onChange={(event) => {
+                      const nextPkg = event.currentTarget.value;
+                      setPackageId(nextPkg);
+                      const group = adapterGroups.find((g) => g.packageId === nextPkg);
+                      setAdapterVersion(group?.defaultEntry.packageVersion ?? "");
+                    }}
                   >
                     {enabled.length === 0 && <option value="">{tr("没有已启用的适配器", "No enabled adapters")}</option>}
-                    {allAdapters.map((entry) => (
+                    {adapterGroups.map((group) => (
                       <option
-                        key={entry.packageId}
-                        value={entry.packageId}
-                        disabled={entry.state !== "enabled"}
+                        key={group.packageId}
+                        value={group.packageId}
+                        disabled={!group.hasEnabled}
                       >
-                        {entry.gameId} · {entry.packageId} · {entry.packageVersion}
-                        {entry.state === "enabled" ? "" : tr(`（${entry.state}）`, ` (${entry.state})`)}
+                        {group.gameId} · {group.packageId} · {group.defaultEntry.packageVersion}
+                        {group.hasEnabled ? "" : tr(`（${group.defaultEntry.state}）`, ` (${group.defaultEntry.state})`)}
                       </option>
                     ))}
                   </select>
+                  {enabledVersionsForSelected.length > 1 && (
+                    <details className={styles.historicalVersionDetails}>
+                      <summary>
+                        {tr(
+                          `选择历史版本（当前使用 v${selectedAdapterVersion}）`,
+                          `Select another version (using v${selectedAdapterVersion})`
+                        )}
+                      </summary>
+                      <select
+                        name="adapterVersion"
+                        aria-label={tr("适配器版本", "Adapter version")}
+                        value={selectedAdapterVersion}
+                        onChange={(event) => setAdapterVersion(event.currentTarget.value)}
+                      >
+                        {enabledVersionsForSelected.map((entry) => (
+                          <option key={entry.packageVersion} value={entry.packageVersion}>
+                            v{entry.packageVersion}
+                            {entry.isDefault === true ? tr("（默认）", " (default)") : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </details>
+                  )}
                   {enabled.length === 0 && (
                     <small className="muted">
                       {tr("请先", "Please ")}

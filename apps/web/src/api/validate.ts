@@ -19,8 +19,11 @@ import type {
   BlueprintRouteView,
   BlueprintSummaryItemView,
   CatalogEntryView,
+  CloneFromBackupResultView,
   ConnectionSchemaResponse,
+  CreateSessionBackupResultView,
   DriverStatusView,
+  ExecuteSessionMigrationResultView,
   ExecutionView,
   HealthResponse,
   HealthSessionSummary,
@@ -41,13 +44,17 @@ import type {
   ReflexDesignJobStatusView,
   ReflexDesignJobView,
   ReflexOperatorView,
+  RestoreSessionBackupResultView,
   RunDetailView,
   RunView,
   SessionAffectConfigView,
   SessionAffectStatusView,
+  SessionBackupListView,
+  SessionBackupSummaryView,
   SessionBlueprintDetailView,
   SessionBlueprintsListView,
   SessionDetailView,
+  SessionMigrationPlanView,
   SessionSpecView,
   SessionStateView,
   SkillActivityResponse,
@@ -316,6 +323,45 @@ export function parseCatalogEntry(
   return {
     packageId: text(entry["packageId"], `${path}.packageId`),
     packageVersion: text(entry["packageVersion"], `${path}.packageVersion`),
+    ...(entry["slotKey"] === undefined
+      ? {}
+      : { slotKey: text(entry["slotKey"], `${path}.slotKey`) }),
+    ...(entry["isDefault"] === undefined
+      ? {}
+      : { isDefault: boolean(entry["isDefault"], `${path}.isDefault`) }),
+    ...(entry["boundSessionCount"] === undefined
+      ? {}
+      : {
+          boundSessionCount: number(
+            entry["boundSessionCount"],
+            `${path}.boundSessionCount`
+          ),
+        }),
+    ...(entry["backupRefCount"] === undefined
+      ? {}
+      : {
+          backupRefCount: number(
+            entry["backupRefCount"],
+            `${path}.backupRefCount`
+          ),
+        }),
+    ...(entry["hostCompatible"] === undefined
+      ? {}
+      : {
+          hostCompatible: boolean(
+            entry["hostCompatible"],
+            `${path}.hostCompatible`
+          ),
+        }),
+    ...(entry["sourceKind"] === undefined
+      ? {}
+      : {
+          sourceKind: oneOf(entry["sourceKind"], `${path}.sourceKind`, [
+            "npm",
+            "local",
+            "builtin",
+          ] as const),
+        }),
     adapterId: text(entry["adapterId"], `${path}.adapterId`),
     gameId: text(entry["gameId"], `${path}.gameId`),
     moduleId: text(entry["moduleId"], `${path}.moduleId`),
@@ -907,6 +953,14 @@ export function parseSessionState(
     profileId: text(entry["profileId"], `${path}.profileId`),
     profileRevision: number(entry["profileRevision"], `${path}.profileRevision`),
     packageId: text(entry["packageId"], `${path}.packageId`),
+    ...(entry["adapterVersion"] === undefined
+      ? {}
+      : {
+          adapterVersion: text(
+            entry["adapterVersion"],
+            `${path}.adapterVersion`
+          ),
+        }),
     worldKey: text(entry["worldKey"], `${path}.worldKey`),
     memoryPartition: parsePartition(
       entry["memoryPartition"],
@@ -1208,6 +1262,14 @@ export function parseSessionSpec(
     profileId: text(entry["profileId"], `${path}.profileId`),
     profileRevision: number(entry["profileRevision"], `${path}.profileRevision`),
     packageId: text(entry["packageId"], `${path}.packageId`),
+    ...(entry["adapterVersion"] === undefined
+      ? {}
+      : {
+          adapterVersion: text(
+            entry["adapterVersion"],
+            `${path}.adapterVersion`
+          ),
+        }),
     connection: entry["connection"],
     worldKey: text(entry["worldKey"], `${path}.worldKey`),
     ...(entry["brief"] === undefined
@@ -3661,5 +3723,335 @@ export function parseTokenUsageClear(value: unknown): {
     ...(entry["sessionKey"] === undefined
       ? {}
       : { sessionKey: text(entry["sessionKey"], "tokenUsageClear.sessionKey") }),
+  };
+}
+
+export function parseSessionBackupSummary(
+  value: unknown,
+  path = "backup"
+): SessionBackupSummaryView {
+  const entry = object(value, path);
+  return {
+    backupId: text(entry["backupId"], `${path}.backupId`),
+    sessionKey: text(entry["sessionKey"], `${path}.sessionKey`),
+    kind: oneOf(entry["kind"], `${path}.kind`, ["manual", "pre_upgrade"] as const),
+    ...(entry["label"] === undefined
+      ? {}
+      : { label: text(entry["label"], `${path}.label`) }),
+    createdAt: text(entry["createdAt"], `${path}.createdAt`),
+    ludensVersion: text(entry["ludensVersion"], `${path}.ludensVersion`),
+    packageId: text(entry["packageId"], `${path}.packageId`),
+    adapterId: text(entry["adapterId"], `${path}.adapterId`),
+    adapterVersion: text(entry["adapterVersion"], `${path}.adapterVersion`),
+    worldKey: text(entry["worldKey"], `${path}.worldKey`),
+    memoryPartition: parsePartition(
+      entry["memoryPartition"],
+      `${path}.memoryPartition`
+    ),
+    memoryBackend: oneOf(entry["memoryBackend"], `${path}.memoryBackend`, [
+      "sqlite",
+      "hindsight",
+    ] as const),
+    sharedPartition: boolean(
+      entry["sharedPartition"],
+      `${path}.sharedPartition`
+    ),
+    includesTraces: boolean(entry["includesTraces"], `${path}.includesTraces`),
+    ...(entry["upgradeFromVersion"] === undefined
+      ? {}
+      : {
+          upgradeFromVersion: text(
+            entry["upgradeFromVersion"],
+            `${path}.upgradeFromVersion`
+          ),
+        }),
+    ...(entry["upgradeToVersion"] === undefined
+      ? {}
+      : {
+          upgradeToVersion: text(
+            entry["upgradeToVersion"],
+            `${path}.upgradeToVersion`
+          ),
+        }),
+    totalBytes: number(entry["totalBytes"], `${path}.totalBytes`),
+    backupPath: text(entry["backupPath"], `${path}.backupPath`),
+    canRollback: boolean(entry["canRollback"], `${path}.canRollback`),
+    missingAdapterVersion: boolean(
+      entry["missingAdapterVersion"],
+      `${path}.missingAdapterVersion`
+    ),
+  };
+}
+
+export function parseSessionBackupList(value: unknown): SessionBackupListView {
+  const entry = object(value, "backups");
+  return {
+    sessionKey: text(entry["sessionKey"], "backups.sessionKey"),
+    totalBytes: number(entry["totalBytes"], "backups.totalBytes"),
+    ...(entry["tracesBytes"] === undefined
+      ? {}
+      : { tracesBytes: number(entry["tracesBytes"], "backups.tracesBytes") }),
+    ...(entry["availableDiskBytes"] === undefined
+      ? {}
+      : {
+          availableDiskBytes: nullable(
+            entry["availableDiskBytes"],
+            "backups.availableDiskBytes",
+            number
+          ),
+        }),
+    backups: parseArray(
+      entry["backups"],
+      "backups.backups",
+      parseSessionBackupSummary
+    ),
+  };
+}
+
+export function parseCloneFromBackupResult(
+  value: unknown
+): CloneFromBackupResultView {
+  const entry = object(value, "backupClone");
+  return {
+    sourceSessionKey: text(
+      entry["sourceSessionKey"],
+      "backupClone.sourceSessionKey"
+    ),
+    backupId: text(entry["backupId"], "backupClone.backupId"),
+    clonedSessionKey: text(
+      entry["clonedSessionKey"],
+      "backupClone.clonedSessionKey"
+    ),
+    clonedWorldKey: text(entry["clonedWorldKey"], "backupClone.clonedWorldKey"),
+    adapterVersion: text(entry["adapterVersion"], "backupClone.adapterVersion"),
+    clonedStarted: boolean(entry["clonedStarted"], "backupClone.clonedStarted"),
+    ...(entry["clonedStartError"] === undefined
+      ? {}
+      : {
+          clonedStartError: text(
+            entry["clonedStartError"],
+            "backupClone.clonedStartError"
+          ),
+        }),
+  };
+}
+
+export function parseCreateSessionBackupResult(
+  value: unknown
+): CreateSessionBackupResultView {
+  const entry = object(value, "backupCreate");
+  return {
+    backup: parseSessionBackupSummary(entry["backup"], "backupCreate.backup"),
+    stoppedForBackup: boolean(
+      entry["stoppedForBackup"],
+      "backupCreate.stoppedForBackup"
+    ),
+    resumed: boolean(entry["resumed"], "backupCreate.resumed"),
+    ...(entry["resumeError"] === undefined
+      ? {}
+      : { resumeError: text(entry["resumeError"], "backupCreate.resumeError") }),
+  };
+}
+
+export function parseRestoreSessionBackupResult(
+  value: unknown
+): RestoreSessionBackupResultView {
+  const entry = object(value, "backupRestore");
+  return {
+    sessionKey: text(entry["sessionKey"], "backupRestore.sessionKey"),
+    backupId: text(entry["backupId"], "backupRestore.backupId"),
+    restoredAdapterVersion: text(
+      entry["restoredAdapterVersion"],
+      "backupRestore.restoredAdapterVersion"
+    ),
+    restoredSharedMemory: boolean(
+      entry["restoredSharedMemory"],
+      "backupRestore.restoredSharedMemory"
+    ),
+    resumed: boolean(entry["resumed"], "backupRestore.resumed"),
+    ...(entry["resumeError"] === undefined
+      ? {}
+      : { resumeError: text(entry["resumeError"], "backupRestore.resumeError") }),
+  };
+}
+
+export function parseDeleteSessionBackupResult(value: unknown): {
+  readonly deleted: true;
+  readonly backupId: string;
+} {
+  const entry = object(value, "backupDelete");
+  const deleted = boolean(entry["deleted"], "backupDelete.deleted");
+  if (!deleted) {
+    fail("backupDelete.deleted", "true");
+  }
+  return {
+    deleted: true,
+    backupId: text(entry["backupId"], "backupDelete.backupId"),
+  };
+}
+
+export function parseSessionMigrationPlan(
+  value: unknown
+): SessionMigrationPlanView {
+  const entry = object(value, "migrationPlan");
+  const diff = object(entry["baseSkillDiff"], "migrationPlan.baseSkillDiff");
+  return {
+    sessionKey: text(entry["sessionKey"], "migrationPlan.sessionKey"),
+    packageId: text(entry["packageId"], "migrationPlan.packageId"),
+    mode: oneOf(entry["mode"], "migrationPlan.mode", [
+      "in_place",
+      "clone",
+    ] as const),
+    currentVersion: text(
+      entry["currentVersion"],
+      "migrationPlan.currentVersion"
+    ),
+    targetVersion: text(entry["targetVersion"], "migrationPlan.targetVersion"),
+    targetEnabled: boolean(
+      entry["targetEnabled"],
+      "migrationPlan.targetEnabled"
+    ),
+    isLive: boolean(entry["isLive"], "migrationPlan.isLive"),
+    estimatedBackupBytes: number(
+      entry["estimatedBackupBytes"],
+      "migrationPlan.estimatedBackupBytes"
+    ),
+    tracesBytes: number(entry["tracesBytes"], "migrationPlan.tracesBytes"),
+    availableDiskBytes: nullable(
+      entry["availableDiskBytes"],
+      "migrationPlan.availableDiskBytes",
+      number
+    ),
+    memoryPartition: parsePartition(
+      entry["memoryPartition"],
+      "migrationPlan.memoryPartition"
+    ),
+    memoryBackend: oneOf(entry["memoryBackend"], "migrationPlan.memoryBackend", [
+      "sqlite",
+      "hindsight",
+    ] as const),
+    sharedPartition: boolean(
+      entry["sharedPartition"],
+      "migrationPlan.sharedPartition"
+    ),
+    baseSkillDiff: {
+      added: parseArray(diff["added"], "migrationPlan.baseSkillDiff.added", text),
+      changed: parseArray(
+        diff["changed"],
+        "migrationPlan.baseSkillDiff.changed",
+        text
+      ),
+      removed: parseArray(
+        diff["removed"],
+        "migrationPlan.baseSkillDiff.removed",
+        text
+      ),
+    },
+    affectedDerivedSkills: parseArray(
+      entry["affectedDerivedSkills"],
+      "migrationPlan.affectedDerivedSkills",
+      (item, itemPath) => {
+        const obj = object(item, itemPath);
+        return {
+          namespace: text(obj["namespace"], `${itemPath}.namespace`),
+          skillId: text(obj["skillId"], `${itemPath}.skillId`),
+          version: text(obj["version"], `${itemPath}.version`),
+          dependsOn: parseArray(obj["dependsOn"], `${itemPath}.dependsOn`, text),
+        };
+      }
+    ),
+    connectionConflictSessions: parseArray(
+      entry["connectionConflictSessions"],
+      "migrationPlan.connectionConflictSessions",
+      text
+    ),
+    warnings: parseArray(entry["warnings"], "migrationPlan.warnings", text),
+  };
+}
+
+export function parseExecuteSessionMigrationResult(
+  value: unknown
+): ExecuteSessionMigrationResultView {
+  const entry = object(value, "migrationResult");
+  const mode = oneOf(entry["mode"], "migrationResult.mode", [
+    "in_place",
+    "clone",
+  ] as const);
+  if (mode === "in_place") {
+    return {
+      mode: "in_place",
+      sessionKey: text(entry["sessionKey"], "migrationResult.sessionKey"),
+      fromVersion: text(entry["fromVersion"], "migrationResult.fromVersion"),
+      toVersion: text(entry["toVersion"], "migrationResult.toVersion"),
+      backup: parseSessionBackupSummary(
+        entry["backup"],
+        "migrationResult.backup"
+      ),
+      resumed: boolean(entry["resumed"], "migrationResult.resumed"),
+      ...(entry["resumeError"] === undefined
+        ? {}
+        : {
+            resumeError: text(
+              entry["resumeError"],
+              "migrationResult.resumeError"
+            ),
+          }),
+    };
+  }
+  return {
+    mode: "clone",
+    sourceSessionKey: text(
+      entry["sourceSessionKey"],
+      "migrationResult.sourceSessionKey"
+    ),
+    clonedSessionKey: text(
+      entry["clonedSessionKey"],
+      "migrationResult.clonedSessionKey"
+    ),
+    clonedWorldKey: text(
+      entry["clonedWorldKey"],
+      "migrationResult.clonedWorldKey"
+    ),
+    fromVersion: text(entry["fromVersion"], "migrationResult.fromVersion"),
+    toVersion: text(entry["toVersion"], "migrationResult.toVersion"),
+    sourceStoppedForSnapshot: boolean(
+      entry["sourceStoppedForSnapshot"],
+      "migrationResult.sourceStoppedForSnapshot"
+    ),
+    sourceResumed: boolean(
+      entry["sourceResumed"],
+      "migrationResult.sourceResumed"
+    ),
+    ...(entry["sourceResumeError"] === undefined
+      ? {}
+      : {
+          sourceResumeError: text(
+            entry["sourceResumeError"],
+            "migrationResult.sourceResumeError"
+          ),
+        }),
+    clonedStarted: boolean(
+      entry["clonedStarted"],
+      "migrationResult.clonedStarted"
+    ),
+    ...(entry["clonedStartError"] === undefined
+      ? {}
+      : {
+          clonedStartError: text(
+            entry["clonedStartError"],
+            "migrationResult.clonedStartError"
+          ),
+        }),
+  };
+}
+
+export function parseDefaultVersionResult(value: unknown): {
+  readonly packageId: string;
+  readonly defaultVersion: string;
+} {
+  const entry = object(value, "defaultVersion");
+  return {
+    packageId: text(entry["packageId"], "defaultVersion.packageId"),
+    defaultVersion: text(entry["defaultVersion"], "defaultVersion.defaultVersion"),
   };
 }

@@ -210,6 +210,22 @@
   color: var(--ink);
 }
 
+.navUpdateDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ink-tertiary, #8b95a5);
+  margin-inline-start: auto;
+  flex-shrink: 0;
+}
+
+.shell[data-collapsed="true"] .navUpdateDot {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  margin-inline-start: 0;
+}
+
 /* Signature Feedzy Active Pill + Flush-Left Royal Blue Indicator */
 .navLink[aria-current="page"] {
   background: var(--nav-selected);

@@ -44,6 +44,10 @@ import {
   stehSummary,
   tokenSummary,
 } from "@ludensagent/web/pages/session-selectors";
+import {
+  QuickBackupModal,
+  SessionBackupDrawer,
+} from "@ludensagent/web/pages/session-backup-drawer";
 import { reduceSessionEvents } from "@ludensagent/web/stream/session-model";
 import { useGapReload } from "@ludensagent/web/stream/use-gap-reload";
 import { useStreamSnapshot } from "@ludensagent/web/stream/use-stream";
@@ -135,6 +139,8 @@ export function OverviewPage() {
   const snapshot = useStreamSnapshot(stream);
   const live = useMemo(() => reduceSessionEvents(snapshot.events), [snapshot.events]);
   const [selectedKey, setSelectedKey] = useState<string | undefined>(undefined);
+  const [backupDrawerOpen, setBackupDrawerOpen] = useState(false);
+  const [quickBackupOpen, setQuickBackupOpen] = useState(false);
   const [saved, setSaved] = useState(readLayout);
   const [draft, setDraft] = useState<Layout | null>(null);
   const [selectedCardId, setSelectedCardId] = useState<CardId>("session");
@@ -409,7 +415,37 @@ export function OverviewPage() {
 
   const phase = sessionPhase(state?.phase ?? "unknown");
   const adapterEntries = adapters.data?.items ?? [];
-  const enabledAdapterCount = adapterEntries.filter((e) => e.state === "enabled").length;
+  const groupedAdapters = useMemo(() => {
+    const groups = new Map<string, typeof adapterEntries[number][]>();
+    for (const entry of adapterEntries) {
+      const list = groups.get(entry.packageId) ?? [];
+      list.push(entry);
+      groups.set(entry.packageId, list);
+    }
+    return [...groups.values()].map((versions) => {
+      const primary =
+        versions.find((v) => v.isDefault === true) ??
+        versions.find((v) => v.state === "enabled") ??
+        versions[versions.length - 1]!;
+      return { primary, versionCount: versions.length };
+    });
+  }, [adapterEntries]);
+  const enabledAdapterCount = groupedAdapters.filter(
+    (g) => g.primary.state === "enabled"
+  ).length;
+  const selectedBoundVersion =
+    selected?.adapterVersion ??
+    adapterEntries.find((a) => a.packageId === selected?.packageId)?.packageVersion;
+  const selectedVersionMissing =
+    selected !== undefined &&
+    selected.adapterVersion !== undefined &&
+    adapterEntries.length > 0 &&
+    !adapterEntries.some(
+      (entry) =>
+        entry.packageId === selected.packageId &&
+        entry.packageVersion === selected.adapterVersion &&
+        entry.state === "enabled"
+    );
   const edit = draft !== null;
   const layout = draft ?? saved;
 
@@ -476,10 +512,19 @@ export function OverviewPage() {
           </Badge>
         </div>
         <div className={styles.sessionMeta}>
-          <span className={styles.metaChip}>
+          <button
+            type="button"
+            className={styles.versionCapsule}
+            title={tr("查看备份与适配器版本", "View backups and adapter version")}
+            onClick={() => setBackupDrawerOpen(true)}
+          >
             <IconPuzzle size={12} />
-            <span className="mono">{selected.packageId}</span>
-          </span>
+            <span className="mono">
+              {selectedBoundVersion !== undefined
+                ? `${selected.packageId} · ${selectedBoundVersion}`
+                : selected.packageId}
+            </span>
+          </button>
           <span className={styles.metaChip}>
             <span className="mono">{selected.worldKey}</span>
           </span>
@@ -487,6 +532,28 @@ export function OverviewPage() {
             {tr("档案", "Profile")} <span className="mono">{selected.profileId}</span>
           </span>
         </div>
+        {selectedVersionMissing && (
+          <div className={styles.missingVersionNote} role="status">
+            <span>
+              {tr(
+                `该 Session 绑定的适配器版本 ${selected.adapterVersion} 当前未安装或未启用，无法启动。`,
+                `Bound adapter version ${selected.adapterVersion} is missing or disabled; this Session cannot start.`
+              )}
+            </span>
+            <div className="toolbar">
+              <a className="button sm" href={`#/adapters/${encodeURIComponent(selected.packageId)}`}>
+                {tr("前往安装对应版本", "Install Version")}
+              </a>
+              <button
+                type="button"
+                className="button sm text"
+                onClick={() => setBackupDrawerOpen(true)}
+              >
+                {tr("查看备份 / 恢复", "Backups / Restore")}
+              </button>
+            </div>
+          </div>
+        )}
         <div className={styles.sessionDetails}>
           {detail.data?.spec?.brief?.goal !== undefined && (
             <p className={styles.goalLine}>
@@ -511,6 +578,13 @@ export function OverviewPage() {
             <span>{tr("打开观察台", "Open Session")}</span>
             <IconArrowUpRight size={13} />
           </a>
+          <button
+            type="button"
+            className="button sm text"
+            onClick={() => setQuickBackupOpen(true)}
+          >
+            <span>{tr("备份", "Backup")}</span>
+          </button>
           <a className="button sm text" href={`${sessionUrl(selected.sessionKey)}?tab=usage`}>
             <span>{tr("LLM 费用", "LLM Cost")}</span>
             <IconArrowUpRight size={13} />
@@ -526,7 +600,7 @@ export function OverviewPage() {
     ),
     adapters: (
       <>
-        {adapterEntries.length === 0 ? (
+        {groupedAdapters.length === 0 ? (
           <EmptyState
             icon={<IconPuzzle size={18} />}
             title={tr("目录中没有游戏包", "No Adapter Packages")}
@@ -537,13 +611,18 @@ export function OverviewPage() {
           />
         ) : (
           <ul className={styles.rows}>
-            {adapterEntries.slice(0, 5).map((entry) => {
+            {groupedAdapters.slice(0, 5).map(({ primary: entry, versionCount }) => {
               const active = lifecycle.get(entry.packageId);
               return (
                 <li key={entry.packageId}>
                   <span className={styles.rowPrimary}>
                     <strong>{entry.gameId}</strong>
                     <code className={styles.verTag}>{entry.packageVersion}</code>
+                    {versionCount > 1 && (
+                      <span className="muted" style={{ fontSize: "11.5px" }}>
+                        {tr(`共 ${versionCount} 个版本`, `${versionCount} versions`)}
+                      </span>
+                    )}
                   </span>
                   <Badge
                     dot
@@ -567,8 +646,8 @@ export function OverviewPage() {
         <div className={styles.cardFoot}>
           <span className="muted">
             {tr(
-              `已启用 ${enabledAdapterCount} / ${adapterEntries.length} 个游戏包`,
-              `${enabledAdapterCount} / ${adapterEntries.length} adapters enabled`
+              `已启用 ${enabledAdapterCount} / ${groupedAdapters.length} 个游戏包`,
+              `${enabledAdapterCount} / ${groupedAdapters.length} adapters enabled`
             )}
           </span>
           <a className="button sm text" href="#/adapters">
@@ -1354,6 +1433,27 @@ export function OverviewPage() {
           </article>
         ))}
       </div>
+      {quickBackupOpen && selected !== undefined && (
+        <QuickBackupModal
+          session={state ?? selected}
+          onClose={() => setQuickBackupOpen(false)}
+          onCompleted={() => {
+            sessions.reload();
+            detail.reload();
+          }}
+        />
+      )}
+      {backupDrawerOpen && selected !== undefined && (
+        <SessionBackupDrawer
+          session={state ?? selected}
+          adapters={adapterEntries}
+          onClose={() => setBackupDrawerOpen(false)}
+          onChanged={() => {
+            sessions.reload();
+            detail.reload();
+          }}
+        />
+      )}
     </div>
   );
 }

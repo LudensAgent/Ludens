@@ -16,7 +16,7 @@ export type View =
       readonly tab?: string;
       readonly runId?: string;
     }
-  | { readonly page: "adapters"; readonly id?: string }
+  | { readonly page: "adapters"; readonly id?: string; readonly version?: string }
   | { readonly page: "models" }
   | { readonly page: "profiles"; readonly id?: string }
   | { readonly page: "audit" }
@@ -111,7 +111,19 @@ export function resolveView(hash: string): View {
       if (sessionKey === null) return { page };
       return { page, sessionKey, ...(blueprintId === null ? {} : { blueprintId }) };
     }
-    case "adapters":
+    case "adapters": {
+      if (id === undefined) {
+        return { page };
+      }
+      const version = new URLSearchParams(query).get("version");
+      return {
+        page,
+        id,
+        ...(version !== null && version.trim().length > 0 && validSegment(version)
+          ? { version }
+          : {}),
+      };
+    }
     case "profiles":
       return { page, ...(id === undefined ? {} : { id }) };
     case "sessions": {

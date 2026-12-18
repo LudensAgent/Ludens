@@ -17,7 +17,10 @@ import type {
   AgendaListResponse,
   AuditPageResponse,
   CatalogEntryView,
+  CloneFromBackupResultView,
   ConnectionSchemaResponse,
+  CreateSessionBackupResultView,
+  ExecuteSessionMigrationResultView,
   ExecutionView,
   HealthResponse,
   LlmTraceDetailView,
@@ -30,12 +33,15 @@ import type {
   ProviderDraftWireView,
   ProviderWireView,
   ReflexActivityResponse,
+  RestoreSessionBackupResultView,
   RunDetailView,
   RunView,
   SessionAffectStatusView,
+  SessionBackupListView,
   SessionBlueprintDetailView,
   SessionBlueprintsListView,
   SessionDetailView,
+  SessionMigrationPlanView,
   SessionSpecView,
   SessionStateView,
   SkillActivityResponse,
@@ -60,7 +66,12 @@ import {
   parseLlmTraceDetail,
   parseLlmTraceList,
   parseCatalogEntry,
+  parseCloneFromBackupResult,
   parseConnectionSchema,
+  parseCreateSessionBackupResult,
+  parseDefaultVersionResult,
+  parseDeleteSessionBackupResult,
+  parseExecuteSessionMigrationResult,
   parseExecution,
   parseHealth,
   parseInterrupt,
@@ -77,11 +88,14 @@ import {
   parseReflex,
   parseReflexActivity,
   parseRemoved,
+  parseRestoreSessionBackupResult,
   parseRun,
   parseRunDetail,
+  parseSessionBackupList,
   parseSessionBlueprintDetail,
   parseSessionBlueprintsList,
   parseSessionDetail,
+  parseSessionMigrationPlan,
   parseSessionState,
   parseSkill,
   parseSkillActivity,
@@ -200,36 +214,41 @@ export interface ApiClient {
   ): Promise<Paginated<CatalogEntryView>>;
   getAdapter(
     packageId: string,
-    options?: RequestOptions
+    options?: RequestOptions & { readonly version?: string }
   ): Promise<PackageDetailView>;
   planAdapter(
     packageId: string,
-    options?: RequestOptions
+    options?: RequestOptions & { readonly version?: string }
   ): Promise<{ readonly plan: PlanOutcomeView }>;
   connectionSchema(
     packageId: string,
-    options?: RequestOptions
+    options?: RequestOptions & { readonly version?: string }
   ): Promise<ConnectionSchemaResponse>;
   installAdapter(
     packageId: string,
-    options?: WriteOptions
+    options?: WriteOptions & { readonly version?: string }
   ): Promise<AdapterOperationAccepted>;
   enableAdapter(
     packageId: string,
-    options?: WriteOptions
+    options?: WriteOptions & { readonly version?: string }
   ): Promise<AdapterOperationAccepted>;
   disableAdapter(
     packageId: string,
-    options?: WriteOptions
+    options?: WriteOptions & { readonly version?: string }
   ): Promise<AdapterOperationAccepted>;
   uninstallAdapter(
     packageId: string,
-    options?: WriteOptions
+    options?: WriteOptions & { readonly version?: string }
   ): Promise<AdapterOperationAccepted>;
   retryAdapter(
     packageId: string,
-    options?: WriteOptions
+    options?: WriteOptions & { readonly version?: string }
   ): Promise<AdapterOperationAccepted>;
+  setDefaultAdapterVersion(
+    packageId: string,
+    version: string,
+    options?: WriteOptions
+  ): Promise<{ readonly packageId: string; readonly defaultVersion: string }>;
   getOperation(
     operationId: string,
     options?: RequestOptions
@@ -435,6 +454,70 @@ export interface ApiClient {
     options?: RequestOptions
   ): Promise<VoxelRegionDataView>;
 
+  listSessionBackups(
+    sessionKey: string,
+    options?: RequestOptions
+  ): Promise<SessionBackupListView>;
+  createSessionBackup(
+    sessionKey: string,
+    body?: {
+      readonly label?: string;
+      readonly includeTraces?: boolean;
+      readonly stopIfRunning?: boolean;
+      readonly resumeAfter?: boolean;
+    },
+    options?: WriteOptions
+  ): Promise<CreateSessionBackupResultView>;
+  restoreSessionBackup(
+    sessionKey: string,
+    backupId: string,
+    body?: {
+      readonly stopIfRunning?: boolean;
+      readonly resumeAfter?: boolean;
+      readonly restoreSharedMemory?: boolean;
+    },
+    options?: WriteOptions
+  ): Promise<RestoreSessionBackupResultView>;
+  cloneSessionFromBackup(
+    sessionKey: string,
+    backupId: string,
+    body?: {
+      readonly targetSessionKey?: string;
+      readonly targetWorldKey?: string;
+      readonly connectionOverride?: unknown;
+      readonly startCloned?: boolean;
+    },
+    options?: WriteOptions
+  ): Promise<CloneFromBackupResultView>;
+  deleteSessionBackup(
+    sessionKey: string,
+    backupId: string,
+    options?: WriteOptions
+  ): Promise<{ readonly deleted: true; readonly backupId: string }>;
+  planSessionMigration(
+    sessionKey: string,
+    body: {
+      readonly targetVersion: string;
+      readonly mode: "in_place" | "clone";
+    },
+    options?: WriteOptions
+  ): Promise<SessionMigrationPlanView>;
+  executeSessionMigration(
+    sessionKey: string,
+    body: {
+      readonly targetVersion: string;
+      readonly mode: "in_place" | "clone";
+      readonly stopIfRunning?: boolean;
+      readonly resumeAfter?: boolean;
+      readonly includeTraces?: boolean;
+      readonly targetSessionKey?: string;
+      readonly targetWorldKey?: string;
+      readonly connectionOverride?: unknown;
+      readonly startCloned?: boolean;
+    },
+    options?: WriteOptions
+  ): Promise<ExecuteSessionMigrationResultView>;
+
   listAudit(
     page?: PageOptions,
     options?: RequestOptions
@@ -519,6 +602,17 @@ function defaultIdempotencyKey(): string {
     return crypto.randomUUID();
   }
   return `console-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function adapterLifecyclePath(
+  packageId: string,
+  action: "install" | "enable" | "disable" | "uninstall" | "retry",
+  version?: string
+): string {
+  const base = `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}`;
+  return version === undefined
+    ? `${base}/${action}`
+    : `${base}/versions/${encodeURIComponent(version)}/${action}`;
 }
 
 export function createApiClient(options: ApiClientOptions = {}): ApiClient {
@@ -638,7 +732,12 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         "GET",
         `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}`,
         parsePackageDetail,
-        readOptions(options)
+        {
+          ...readOptions(options),
+          ...(options?.version === undefined
+            ? {}
+            : { query: queryString({ version: options.version }) }),
+        }
       );
     },
     planAdapter(packageId, options) {
@@ -646,7 +745,12 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         "POST",
         `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/plan`,
         parsePlanResponse,
-        writeOptions(options)
+        {
+          ...writeOptions(options),
+          ...(options?.version === undefined
+            ? {}
+            : { query: queryString({ version: options.version }) }),
+        }
       );
     },
     connectionSchema(packageId, options) {
@@ -654,13 +758,18 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         "GET",
         `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/connection-schema`,
         parseConnectionSchema,
-        readOptions(options)
+        {
+          ...readOptions(options),
+          ...(options?.version === undefined
+            ? {}
+            : { query: queryString({ version: options.version }) }),
+        }
       );
     },
     installAdapter(packageId, options) {
       return request<AdapterOperationAccepted>(
         "POST",
-        `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/install`,
+        adapterLifecyclePath(packageId, "install", options?.version),
         parseOperationAccepted,
         writeOptions(options)
       );
@@ -668,7 +777,7 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     enableAdapter(packageId, options) {
       return request<AdapterOperationAccepted>(
         "POST",
-        `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/enable`,
+        adapterLifecyclePath(packageId, "enable", options?.version),
         parseOperationAccepted,
         writeOptions(options)
       );
@@ -676,7 +785,7 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     disableAdapter(packageId, options) {
       return request<AdapterOperationAccepted>(
         "POST",
-        `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/disable`,
+        adapterLifecyclePath(packageId, "disable", options?.version),
         parseOperationAccepted,
         writeOptions(options)
       );
@@ -684,7 +793,7 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     uninstallAdapter(packageId, options) {
       return request<AdapterOperationAccepted>(
         "POST",
-        `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/uninstall`,
+        adapterLifecyclePath(packageId, "uninstall", options?.version),
         parseOperationAccepted,
         writeOptions(options)
       );
@@ -692,9 +801,17 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     retryAdapter(packageId, options) {
       return request<AdapterOperationAccepted>(
         "POST",
-        `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/retry`,
+        adapterLifecyclePath(packageId, "retry", options?.version),
         parseOperationAccepted,
         writeOptions(options)
+      );
+    },
+    setDefaultAdapterVersion(packageId, version, options) {
+      return request<{ readonly packageId: string; readonly defaultVersion: string }>(
+        "POST",
+        `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/default-version`,
+        parseDefaultVersionResult,
+        { ...writeOptions(options), body: { version } }
       );
     },
     getOperation(operationId, options) {
@@ -1126,6 +1243,63 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
             limitPreset: query.limitPreset,
           }),
         }
+      );
+    },
+
+    listSessionBackups(sessionKey, options) {
+      return request<SessionBackupListView>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/backups`,
+        parseSessionBackupList,
+        readOptions(options)
+      );
+    },
+    createSessionBackup(sessionKey, body, options) {
+      return request<CreateSessionBackupResultView>(
+        "POST",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/backups`,
+        parseCreateSessionBackupResult,
+        { ...writeOptions(options), body: body ?? {} }
+      );
+    },
+    restoreSessionBackup(sessionKey, backupId, body, options) {
+      return request<RestoreSessionBackupResultView>(
+        "POST",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/backups/${encodeURIComponent(backupId)}/restore`,
+        parseRestoreSessionBackupResult,
+        { ...writeOptions(options), body: body ?? {} }
+      );
+    },
+    cloneSessionFromBackup(sessionKey, backupId, body, options) {
+      return request<CloneFromBackupResultView>(
+        "POST",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/backups/${encodeURIComponent(backupId)}/clone`,
+        parseCloneFromBackupResult,
+        { ...writeOptions(options), body: body ?? {} }
+      );
+    },
+    deleteSessionBackup(sessionKey, backupId, options) {
+      return request<{ readonly deleted: true; readonly backupId: string }>(
+        "DELETE",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/backups/${encodeURIComponent(backupId)}`,
+        parseDeleteSessionBackupResult,
+        writeOptions(options)
+      );
+    },
+    planSessionMigration(sessionKey, body, options) {
+      return request<SessionMigrationPlanView>(
+        "POST",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/migration/plan`,
+        parseSessionMigrationPlan,
+        { ...writeOptions(options), body }
+      );
+    },
+    executeSessionMigration(sessionKey, body, options) {
+      return request<ExecuteSessionMigrationResultView>(
+        "POST",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/migration/execute`,
+        parseExecuteSessionMigrationResult,
+        { ...writeOptions(options), body }
       );
     },
 

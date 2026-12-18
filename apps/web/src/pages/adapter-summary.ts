@@ -145,13 +145,18 @@ export function stepRows(
 
 export function packageInUse(
   sessions: readonly SessionStateView[],
-  packageId: string
+  packageId: string,
+  packageVersion?: string
 ): readonly string[] {
   const closed = new Set(["stopped", "failed"]);
   return sessions
     .filter(
       (session) =>
-        session.packageId === packageId && !closed.has(session.phase)
+        session.packageId === packageId &&
+        !closed.has(session.phase) &&
+        (packageVersion === undefined ||
+          session.adapterVersion === undefined ||
+          session.adapterVersion === packageVersion)
     )
     .map((session) => session.sessionKey);
 }

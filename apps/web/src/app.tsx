@@ -12,7 +12,12 @@ import {
   type ApiClient,
 } from "@ludensagent/web/api/client";
 import { describeApiError } from "@ludensagent/web/api/errors";
-import { fetchSetupStatus, resetSetupMock, type SetupStatusView } from "@ludensagent/web/api/setup";
+import {
+  fetchPluginUpdates,
+  fetchSetupStatus,
+  resetSetupMock,
+  type SetupStatusView,
+} from "@ludensagent/web/api/setup";
 import { authStore } from "@ludensagent/web/auth/session";
 import type { AuthStore } from "@ludensagent/web/auth/store";
 import { CommandPalette } from "@ludensagent/web/command-palette";
@@ -261,7 +266,15 @@ function breadcrumbTrail(view: View): readonly { readonly label: string; readonl
     case "adapters":
       return view.id === undefined
         ? [{ label: t("nav.adapters") }]
-        : [{ label: t("nav.adapters"), href: "#/adapters" }, { label: view.id }];
+        : [
+            { label: t("nav.adapters"), href: "#/adapters" },
+            {
+              label:
+                view.version === undefined
+                  ? view.id
+                  : `${view.id} (${view.version})`,
+            },
+          ];
     case "models":
       return [{ label: t("nav.models") }];
     case "profiles":
@@ -385,7 +398,7 @@ function signedInContent(
         />
       );
     case "adapters":
-      return <AdaptersPage packageId={view.id} />;
+      return <AdaptersPage packageId={view.id} packageVersion={view.version} />;
     case "models":
       return <ModelsPage />;
     case "profiles":
@@ -438,6 +451,13 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
   const [setupStatus, setSetupStatus] = useState<SetupStatusView | null>(null);
   const [setupProbed, setSetupProbed] = useState(false);
   const [setupSkipped, setSetupSkipped] = useState(false);
+  const [hasAdapterUpdateDot, setHasAdapterUpdateDot] = useState(false);
+  const [seenUpdateKeys, setSeenUpdateKeys] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
+  const [unmutedUpdateKeys, setUnmutedUpdateKeys] = useState<readonly string[]>(
+    []
+  );
   const [activeInWizard, setActiveInWizard] = useState(false);
   const view = resolveView(hash);
   const setupConfigured = isSetupConfigured(setupStatus);
@@ -447,6 +467,63 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
   const modeLabel = t(authSnapshot.kind === "local" ? "mode.local" : "mode.token");
   const signedIn =
     authSnapshot.kind === "local" || authSnapshot.kind === "token";
+
+  const refreshAdapterUpdateDot = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!signedIn) {
+        setUnmutedUpdateKeys([]);
+        setHasAdapterUpdateDot(false);
+        return;
+      }
+      const updates = await fetchPluginUpdates(auth.getToken(), { signal });
+      if (signal?.aborted) return;
+      const keys = updates
+        .filter((item) => item.hasUpdate && !item.isIgnored && item.latestVersion !== undefined)
+        .map((item) => `${item.pluginId}@${item.latestVersion}`);
+      setUnmutedUpdateKeys(keys);
+    },
+    [auth, signedIn]
+  );
+
+  // Clear the subtle sidebar dot once the user visits #/adapters to inspect updates.
+  useEffect(() => {
+    if (view.page === "adapters" && unmutedUpdateKeys.length > 0) {
+      setSeenUpdateKeys((prev) => {
+        const next = new Set(prev);
+        for (const key of unmutedUpdateKeys) {
+          next.add(key);
+        }
+        return next;
+      });
+    }
+  }, [view.page, unmutedUpdateKeys]);
+
+  useEffect(() => {
+    setHasAdapterUpdateDot(
+      unmutedUpdateKeys.some((key) => !seenUpdateKeys.has(key))
+    );
+  }, [unmutedUpdateKeys, seenUpdateKeys]);
+
+  useEffect(() => {
+    if (!signedIn || !setupConfigured) {
+      setUnmutedUpdateKeys([]);
+      setHasAdapterUpdateDot(false);
+      return;
+    }
+    const controller = new AbortController();
+    void refreshAdapterUpdateDot(controller.signal);
+    const onUpdatesChanged = () => {
+      void refreshAdapterUpdateDot();
+    };
+    window.addEventListener("ludens:plugin-updates-changed", onUpdatesChanged);
+    return () => {
+      controller.abort();
+      window.removeEventListener(
+        "ludens:plugin-updates-changed",
+        onUpdatesChanged
+      );
+    };
+  }, [signedIn, setupConfigured, refreshAdapterUpdateDot]);
 
   useEffect(() => {
     applyTheme(theme);
@@ -798,6 +875,13 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
                           <Icon size={15} />
                         </span>
                         <span className={styles.navLabel}>{t(labelKey)}</span>
+                        {page === "adapters" && hasAdapterUpdateDot && (
+                          <span
+                            className={styles.navUpdateDot}
+                            title={tr("有可用适配器新版本", "Adapter update available")}
+                            aria-label={tr("有可用适配器新版本", "Adapter update available")}
+                          />
+                        )}
                       </a>
                     ))}
                 </div>

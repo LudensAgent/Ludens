@@ -263,6 +263,8 @@ export interface SessionDraftInput {
   readonly sessionKey: string;
   readonly profile: AgentProfileView;
   readonly packageId: string;
+  /** Optional explicit adapter version slot to pin at creation time. */
+  readonly adapterVersion?: string;
   readonly connection: Readonly<Record<string, unknown>>;
   readonly worldKey: string;
   readonly objective: string;
@@ -314,6 +316,9 @@ export function buildSessionSpec(input: SessionDraftInput): SessionSpecView {
     profileId: input.profile.profileId,
     profileRevision: input.profile.revision,
     packageId: input.packageId,
+    ...(input.adapterVersion !== undefined && input.adapterVersion.trim().length > 0
+      ? { adapterVersion: input.adapterVersion.trim() }
+      : {}),
     connection: input.connection,
     worldKey: input.worldKey.trim(),
     ...(objective.length === 0 && note.length === 0
