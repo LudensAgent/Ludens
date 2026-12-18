@@ -152,6 +152,10 @@ interface ApproachExpenditureLedger {
   priorApproachesClosedStages?: number;
   /** Rework/upkeep online ms accumulated in prior approach scopes since last parent milestone completion. */
   priorApproachesReworkOnlineMs?: number;
+  /** Scheduled idle wait accumulated in this approach scope (ms). */
+  idleWaitMs?: number;
+  /** Scheduled idle wait accumulated in prior approach scopes since last parent milestone completion (ms). */
+  priorApproachesIdleWaitMs?: number;
   /** Approach scope switches within the same project without completing a milestone. */
   projectApproachSwitches?: number;
   /** Cumulative setbacks across all approach scopes since last parent milestone completion. */
@@ -849,6 +853,7 @@ function isApproachLedgerState(value: unknown): value is PersistedApproachLedger
     reaffirmsWithoutMilestone, lastRetrospectiveAtStageCount, lastRetrospectiveAtOnlineMs,
     lastRetrospectiveAtProjectOnlineMs, setbacksAtLastRetrospective,
     priorApproachesOnlineMs, priorApproachesClosedStages, priorApproachesReworkOnlineMs,
+    idleWaitMs, priorApproachesIdleWaitMs,
     projectApproachSwitches, projectSetbackCount, projectInterruptedStageIds,
     setbacksBySpace, recentSetbacks,
     pendingMacroRetrospectiveReasons: reasons, stages, losses, doneMilestoneIds } = value;
@@ -870,6 +875,7 @@ function isApproachLedgerState(value: unknown): value is PersistedApproachLedger
     !optionalNonNeg(lastRetrospectiveAtProjectOnlineMs) || !optionalInt(setbacksAtLastRetrospective) ||
     !optionalNonNeg(priorApproachesOnlineMs) || !optionalInt(priorApproachesClosedStages) ||
     !optionalNonNeg(priorApproachesReworkOnlineMs) ||
+    !optionalNonNeg(idleWaitMs) || !optionalNonNeg(priorApproachesIdleWaitMs) ||
     !optionalInt(projectApproachSwitches) || !optionalInt(projectSetbackCount) ||
     (projectInterruptedStageIds !== undefined && (!Array.isArray(projectInterruptedStageIds) || !projectInterruptedStageIds.every(id))) ||
     !Array.isArray(doneMilestoneIds) || !doneMilestoneIds.every(id) ||
@@ -1643,6 +1649,8 @@ export interface GoalProgressTracker {
   readApproachLedger(now?: number, offlineIntervals?: readonly OfflineTimeInterval[],
     pausedIntervals?: readonly OfflineTimeInterval[]): ApproachExpenditureLedgerFact | undefined;
   recordSetback(detail?: { readonly space?: string; readonly summary?: string }): void;
+  /** Records scheduled idle wait (positive on schedule, negative on early-replacement clamp) against the active approach. */
+  recordIdleWait(deltaMs: number): void;
   /** Returns true when the project retrospective handles the affect event. */
   noteAffectMilestoneStalled(): boolean;
   peekMacroRetrospective(now?: number, offlineIntervals?: readonly OfflineTimeInterval[],
@@ -2305,6 +2313,8 @@ export function createGoalProgressTracker(
     const projectOnlineMs = (approach.priorApproachesOnlineMs ?? 0) + totalOnlineMs;
     const projectClosedStages = (approach.priorApproachesClosedStages ?? 0) + closedStagesWithoutMilestone;
     const projectReworkOnlineMs = (approach.priorApproachesReworkOnlineMs ?? 0) + reworkAndUpkeepOnlineMs;
+    const approachIdleWaitMs = approach.idleWaitMs ?? 0;
+    const projectIdleWaitMs = (approach.priorApproachesIdleWaitMs ?? 0) + approachIdleWaitMs;
     const projectApproachSwitches = approach.projectApproachSwitches ?? 0;
     const projectSetbacks = approach.projectSetbackCount ?? setbackCount;
     const projectInterruptedStages = approach.projectInterruptedStageIds?.length ?? 0;
@@ -2313,13 +2323,16 @@ export function createGoalProgressTracker(
       projectSetbacks > setbackCount ||
       (approach.priorApproachesOnlineMs ?? 0) > 0 ||
       (approach.priorApproachesClosedStages ?? 0) > 0 ||
-      (approach.priorApproachesReworkOnlineMs ?? 0) > 0;
+      (approach.priorApproachesReworkOnlineMs ?? 0) > 0 ||
+      (approach.priorApproachesIdleWaitMs ?? 0) > 0;
     return {
       projectWorkspaceId, ...(targetMilestoneId !== undefined && { targetMilestoneId }),
       ...(approachId !== undefined && { approachId }), ...(expectedStages !== undefined && { expectedStages }),
       closedStagesWithoutMilestone, stagesSinceLastRetrospective: Math.max(0, closedStagesWithoutMilestone - approach.lastRetrospectiveAtStageCount),
       totalOnlineMs,
-      reworkAndUpkeepOnlineMs, totalMovementOnlineMs, totalKnownCommuteM, detourCount, setbackCount,
+      reworkAndUpkeepOnlineMs,
+      ...(approachIdleWaitMs > 0 && { idleWaitMs: approachIdleWaitMs }),
+      totalMovementOnlineMs, totalKnownCommuteM, detourCount, setbackCount,
       ...(approach.setbacksBySpace !== undefined && Object.keys(approach.setbacksBySpace).length > 0 && {
         setbacksBySpace: { ...approach.setbacksBySpace },
       }),
@@ -2334,6 +2347,7 @@ export function createGoalProgressTracker(
           stagesInterruptedBySetback: projectInterruptedStages,
           closedStages: projectClosedStages,
           reworkOnlineMs: projectReworkOnlineMs,
+          ...(projectIdleWaitMs > 0 && { idleWaitMs: projectIdleWaitMs }),
         },
       }),
       ...(reaffirmsWithoutMilestone > 0 && { reaffirmsWithoutMilestone }),
@@ -2475,6 +2489,7 @@ export function createGoalProgressTracker(
         let priorApproachesOnlineMs = 0;
         let priorApproachesClosedStages = 0;
         let priorApproachesReworkOnlineMs = 0;
+        let priorApproachesIdleWaitMs = 0;
         let carriedLastRetroProjectOnlineMs: number | undefined;
         let carriedSetbacksAtLastRetro: number | undefined;
         if (carryProjectContinuity) {
@@ -2497,6 +2512,7 @@ export function createGoalProgressTracker(
           priorApproachesOnlineMs = (previousScope.priorApproachesOnlineMs ?? 0) + outgoingOnlineMs;
           priorApproachesClosedStages = (previousScope.priorApproachesClosedStages ?? 0) + outgoingClosedStages;
           priorApproachesReworkOnlineMs = (previousScope.priorApproachesReworkOnlineMs ?? 0) + outgoingReworkOnlineMs;
+          priorApproachesIdleWaitMs = (previousScope.priorApproachesIdleWaitMs ?? 0) + (previousScope.idleWaitMs ?? 0);
           carriedLastRetroProjectOnlineMs =
             previousScope.lastRetrospectiveAtProjectOnlineMs ??
             (previousScope.lastRetrospectiveAtOnlineMs !== undefined
@@ -2513,6 +2529,7 @@ export function createGoalProgressTracker(
             priorApproachesOnlineMs,
             ...(priorApproachesClosedStages > 0 && { priorApproachesClosedStages }),
             ...(priorApproachesReworkOnlineMs > 0 && { priorApproachesReworkOnlineMs }),
+            ...(priorApproachesIdleWaitMs > 0 && { priorApproachesIdleWaitMs }),
             ...(carriedLastRetroProjectOnlineMs !== undefined && {
               lastRetrospectiveAtProjectOnlineMs: carriedLastRetroProjectOnlineMs,
             }),
@@ -3340,6 +3357,13 @@ export function createGoalProgressTracker(
         stageStateDirty = true;
       } };
     },
+    recordIdleWait(deltaMs) {
+      if (!approach || !Number.isFinite(deltaMs) || deltaMs === 0) return;
+      const next = Math.max(0, (approach.idleWaitMs ?? 0) + Math.round(deltaMs));
+      if (next === 0) delete approach.idleWaitMs;
+      else approach.idleWaitMs = next;
+      stageStateDirty = true;
+    },
     recordSetback(detail) {
       setbackSinceLastExpansion = true;
       setbackSinceLastRetrospective = true;
@@ -3652,7 +3676,7 @@ export function createGoalProgressTracker(
           recentUnfinishedSwitches: unfinishedSwitchRuns.length,
           switchWindowRuns,
           activeStageRuns: trackedHorizon === "project" ? 0 : stageRuns,
-          note: "Factual switching report only. The runtime never changes your goal or strategy. Brief side-trips (such as resupplying, clearing inventory, or short detours) can be tracked with setDetour and anchors while keeping the unfinished stage active.",
+          note: "Factual switching report only; brief side-trips can use setDetour/anchors.",
         };
         return {
           id: `session:${options.sessionKey}:goal-progress-facts:${signalSeq}`,
@@ -3715,7 +3739,7 @@ export function createGoalProgressTracker(
         ...(staleSummaryLag >= STALE_SUMMARY_REVISION_LAG
           ? { staleSummaryRevisionLag: staleSummaryLag }
           : {}),
-        note: "Factual progress report only; the runtime never changes your goal or strategy. Long-range exploration or multi-stage work can legitimately span many runs before a checklist item completes.",
+        note: "Factual progress report only.",
       };
       return {
         id: `session:${options.sessionKey}:goal-progress-facts:${signalSeq}`,

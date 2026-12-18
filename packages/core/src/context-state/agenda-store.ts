@@ -14,7 +14,9 @@ function invalid(message: string) {
   return new WorkingContextError("invalid_request", message);
 }
 
-const POSITIVE_AGENDA_LIMITS = ["maxOpenItems", "maxHistoryItems", "maxTextChars", "maxNoteChars", "maxBatchAdd"] as const;
+const POSITIVE_AGENDA_LIMITS = [
+  "maxOpenItems", "maxHistoryItems", "maxTextChars", "maxNoteChars", "maxBatchAdd", "maxCheckAfterSeconds",
+] as const;
 
 export function resolveAgendaLimits(options: Partial<AgendaLimits> = {}): AgendaLimits {
   for (const name of Object.keys(options)) {
@@ -47,6 +49,11 @@ export function assertAgendaFields(value: unknown, limits: AgendaLimits): assert
   }
   if (value.kind !== undefined && !AGENDA_KINDS.some(kind => kind === value.kind)) throw invalid("invalid agenda kind");
   if (value.horizon !== undefined && !AGENDA_HORIZONS.some(horizon => horizon === value.horizon)) throw invalid("invalid agenda horizon");
+  if (value.checkAfterSeconds !== undefined && (
+    !isNonNegativeInteger(value.checkAfterSeconds) || value.checkAfterSeconds > limits.maxCheckAfterSeconds
+  )) {
+    throw invalid(`checkAfterSeconds must be an integer between 0 and ${limits.maxCheckAfterSeconds}`);
+  }
 }
 
 function validStoredItem(item: unknown): item is AgendaItem {
@@ -55,7 +62,8 @@ function validStoredItem(item: unknown): item is AgendaItem {
     AGENDA_HORIZONS.some(horizon => horizon === item.horizon) &&
     AGENDA_STATUSES.some(status => status === item.status) && isNonNegativeInteger(item.attempts) &&
     isNonNegativeInteger(item.createdAt) && isNonNegativeInteger(item.updatedAt) &&
-    (item.workspaceId === undefined || hasText(item.workspaceId)) && (item.note === undefined || hasText(item.note));
+    (item.workspaceId === undefined || hasText(item.workspaceId)) && (item.note === undefined || hasText(item.note)) &&
+    (item.checkAfterAt === undefined || isPositiveInteger(item.checkAfterAt));
 }
 
 export function createInMemoryAgendaPersistence(): AgendaPersistence {
@@ -155,6 +163,7 @@ export function createAgendaStore(options: {
           if (!target) break;
           if (target.horizon === "later") liveLaterCount--;
           target.status = "dropped";
+          delete target.checkAfterAt;
           target.updatedAt = now;
         }
       }
@@ -173,8 +182,12 @@ export function createAgendaStore(options: {
   function applyStatus(item: AgendaItem, status: AgendaItem["status"], items: AgendaItem[], now: number) {
     if (status === "active") {
       items.filter(other => other !== item && other.status === "active").forEach(other => release(other, now));
+      delete item.checkAfterAt;
     } else {
       delete item.workspaceId;
+      if (status === "done" || status === "dropped") {
+        delete item.checkAfterAt;
+      }
     }
     item.status = status;
     item.updatedAt = now;
@@ -185,13 +198,21 @@ export function createAgendaStore(options: {
     if (limit !== undefined && !isPositiveInteger(limit)) throw invalid("limit must be a positive integer");
     if (status !== "all" && !AGENDA_STATUSES.includes(status)) throw invalid("invalid agenda status");
     const { items } = await load();
+    const now = clock();
+    const isDue = (item: AgendaItem) =>
+      item.status === "open" && item.checkAfterAt !== undefined && now >= item.checkAfterAt;
     return items.filter(item => status === "all" || item.status === status).sort((a, b) =>
-      Number(b.horizon === "soon") - Number(a.horizon === "soon") || b.updatedAt - a.updatedAt).slice(0, limit);
+      Number(isDue(b)) - Number(isDue(a)) ||
+      Number(b.horizon === "soon") - Number(a.horizon === "soon") ||
+      b.updatedAt - a.updatedAt).slice(0, limit);
   };
 
   function addOne(record: AgendaRecord, input: AgendaAddInput, now: number): { item: AgendaItem; deduplicated: boolean } {
     assertAgendaFields(input, limits);
     if (input.text === undefined) throw invalid("text is required");
+    if (input.checkAfterSeconds === 0) {
+      throw invalid(`checkAfterSeconds must be between 1 and ${limits.maxCheckAfterSeconds} on add (use update with 0 to clear)`);
+    }
     const text = normalize(input.text);
     const tokens = keywords(text);
     const existing = record.items.find(item => {
@@ -205,12 +226,16 @@ export function createAgendaStore(options: {
     if (existing) {
       existing.updatedAt = now;
       if (existing.note === undefined && input.note !== undefined) existing.note = input.note;
+      if (input.checkAfterSeconds !== undefined) {
+        existing.checkAfterAt = now + input.checkAfterSeconds * 1_000;
+      }
       return { item: existing, deduplicated: true };
     }
     const item: AgendaItem = {
       id: "ag_" + ++record.lastId, text: input.text, kind: input.kind ?? "goal",
       horizon: input.horizon ?? "later", status: "open", attempts: 0, createdAt: now, updatedAt: now,
       ...(input.note === undefined ? {} : { note: input.note }),
+      ...(input.checkAfterSeconds === undefined ? {} : { checkAfterAt: now + input.checkAfterSeconds * 1_000 }),
     };
     record.items.push(item);
     return { item, deduplicated: false };
@@ -219,12 +244,22 @@ export function createAgendaStore(options: {
   function updateOne(items: AgendaItem[], input: AgendaUpdateInput, now: number): AgendaItem {
     assertAgendaFields(input, limits);
     const item = findItem(items, input.id);
-    const { text, note, kind, horizon } = input;
-    if (text === undefined && note === undefined && kind === undefined && horizon === undefined) throw invalid("update requires a change");
+    const { text, note, kind, horizon, checkAfterSeconds } = input;
+    if (
+      text === undefined &&
+      note === undefined &&
+      kind === undefined &&
+      horizon === undefined &&
+      checkAfterSeconds === undefined
+    ) throw invalid("update requires a change");
     if (text !== undefined) item.text = text;
     if (note !== undefined) item.note = note;
     if (kind !== undefined) item.kind = kind;
     if (horizon !== undefined) item.horizon = horizon;
+    if (checkAfterSeconds !== undefined) {
+      if (checkAfterSeconds === 0) delete item.checkAfterAt;
+      else item.checkAfterAt = now + checkAfterSeconds * 1_000;
+    }
     item.updatedAt = now;
     return item;
   }

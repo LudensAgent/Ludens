@@ -6441,9 +6441,10 @@ export function createMindRuntimeInst(
               parentProject === undefined &&
               suspendedStages.length === 0 &&
               extraFacts === undefined
-                ? { reasoningMode: mode }
+                ? { reasoningMode: mode, now: clock() }
                 : {
                     reasoningMode: mode,
+                    now: clock(),
                     ...extraFacts,
                     ...latestWorkspaceRuntimeFacts,
                     ...(parentProject === undefined ? {} : { parentProject }),

@@ -510,6 +510,7 @@ export interface SessionService {
       readonly horizon: string;
       readonly text: string;
       readonly note?: string;
+      readonly due?: boolean;
     }>;
     readonly durableDepletions?: ReadonlyArray<{
       readonly resource: string;
@@ -3496,6 +3497,9 @@ export function createSessionService(
             topLosses: ledger.topLosses,
           };
         },
+        onIdleWaitRecorded(deltaMs) {
+          goalProgress.recordIdleWait(deltaMs);
+        },
         onExecutionOutcome: (outcome) => {
           peerChat.recordExecutionOutcome(outcome);
           const unobserved = [...offlineIntervalsRef.current, ...pausedIntervalsRef.current];
@@ -5690,6 +5694,7 @@ export function createSessionService(
         horizon: item.horizon,
         text: item.text,
         ...(item.note !== undefined && { note: item.note }),
+        ...(item.checkAfterAt !== undefined && at >= item.checkAfterAt && { due: true }),
       }));
       const droppedAgendaAlternatives = dropped.map((item) => ({
         id: item.id,

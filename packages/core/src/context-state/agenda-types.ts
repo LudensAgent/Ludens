@@ -15,6 +15,8 @@ export interface AgendaItemSummary {
   workspaceId?: string;
   attempts: number;
   updatedAt?: number;
+  /** Non-blocking reminder timestamp (epoch ms). Item surfaces as [DUE] once elapsed without pausing actions. */
+  checkAfterAt?: number;
 }
 
 export interface AgendaItem extends AgendaItemSummary {
@@ -22,7 +24,11 @@ export interface AgendaItem extends AgendaItemSummary {
   updatedAt: number;
 }
 
-export type AgendaAddInput = Pick<AgendaItem, "text" | "note"> & Partial<Pick<AgendaItem, "kind" | "horizon">>;
+export type AgendaAddInput = Pick<AgendaItem, "text" | "note"> &
+  Partial<Pick<AgendaItem, "kind" | "horizon">> & {
+    /** Optional non-blocking reminder delay in seconds (1..maxCheckAfterSeconds). */
+    checkAfterSeconds?: number;
+  };
 export type AgendaUpdateInput = Partial<AgendaAddInput> & { id: string };
 export type AgendaBatchOp =
   | ({ op: "add" } & AgendaAddInput)
@@ -38,11 +44,13 @@ export interface AgendaLimits {
   maxBatchAdd: number;
   /** Minimum open long-horizon ("later") items eviction must preserve when open items overflow. */
   minLaterReserve: number;
+  /** Maximum non-blocking reminder delay in seconds for checkAfterSeconds. */
+  maxCheckAfterSeconds: number;
 }
 
 export const DEFAULT_AGENDA_LIMITS: Readonly<AgendaLimits> = {
   maxOpenItems: 12, maxHistoryItems: 40, maxTextChars: 120, maxNoteChars: 100, maxBatchAdd: 8,
-  minLaterReserve: 4,
+  minLaterReserve: 4, maxCheckAfterSeconds: 86_400,
 };
 
 export interface AgendaRecord {

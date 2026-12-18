@@ -482,8 +482,8 @@ it("surfaces cache-stable standing reflexes and idle-wait streak facts in runtim
         await handle.runtime.run({ trigger: { type: "user_input", content: "after-w1" } });
         const afterW1Context = tails.at(-1)!.slice(tails.at(-1)!.indexOf("<runtime_context>"));
         assert.match(afterW1Context, /Idle wait fact: 1 consecutive scheduled wakeup \(~1m scheduled\)/);
-        assert.match(afterW1Context, /setDetour \/ focusRef:"detour"/);
-        assert.match(afterW1Context, /suspending the stage for another context__agenda item/);
+        assert.match(afterW1Context, /context__agenda\(checkAfterSeconds\)/);
+        assert.doesNotMatch(afterW1Context, /Continuing to wait.*is your choice/);
 
         nextCall = { id: "probe", name: "skill__execute", arguments: { skill: "grid.status", inputs: { target: "east" } } };
         await handle.runtime.run({ trigger: { type: "user_input", content: "probe" } });
@@ -494,7 +494,7 @@ it("surfaces cache-stable standing reflexes and idle-wait streak facts in runtim
         await handle.runtime.run({ trigger: { type: "user_input", content: "wait-2" } });
         await handle.runtime.run({ trigger: { type: "user_input", content: "after-w2" } });
         assert.match(tails.at(-1)!, /Idle wait fact: 2 consecutive scheduled wakeups \(~2m scheduled\)/);
-        assert.match(tails.at(-1)!, /setDetour \/ focusRef:"detour"/);
+        assert.match(tails.at(-1)!, /context__agenda\(checkAfterSeconds\)/);
 
         // Non-read-only skill clears the idle wait streak
         nextCall = { id: "act", name: "skill__execute", arguments: { skill: move.skillId, inputs: { target: "east" } } };
@@ -778,9 +778,11 @@ it("keeps Idle wait fact visible across failed probes, look actions, and interle
           };
         },
       };
+      const idleWaitDeltas: number[] = [];
       const handle = await createSessionRuntime({
         ...input,
         stores: { ...input.stores, l4: wrappedL4 },
+        onIdleWaitRecorded: (deltaMs) => { idleWaitDeltas.push(deltaMs); },
         contextState: { enabled: true, workspace: { store: workspaceStore } },
         profiles: {
           ...input.profiles,
@@ -905,7 +907,7 @@ it("keeps Idle wait fact visible across failed probes, look actions, and interle
         await handle.runtime.run({ trigger: { type: "user_input", content: "minor-interleaved-action" } });
         await handle.runtime.run({ trigger: { type: "user_input", content: "check-rolling-after-minor-action" } });
         assert.match(lastTail(), /Idle wait fact: ~4m total scheduled wait across 2 wakeups in the last 15m/, lastTail());
-        assert.match(lastTail(), /Review current state/, lastTail());
+        assert.match(lastTail(), /context__agenda\(checkAfterSeconds\)/, lastTail());
 
         // Even with consecutiveIdleWakeups === 0, an agent_wakeup under high rolling wait still escalates to deliberate.
         await handle.runtime.run({ trigger: { type: "scheduled", reason: "agent_wakeup", mode: "fast" } });
@@ -971,7 +973,9 @@ it("keeps Idle wait fact visible across failed probes, look actions, and interle
         }
         await handle.runtime.run({ trigger: { type: "user_input", content: "check-interleaved-short-rolling" } });
         assert.match(lastTail(), /Idle wait fact: ~2m total scheduled wait across 4 wakeups in the last 15m/, lastTail());
-        assert.match(lastTail(), /Review current state/, lastTail());
+        assert.match(lastTail(), /context__agenda\(checkAfterSeconds\)/, lastTail());
+        assert.ok(idleWaitDeltas.some((d) => d < 0), "early wakeup replacement must emit negative idle wait clamp delta");
+        assert.ok(idleWaitDeltas.reduce((sum, d) => sum + d, 0) > 0, "net recorded idle wait must be positive");
       } finally {
         await handle.close();
       }

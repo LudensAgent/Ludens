@@ -64,7 +64,7 @@ const STABLE_SYSTEM_PROMPT = STABLE_SYSTEM_PROMPT_LINES.join("\n");
 
 function affectSection(config?: SessionAffectConfig): string {
   return config?.enabled === true
-    ? "Affect and stage_review report frustration, boredom, fatigue, and stagnation. Current metrics are available from cognitive__analyze with moduleIds [\"affect\"].\n" +
+    ? "Affect and stage_review report frustration, boredom, fatigue, and stagnation. Current metrics are available after loading cognitive-learning (cognitive__analyze with moduleIds [\"affect\"]).\n" +
       "During normal execution, you can stay with the active stage unless a real blocker persists and warrants changing course. Brief side-trips can use setDetour and anchors within the active stage. " +
       "When stage_review fires or stagnation persists, you may review context__agenda and choose to adjust your method, use a detour, suspend this stage and switch to another agenda or stage, or continue. " +
       "When stage_review reports milestone_stalled or boredom stays elevated, you may also review parent project milestones (closing achieved ones), retire stale project constraints, and consider a substantially different direction or fuller stage."

@@ -1991,7 +1991,7 @@ describe("createGoalProgressTracker", () => {
           assert.equal(facts.runsSinceLastProgress, run, context);
           assert.equal(
             facts.note,
-            "Factual progress report only; the runtime never changes your goal or strategy. Long-range exploration or multi-stage work can legitimately span many runs before a checklist item completes.",
+            "Factual progress report only.",
             context
           );
         }
@@ -2332,7 +2332,7 @@ describe("createGoalProgressTracker", () => {
     assert.equal(parsed.switchWindowRuns, 60);
     assert.equal(
       parsed.note,
-      "Factual switching report only. The runtime never changes your goal or strategy. Brief side-trips (such as resupplying, clearing inventory, or short detours) can be tracked with setDetour and anchors while keeping the unfinished stage active."
+      "Factual switching report only; brief side-trips can use setDetour/anchors."
     );
 
     // Switching away from an all-blocked stage does NOT add to thrashing count.
@@ -4260,5 +4260,53 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
     const afterReconnect = tracker.runtimeFacts(19 * MIN, offline);
     assert.equal(afterReconnect?.stageOnlineMs, 14 * MIN);
     assert.equal(afterReconnect?.stageSpaceOnlineMs, 4 * MIN);
+  });
+
+  it("accumulates idleWaitMs on the active approach, clamps early-replacement reductions, carries across switches, persists, and resets on milestone completion", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "idle-wait-ledger" });
+    const MIN = 60_000;
+    const projectWith = (approachId: string, milestoneDone = false) => workspace({
+      workspaceId: "ws_proj",
+      horizon: "project",
+      approach: { id: approachId, summary: approachId, targetMilestoneId: "m1", declaredAt: 1 },
+      milestones: [{ id: "m1", title: "Finish", status: milestoneDone ? "done" : "active", updatedAt: 1 }],
+    });
+    const s1 = workspace({ workspaceId: "ws_s1", horizon: "stage", parentWorkspaceId: "ws_proj", goalKind: "gathering" });
+    const s2 = workspace({ workspaceId: "ws_s2", horizon: "stage", parentWorkspaceId: "ws_proj", goalKind: "gathering" });
+
+    // Before any active approach, recordIdleWait is a no-op.
+    tracker.recordIdleWait(120_000);
+    assert.equal(tracker.readApproachLedger(), undefined);
+
+    tracker.observeWorld({ workspace: s1, parentProject: projectWith("app_1"), at: 0 });
+    tracker.recordIdleWait(120_000);
+    tracker.recordIdleWait(-30_000); // clamped early replacement
+    tracker.recordIdleWait(90_000);
+    assert.equal(tracker.readApproachLedger(5 * MIN)?.idleWaitMs, 180_000);
+
+    // Negative delta never drops below 0.
+    tracker.recordIdleWait(-999_000);
+    assert.equal(tracker.readApproachLedger(5 * MIN)?.idleWaitMs, undefined);
+    tracker.recordIdleWait(180_000);
+
+    // Switch approach without milestone completion: idleWaitMs carries into projectSinceLastMilestone.
+    tracker.observeWorld({ workspace: s2, parentProject: projectWith("app_2"), at: 10 * MIN });
+    tracker.recordIdleWait(120_000);
+    const afterSwitch = tracker.readApproachLedger(15 * MIN);
+    assert.equal(afterSwitch?.idleWaitMs, 120_000);
+    assert.equal(afterSwitch?.projectSinceLastMilestone?.idleWaitMs, 300_000);
+
+    // Round-trips through exploration ledger persistence.
+    const reloaded = createGoalProgressTracker({
+      sessionKey: "idle-wait-ledger-reloaded",
+      ...parseExplorationLedgerFile(JSON.parse(JSON.stringify(tracker.exportExplorationLedger(15 * MIN)))),
+    });
+    assert.equal(reloaded.readApproachLedger()?.idleWaitMs, 120_000);
+    assert.equal(reloaded.readApproachLedger()?.projectSinceLastMilestone?.idleWaitMs, 300_000);
+
+    // Milestone completion resets both approach and project idle wait.
+    tracker.observeWorld({ workspace: s2, parentProject: projectWith("app_2", true), at: 16 * MIN });
+    assert.equal(tracker.readApproachLedger(16 * MIN)?.idleWaitMs, undefined);
+    assert.equal(tracker.readApproachLedger(16 * MIN)?.projectSinceLastMilestone, undefined);
   });
 });

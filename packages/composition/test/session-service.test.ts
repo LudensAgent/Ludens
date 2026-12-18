@@ -578,8 +578,13 @@ describe("SessionService", () => {
           timestamp: 1_000, summary: String(raw), urgency: "high", handlingHint: "passive", payload: {},
         }) }),
       },
-      modelFor: () => ({ id: "probe", async generate() {
+      modelFor: () => ({ id: "probe", async generate(request) {
         if (!analyze) return stopResponse();
+        if (!(request.tools ?? []).some((tool) => tool.name === "cognitive__analyze")) {
+          return { ...stopResponse(), finishReason: "tool_calls", toolCalls: [{
+            id: "load-cognitive-" + (analysisCalls + 1), name: "system_tools__load", arguments: { packageId: "cognitive-learning" },
+          }] };
+        }
         analyze = false;
         return { ...stopResponse(), finishReason: "tool_calls", toolCalls: [{
           id: "economics-" + ++analysisCalls, name: "cognitive__analyze", arguments: {
@@ -2003,8 +2008,17 @@ describe("SessionService", () => {
         id: "probe", async generate(request) {
           requests.push(request);
           const operation = next;
-          next = undefined;
           if (!operation) return stopResponse();
+          if (operation === "evaluate" && !(request.tools ?? []).some((tool) => tool.name === "cognitive__analyze")) {
+            return {
+              finishReason: "tool_calls",
+              toolCalls: [{
+                id: "load-cognitive-affect", name: "system_tools__load", arguments: { packageId: "cognitive-learning" },
+              }],
+              metadata: { providerId: "fake", model: request.model },
+            };
+          }
+          next = undefined;
           return {
             finishReason: "tool_calls",
             toolCalls: [operation === "add" ? {
@@ -10513,6 +10527,111 @@ describe("Unified non-urgent completion escalation", () => {
     assert.ok(optInTools.includes("learning__opportunities"));
     const retro2 = await fx.service.retrospectiveContext?.("session-2");
     assert.equal(retro2?.skillDerivationEnabled, true);
+  });
+
+  it("wires idle-wait recording into approach expenditure and surfaces due agenda reminders in live runs and retrospectiveContext", async (t) => {
+    const key = "session-1";
+    const seenUserMessages: string[] = [];
+    let action: "schedule_and_agenda" | "observe" = "schedule_and_agenda";
+    const fx = await fixture({
+      modelFor: () => ({
+        id: "probe",
+        async generate(request) {
+          seenUserMessages.push(
+            request.messages
+              .filter((message) => message.role === "user")
+              .map((message) => message.content ?? "")
+              .join("\n")
+          );
+          if (action === "schedule_and_agenda") {
+            action = "observe";
+            return {
+              ...stopResponse(),
+              finishReason: "tool_calls",
+              toolCalls: [
+                {
+                  id: "ag-due",
+                  name: "context__agenda",
+                  arguments: {
+                    operation: "add",
+                    text: "Check north wheat field",
+                    checkAfterSeconds: 5,
+                  },
+                },
+                {
+                  id: "ag-later",
+                  name: "context__agenda",
+                  arguments: {
+                    operation: "add",
+                    text: "Inspect deep shaft",
+                    checkAfterSeconds: 3_600,
+                  },
+                },
+                {
+                  id: "wk-1",
+                  name: "session__schedule_wakeup",
+                  arguments: { afterSeconds: 120, note: "wait for growth" },
+                },
+              ],
+            };
+          }
+          return stopResponse();
+        },
+      }),
+    });
+    t.after(() => fx.cleanup());
+    const { coreSessionId: sessionId } = await createAndStart(fx);
+    assert.ok(sessionId);
+    const store = createWorkingContextStore({
+      clock: () => fx.now.value,
+      persistence: createFileWorkingContextPersistence({
+        dataDir: join(fx.dataDir, "sessions", key, "workspace"),
+      }),
+    });
+    const project = await store.create({
+      sessionId,
+      horizon: "project",
+      goal: "Build farm reserve",
+      milestones: ["Harvest first crop"],
+      approach: { summary: "Grow wheat", targetMilestoneId: "ms_1", expectedStages: 2 },
+    });
+    await store.create({
+      sessionId,
+      parentWorkspaceId: project.workspaceId,
+      horizon: "stage",
+      goalKind: "gathering",
+      summary: "Tend starter crop",
+    });
+    await fx.service.recordRunFinished(key);
+    const port = await fx.service.driverPort(key);
+    assert.ok(port);
+
+    await port.runtime.run({ trigger: { type: "user_input", content: "Set reminder and wait." } });
+    const transcript = await fx.stores.sessionStorage.read(stores => stores.transcript.read(sessionId));
+    const wkReply = transcript.find(({ message }) => message.role === "tool" && message.toolCallId === "wk-1")?.message;
+    assert.match(wkReply?.content ?? "", /"scheduled"\s*:\s*\{/, `wk-1 reply=${wkReply?.content}`);
+    await fx.service.recordRunFinished(key);
+
+    const beforeDue = await fx.service.retrospectiveContext?.(key, fx.now.value);
+    assert.equal(beforeDue?.openAgendaItems?.length, 2);
+    assert.equal(
+      beforeDue?.openAgendaItems?.some((item) => item.due === true),
+      false,
+      "no agenda item should be marked due before checkAfterAt"
+    );
+
+    fx.now.value += 5_000;
+    const afterDue = await fx.service.retrospectiveContext?.(key, fx.now.value);
+    const dueItem = afterDue?.openAgendaItems?.find((item) => item.text === "Check north wheat field");
+    const laterItem = afterDue?.openAgendaItems?.find((item) => item.text === "Inspect deep shaft");
+    assert.equal(dueItem?.due, true, "due agenda item must surface due: true in retrospectiveContext");
+    assert.equal(laterItem?.due, undefined, "future agenda item must omit due");
+
+    await port.runtime.run({ trigger: { type: "scheduled", reason: "macro_retrospective" } });
+    const latestUserPrompt = seenUserMessages.at(-1) ?? "";
+    assert.match(latestUserPrompt, /~2min idle wait/, "scheduled idle wait should flow into Approach ledger");
+    assert.match(latestUserPrompt, /Due agenda: ag_1 \[DUE\] Check north wheat field/, "due agenda reminder should surface in volatile focus");
+    assert.match(latestUserPrompt, /Idle wait fact: 1 consecutive scheduled wakeup.*context__agenda\(checkAfterSeconds\)/, "slimmed idle-wait fact should point to agenda reminders");
   });
 
   it("reports expected enabled state when starting a session whose package is not enabled", async (t) => {

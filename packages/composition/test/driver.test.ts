@@ -447,6 +447,7 @@ function queueRetrospective(
     readonly expectedStages?: number;
     readonly closedStagesWithoutMilestone?: number;
     readonly reaffirmsWithoutMilestone?: number;
+    readonly idleWaitMs?: number;
     readonly recentStages?: ReadonlyArray<{
       readonly workspaceId: string;
       readonly goalKind: "gathering" | "production" | "exploration" | "construction" | "combat" | "general";
@@ -461,6 +462,7 @@ function queueRetrospective(
       readonly stagesInterruptedBySetback: number;
       readonly closedStages?: number;
       readonly reworkOnlineMs?: number;
+      readonly idleWaitMs?: number;
     };
   } = {}
 ) {
@@ -739,7 +741,7 @@ describe("Session Driver", () => {
     );
     assert.match(
       summary.note,
-      /you may make read-only queries \(resource__query for knowledge\/spatial, cognitive__analyze\)/
+      /you may make read-only queries \(resource__query for knowledge\/spatial, or load cognitive-learning for cognitive__analyze\)/
     );
     assert.match(
       summary.note,
@@ -836,7 +838,7 @@ describe("Session Driver", () => {
           ],
         },
         openAgendaItems: [
-          { id: "ag_10", kind: "goal", horizon: "soon", text: "Return via old gate", note: "Wrong dim coords" },
+          { id: "ag_10", kind: "goal", horizon: "soon", text: "Return via old gate", note: "Wrong dim coords", due: true },
         ],
         durableDepletions: [
           { resource: "tier1_tool", depletedCount: 7, replacedCount: 7, unitMaxDurability: 250, onlineMinutes: 180 },
@@ -848,6 +850,7 @@ describe("Session Driver", () => {
     queueRetrospective(service, undefined, {
       expectedStages: 3,
       closedStagesWithoutMilestone: 8,
+      idleWaitMs: 720_000,
       projectSinceLastMilestone: {
         onlineMs: 3_600_000,
         approachSwitches: 3,
@@ -855,6 +858,7 @@ describe("Session Driver", () => {
         stagesInterruptedBySetback: 4,
         closedStages: 15,
         reworkOnlineMs: 2_100_000,
+        idleWaitMs: 1_080_000,
       },
     });
     t.after(() => driver.stop(key));
@@ -870,6 +874,7 @@ describe("Session Driver", () => {
       readonly approachLedger: {
         readonly expectedStages?: number;
         readonly stageBudgetOverrunRatio?: number;
+        readonly idleWaitMinutes?: number;
         readonly projectSinceLastMilestone?: unknown;
       };
       readonly exploredEnvelope?: unknown;
@@ -887,6 +892,7 @@ describe("Session Driver", () => {
     };
     assert.equal(parsed.approachLedger.expectedStages, 3);
     assert.equal(parsed.approachLedger.stageBudgetOverrunRatio, 2.7);
+    assert.equal(parsed.approachLedger.idleWaitMinutes, 12);
     assert.deepEqual(parsed.exploredEnvelope, {
       space: "overworld",
       origin: [0, 64, 0],
@@ -905,6 +911,7 @@ describe("Session Driver", () => {
       stagesInterruptedBySetback: 4,
       closedStages: 15,
       reworkMinutes: 35,
+      idleWaitMinutes: 18,
     });
     assert.deepEqual(parsed.droppedAgendaAlternatives, [
       { id: "ag_4", text: "Craft wool from spider string", note: "Fallback if no sheep" },
@@ -945,7 +952,7 @@ describe("Session Driver", () => {
       ],
     });
     assert.deepEqual(parsed.openAgendaItems, [
-      { id: "ag_10", kind: "goal", horizon: "soon", text: "Return via old gate", note: "Wrong dim coords" },
+      { id: "ag_10", kind: "goal", horizon: "soon", text: "Return via old gate", note: "Wrong dim coords", due: true },
     ]);
     assert.match(parsed.note ?? "", /Explicitly audit persisted state:.*stageCurrentMethod.*removeConstraintIds.*removeAnchorIds.*removeFindingIds.*memory__retire/);
     assert.match(parsed.note ?? "", /empty or zero yield.*scoped negative finding/);

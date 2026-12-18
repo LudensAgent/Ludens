@@ -244,6 +244,8 @@ export interface ApproachExpenditureLedgerFact {
   readonly stagesSinceLastRetrospective: number;
   readonly totalOnlineMs: number;
   readonly reworkAndUpkeepOnlineMs: number;
+  /** Scheduled idle wait accumulated in this approach scope (ms). */
+  readonly idleWaitMs?: number;
   readonly totalMovementOnlineMs: number;
   readonly totalKnownCommuteM: number;
   readonly detourCount: number;
@@ -264,6 +266,7 @@ export interface ApproachExpenditureLedgerFact {
     readonly stagesInterruptedBySetback: number;
     readonly closedStages?: number;
     readonly reworkOnlineMs?: number;
+    readonly idleWaitMs?: number;
   };
   /** Times the Agent reaffirmed the current approach within this scope without advancing a parent milestone. */
   readonly reaffirmsWithoutMilestone?: number;
@@ -713,7 +716,8 @@ function projectApproachLedgerLine(
 ) {
   if (fact?.projectWorkspaceId !== projectWorkspaceId) return undefined;
   const projectSince = fact.projectSinceLastMilestone;
-  if (fact.closedStagesWithoutMilestone < 1 && projectSince === undefined) return undefined;
+  const hasIdleWait = fact.idleWaitMs !== undefined && fact.idleWaitMs >= 60_000;
+  if (fact.closedStagesWithoutMilestone < 1 && projectSince === undefined && !hasIdleWait) return undefined;
   const { closedStagesWithoutMilestone: stages, topLosses } = fact;
   const duration = (ms: number) => ms === 0 ? "0min" : approximateDuration(ms / 1000);
   const milestoneSuffix = projectSince === undefined
@@ -726,6 +730,9 @@ function projectApproachLedgerLine(
         ...(projectSince.reworkOnlineMs !== undefined && projectSince.reworkOnlineMs > 0
           ? [`${duration(projectSince.reworkOnlineMs)} rework/upkeep`]
           : []),
+        ...(projectSince.idleWaitMs !== undefined && projectSince.idleWaitMs >= 60_000
+          ? [`${duration(projectSince.idleWaitMs)} idle wait`]
+          : []),
         ...(projectSince.approachSwitches > 0
           ? [`${projectSince.approachSwitches} approach ${projectSince.approachSwitches === 1 ? "switch" : "switches"}`]
           : []),
@@ -735,8 +742,11 @@ function projectApproachLedgerLine(
       ].join(", ")}`;
   const id = fact.approachId === undefined ? "" : ` (${clipProjectText(fact.approachId.replace(/\s+/g, " "), 24)})`;
   if (stages < 1) {
+    const idlePart = fact.idleWaitMs !== undefined && fact.idleWaitMs >= 60_000
+      ? `, ${duration(fact.idleWaitMs)} idle wait`
+      : "";
     return clipProjectText(
-      `- Approach ledger${id}: 0 closed stages in current approach${milestoneSuffix}`,
+      `- Approach ledger${id}: 0 closed stages in current approach${idlePart}${milestoneSuffix}`,
       expanded ? MAX_EXPANDED_APPROACH_LEDGER_CHARS : MAX_APPROACH_LEDGER_CHARS
     );
   }
@@ -748,6 +758,9 @@ function projectApproachLedgerLine(
     `${duration(fact.totalOnlineMs)} online`,
     `${duration(fact.reworkAndUpkeepOnlineMs)} rework/upkeep`,
   ];
+  if (fact.idleWaitMs !== undefined && fact.idleWaitMs >= 60_000) {
+    details.push(`${duration(fact.idleWaitMs)} idle wait`);
+  }
   if (fact.totalKnownCommuteM > 0) details.push(`${fact.totalKnownCommuteM < 1 ? "<1" : Math.round(fact.totalKnownCommuteM)}m known commute`);
   if (fact.setbackCount > 0) details.push(`${fact.setbackCount} ${fact.setbackCount === 1 ? "setback" : "setbacks"}`);
   if ((fact.reaffirmsWithoutMilestone ?? 0) > 0) {
@@ -1061,6 +1074,38 @@ function formatAgendaAgeBucket(ageMs: number): string {
       : `${Math.floor(ageMs / 60_000)}m`;
 }
 
+function formatStaticReminderDelay(delayMs: number): string {
+  const sec = Math.max(1, Math.round(delayMs / 1_000));
+  if (sec < 60 || (sec < 120 && sec % 60 !== 0)) return `+${sec}s`;
+  if (sec < 3_600) return `+${Math.round(sec / 60)}m`;
+  return `+${Math.round(sec / 3_600)}h`;
+}
+
+function dueAgendaLine(runtimeFacts?: WorkspaceRuntimeFacts): string | undefined {
+  const now = runtimeFacts?.now;
+  const agendas = runtimeFacts?.openAgendas;
+  if (now === undefined || !Number.isFinite(now) || agendas === undefined || agendas.length === 0) {
+    return undefined;
+  }
+  const dueItems = agendas
+    .filter((item) => item.status === "open" && item.checkAfterAt !== undefined && now >= item.checkAfterAt)
+    .sort((a, b) => (a.checkAfterAt ?? 0) - (b.checkAfterAt ?? 0));
+  if (dueItems.length === 0) return undefined;
+  const rendered = dueItems.slice(0, 3).map((item) => {
+    const text = truncateOverviewText(item.text.replace(/\s+/g, " "), 72);
+    const overdueMs = now - item.checkAfterAt!;
+    const overdueMin = Math.floor(overdueMs / 60_000);
+    const overdueTag = overdueMin >= 60
+      ? ` (+${Math.floor(overdueMin / 60)}h)`
+      : overdueMin >= 1
+        ? ` (+${overdueMin}m)`
+        : "";
+    return `${item.id} [DUE] ${text}${overdueTag}`;
+  });
+  const suffix = dueItems.length > 3 ? ` (+${dueItems.length - 3} more)` : "";
+  return `Due agenda: ${rendered.join("; ")}${suffix}`;
+}
+
 function continuityBody(
   limits: WorkingContextLimits,
   runtimeFacts?: WorkspaceRuntimeFacts,
@@ -1125,7 +1170,11 @@ function continuityBody(
             : preStageAgeMs !== undefined && preStageAgeMs >= 15 * 60_000
               ? `, pre-stage ${formatAgendaAgeBucket(preStageAgeMs)}`
               : "";
-        agenda.push(`- ${item.id} [${item.kind}, ${item.horizon}${ageTag}]: ${text}${note}`);
+        const reminderTag =
+          item.checkAfterAt !== undefined && item.updatedAt !== undefined && item.checkAfterAt > item.updatedAt
+            ? `, check ${formatStaticReminderDelay(item.checkAfterAt - item.updatedAt)}`
+            : "";
+        agenda.push(`- ${item.id} [${item.kind}, ${item.horizon}${ageTag}${reminderTag}]: ${text}${note}`);
       }
     }
   }
@@ -2531,6 +2580,12 @@ function workingContextLines(
   }
   const switchFact = goalSwitchingFact(runtimeFacts);
   if (switchFact) focus(switchFact);
+  const dueAgenda = dueAgendaLine(runtimeFacts);
+  let dueAgendaFocusLine: (typeof lines)[number] | undefined;
+  if (dueAgenda) {
+    focus(dueAgenda);
+    dueAgendaFocusLine = lines.at(-1);
+  }
   const perimeterFact = facilityPerimeterFact(runtimeFacts);
   if (perimeterFact && workspace.horizon !== "project" &&
     (checklistComplete || allBlocked || workspace.detour !== undefined ||
@@ -2583,11 +2638,12 @@ function workingContextLines(
         ? [
             currentMethodLine,
             setbackFactLine,
+            dueAgendaFocusLine,
             planStabilityLine,
             progressFactLine,
             recentFindingsFocusLine,
           ]
-        : [currentMethodLine, setbackFactLine];
+        : [currentMethodLine, setbackFactLine, dueAgendaFocusLine];
       let protectedBudget = 0;
       for (const candidate of candidates) {
         if (candidate === undefined) continue;
@@ -2997,12 +3053,13 @@ export function mergeNoActiveWorkspaceFocus(
   const body = [header?.bodyText, continuity].filter(Boolean).join("\n");
   const guidance = 'No active stage workspace. Use context__workspace to resume a suspended stage (operation: select, reopen: true) or create a bounded horizon:"stage" workspace.';
   const readiness = hasContinuity && carriedReadinessFact(runtimeFacts);
+  const dueAgenda = dueAgendaLine(runtimeFacts);
   const access = parent?.lifecycle === "open" ? localAccessFrictionFact(runtimeFacts) : undefined;
   return {
     ...base,
     ...(body ? { stateBody: [base.stateBody, body].filter(Boolean).join("\n\n") } : {}),
     stateSummary: [base.stateSummary, [hasContinuity && guidance, header?.liveFocus, rework, depletion, storage,
-      readiness, perimeterFact, access, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
+      readiness, dueAgenda, perimeterFact, access, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
   };
 }
 
