@@ -51,6 +51,8 @@ export interface SessionStateRecord {
   readonly profileId: string;
   readonly profileRevision: number;
   readonly packageId: string;
+  /** Pinned adapter package version bound to this Session (absent on legacy records). */
+  readonly adapterVersion?: string;
   readonly worldKey: string;
   readonly memoryPartition: MemoryPartitionScope;
   readonly world: AdapterWorldIdentity;
@@ -242,6 +244,7 @@ function parseRecord(value: unknown): SessionStateRecord {
     value,
     "carryOverFromCoreSessionId"
   );
+  const adapterVersion = optionalString(value, "adapterVersion");
   const lastError = optionalString(value, "lastError");
   return {
     sessionKey: requiredString(value, "sessionKey"),
@@ -253,6 +256,7 @@ function parseRecord(value: unknown): SessionStateRecord {
     profileId: requiredString(value, "profileId"),
     profileRevision: requiredNumber(value, "profileRevision"),
     packageId: requiredString(value, "packageId"),
+    ...(adapterVersion === undefined ? {} : { adapterVersion }),
     worldKey: requiredString(value, "worldKey"),
     memoryPartition: partition(value.memoryPartition),
     world: world(value.world),

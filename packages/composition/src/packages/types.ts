@@ -135,6 +135,71 @@ export interface PackageRecord {
 export interface PackageStateSnapshot {
   readonly revision: number;
   readonly packages: Readonly<Record<string, PackageRecord>>;
+  /** Preferred default version per packageId when multiple versions coexist. */
+  readonly defaultVersions?: Readonly<Record<string, string>>;
+}
+
+/**
+ * Canonical slot key for a versioned package record (`<packageId>@<packageVersion>`).
+ */
+export function packageSlotKey(
+  packageId: string,
+  packageVersion: string
+): string {
+  return `${packageId}@${packageVersion}`;
+}
+
+/**
+ * Parses either a bare `packageId` or a versioned `<packageId>@<packageVersion>` slot key.
+ */
+export function parsePackageSlotKey(key: string): {
+  readonly packageId: string;
+  readonly packageVersion?: string;
+} {
+  const separator = key.indexOf("@");
+  if (separator < 0) {
+    return { packageId: key };
+  }
+  return {
+    packageId: key.slice(0, separator),
+    packageVersion: key.slice(separator + 1),
+  };
+}
+
+/**
+ * Lightweight semver-aware comparator for ordering installed adapter versions.
+ * Numeric `major.minor.patch` tuples compare numerically; prerelease tags sort
+ * before release versions of the same core tuple; non-semver versions fall back
+ * to lexicographic ordering.
+ */
+export function comparePackageVersions(left: string, right: string): number {
+  if (left === right) {
+    return 0;
+  }
+  const semverPattern = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+  const leftMatch = semverPattern.exec(left);
+  const rightMatch = semverPattern.exec(right);
+  if (leftMatch === null || rightMatch === null) {
+    return left.localeCompare(right);
+  }
+  for (let i = 1; i <= 3; i += 1) {
+    const diff = Number(leftMatch[i]) - Number(rightMatch[i]);
+    if (diff !== 0) {
+      return diff;
+    }
+  }
+  const leftPre = leftMatch[4];
+  const rightPre = rightMatch[4];
+  if (leftPre === undefined && rightPre === undefined) {
+    return 0;
+  }
+  if (leftPre === undefined) {
+    return 1;
+  }
+  if (rightPre === undefined) {
+    return -1;
+  }
+  return leftPre.localeCompare(rightPre);
 }
 
 export interface PackageDependency {
@@ -318,6 +383,10 @@ export type LifecycleResult =
 export interface CatalogEntry {
   readonly packageId: string;
   readonly packageVersion: string;
+  /** Canonical `<packageId>@<packageVersion>` key when multiple versions coexist. */
+  readonly slotKey?: string;
+  /** True when this version is the preferred default for newly created Sessions. */
+  readonly isDefault?: boolean;
   readonly adapterId: string;
   readonly gameId: string;
   readonly moduleId: string;
@@ -373,14 +442,46 @@ export type ActivationOutcome =
 
 export interface PackageLifecycle {
   listCatalog(): Promise<readonly CatalogEntry[]>;
-  inspect(packageId: string): Promise<PackageDetail>;
-  plan(packageId: string): Promise<PlanOutcome>;
-  install(packageId: string, actor: OperatorRef): Promise<LifecycleResult>;
-  enable(packageId: string, actor: OperatorRef): Promise<LifecycleResult>;
-  disable(packageId: string, actor: OperatorRef): Promise<LifecycleResult>;
-  uninstall(packageId: string, actor: OperatorRef): Promise<LifecycleResult>;
-  upgrade(packageId: string, actor: OperatorRef): Promise<LifecycleResult>;
-  retry(packageId: string, actor: OperatorRef): Promise<LifecycleResult>;
+  inspect(packageId: string, packageVersion?: string): Promise<PackageDetail>;
+  plan(packageId: string, packageVersion?: string): Promise<PlanOutcome>;
+  install(
+    packageId: string,
+    actor: OperatorRef,
+    packageVersion?: string
+  ): Promise<LifecycleResult>;
+  enable(
+    packageId: string,
+    actor: OperatorRef,
+    packageVersion?: string
+  ): Promise<LifecycleResult>;
+  disable(
+    packageId: string,
+    actor: OperatorRef,
+    packageVersion?: string
+  ): Promise<LifecycleResult>;
+  uninstall(
+    packageId: string,
+    actor: OperatorRef,
+    packageVersion?: string
+  ): Promise<LifecycleResult>;
+  upgrade(
+    packageId: string,
+    actor: OperatorRef,
+    packageVersion?: string
+  ): Promise<LifecycleResult>;
+  retry(
+    packageId: string,
+    actor: OperatorRef,
+    packageVersion?: string
+  ): Promise<LifecycleResult>;
+  /** Sets the preferred default version for newly created Sessions of `packageId`. */
+  setDefaultVersion(
+    packageId: string,
+    packageVersion: string,
+    actor: OperatorRef
+  ): Promise<LifecycleResult>;
+  /** Returns the effective default version for `packageId`, if any is known. */
+  getDefaultVersion(packageId: string): string | undefined;
   /**
    * Final TOCTOU check before a Session runtime is created. Not part of the
    * operator API; F2-T4 uses it to derive visible namespaces and knowledge

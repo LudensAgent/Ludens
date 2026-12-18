@@ -42,21 +42,23 @@ import { createPackageLoader } from "@ludensagent/composition/packages/loader";
 import { createSerialQueue } from "@ludensagent/composition/packages/serialize";
 import { PackageStateError } from "@ludensagent/composition/packages/state-store";
 import type { PackageStateStore } from "@ludensagent/composition/packages/state-store";
-import type {
-  ActivationOutcome,
-  BaseSkillPlan,
-  CatalogEntry,
-  InstallPlan,
-  InstallStep,
-  LifecycleResult,
-  OperatorRef,
-  PackageBaseRegistrationRecord,
-  PackageDetail,
-  PackageErrorCode,
-  PackageLifecycle,
-  PackageRecord,
-  PackageRegistrationDetail,
-  PlanOutcome,
+import {
+  comparePackageVersions,
+  packageSlotKey,
+  type ActivationOutcome,
+  type BaseSkillPlan,
+  type CatalogEntry,
+  type InstallPlan,
+  type InstallStep,
+  type LifecycleResult,
+  type OperatorRef,
+  type PackageBaseRegistrationRecord,
+  type PackageDetail,
+  type PackageErrorCode,
+  type PackageLifecycle,
+  type PackageRecord,
+  type PackageRegistrationDetail,
+  type PlanOutcome,
 } from "@ludensagent/composition/packages/types";
 
 export interface PackageLifecycleOptions {
@@ -68,7 +70,11 @@ export interface PackageLifecycleOptions {
   /** Shared deployment gate; a private one is created when omitted. */
   readonly gate?: AdmissionGate;
   /** Active-Session seam; F4 supplies the real query. Defaults to none. */
-  readonly isPackageInUse?: (packageId: string) => boolean | Promise<boolean>;
+  readonly isPackageInUse?: (
+    packageId: string,
+    packageVersion?: string,
+    options?: { readonly includeStopped?: boolean }
+  ) => boolean | Promise<boolean>;
   readonly clock?: () => number;
   readonly now?: () => string;
   readonly publishBase?: boolean;
@@ -290,8 +296,75 @@ export function createPackageLifecycle(
 
   const { serialize } = createSerialQueue();
 
-  const recordOf = (packageId: string): PackageRecord | undefined =>
-    stateStore.read().packages[packageId];
+  const packageRecordsFor = (packageId: string): readonly PackageRecord[] =>
+    Object.values(stateStore.read().packages)
+      .filter((record) => record.packageId === packageId)
+      .sort((left, right) =>
+        comparePackageVersions(left.packageVersion, right.packageVersion)
+      );
+
+  const resolveDefaultVersion = (packageId: string): string | undefined => {
+    const snapshot = stateStore.read();
+    const configured = snapshot.defaultVersions?.[packageId];
+    if (configured !== undefined) {
+      const hasConfigured =
+        catalog.get(packageId, configured) !== undefined ||
+        Object.values(snapshot.packages).some(
+          (record) =>
+            record.packageId === packageId && record.packageVersion === configured
+        );
+      if (hasConfigured) {
+        return configured;
+      }
+    }
+    const enabledRecords = packageRecordsFor(packageId).filter(
+      (record) => record.state === "enabled"
+    );
+    if (enabledRecords.length > 0) {
+      return enabledRecords[enabledRecords.length - 1]!.packageVersion;
+    }
+    const catalogVersions = catalog.listVersions(packageId);
+    if (catalogVersions.length > 0) {
+      return catalogVersions[catalogVersions.length - 1]!.packageVersion;
+    }
+    const allRecords = packageRecordsFor(packageId);
+    return allRecords[allRecords.length - 1]?.packageVersion;
+  };
+
+  const recordOf = (
+    packageId: string,
+    packageVersion?: string
+  ): PackageRecord | undefined => {
+    const snapshot = stateStore.read();
+    if (packageVersion !== undefined) {
+      const bySlot = snapshot.packages[packageSlotKey(packageId, packageVersion)];
+      if (bySlot !== undefined) {
+        return bySlot;
+      }
+      const legacy = snapshot.packages[packageId];
+      if (legacy !== undefined && legacy.packageVersion === packageVersion) {
+        return legacy;
+      }
+      return Object.values(snapshot.packages).find(
+        (record) =>
+          record.packageId === packageId &&
+          record.packageVersion === packageVersion
+      );
+    }
+    const defaultVersion = snapshot.defaultVersions?.[packageId];
+    if (defaultVersion !== undefined) {
+      const preferred = recordOf(packageId, defaultVersion);
+      if (preferred !== undefined) {
+        return preferred;
+      }
+    }
+    const bare = snapshot.packages[packageId];
+    if (bare !== undefined) {
+      return bare;
+    }
+    const allRecords = packageRecordsFor(packageId);
+    return allRecords[allRecords.length - 1];
+  };
 
   /** Runs one operator action under the gate and maps gate/store failures. */
   const runGated = async (
@@ -312,14 +385,65 @@ export function createPackageLifecycle(
     }
   };
 
-  const save = async (record: PackageRecord): Promise<void> => {
-    await stateStore.mutate((current) => ({
-      next: {
-        revision: current.revision + 1,
-        packages: { ...current.packages, [record.packageId]: record },
-      },
-      value: undefined,
-    }));
+  const save = async (
+    record: PackageRecord,
+    saveOptions?: {
+      readonly replaceInPlace?: boolean;
+      readonly defaultVersion?: string | null;
+    }
+  ): Promise<void> => {
+    await stateStore.mutate((current) => {
+      const slotKey = packageSlotKey(record.packageId, record.packageVersion);
+      let storageKey: string;
+      if (current.packages[slotKey] !== undefined) {
+        storageKey = slotKey;
+      } else if (
+        current.packages[record.packageId] !== undefined &&
+        (current.packages[record.packageId]!.packageVersion ===
+          record.packageVersion ||
+          saveOptions?.replaceInPlace === true)
+      ) {
+        storageKey = record.packageId;
+      } else if (
+        Object.values(current.packages).some(
+          (other) => other.packageId === record.packageId
+        )
+      ) {
+        storageKey = slotKey;
+      } else {
+        storageKey = record.packageId;
+      }
+      const nextPackages = { ...current.packages, [storageKey]: record };
+      let nextDefaults: Record<string, string> | undefined =
+        current.defaultVersions === undefined
+          ? undefined
+          : { ...current.defaultVersions };
+      if (saveOptions?.defaultVersion !== undefined) {
+        if (saveOptions.defaultVersion === null) {
+          if (nextDefaults !== undefined) {
+            delete nextDefaults[record.packageId];
+            if (Object.keys(nextDefaults).length === 0) {
+              nextDefaults = undefined;
+            }
+          }
+        } else {
+          nextDefaults = {
+            ...(nextDefaults ?? {}),
+            [record.packageId]: saveOptions.defaultVersion,
+          };
+        }
+      }
+      return {
+        next: {
+          revision: current.revision + 1,
+          packages: nextPackages,
+          ...(nextDefaults === undefined
+            ? {}
+            : { defaultVersions: nextDefaults }),
+        },
+        value: undefined,
+      };
+    });
   };
 
   const contextFor = (
@@ -375,15 +499,19 @@ export function createPackageLifecycle(
 
   const planFor = async (
     packageId: string,
-    record: PackageRecord | undefined
+    record: PackageRecord | undefined,
+    packageVersion?: string
   ): Promise<PlanOutcome> => {
-    const entry = catalog.get(packageId);
+    const entry = catalog.get(packageId, packageVersion);
     if (entry === undefined) {
       return {
         ok: false,
         code: "not_found",
         step: "precheck",
-        reason: `package "${packageId}" is not in the adapter catalog`,
+        reason:
+          packageVersion === undefined
+            ? `package "${packageId}" is not in the adapter catalog`
+            : `package "${packageId}@${packageVersion}" is not in the adapter catalog`,
       };
     }
     return loader.plan(entry.module, { installed: record ?? null });
@@ -404,11 +532,9 @@ export function createPackageLifecycle(
   ): Promise<string | undefined> => {
     const refs = planContractRefs(plan);
     const mine = planContracts(plan);
-    for (const [otherId, other] of Object.entries(
-      stateStore.read().packages
-    )) {
+    for (const other of Object.values(stateStore.read().packages)) {
       if (
-        otherId === plan.packageId ||
+        other.packageId === plan.packageId ||
         (other.state !== "installed" && other.state !== "enabled")
       ) {
         continue;
@@ -417,9 +543,11 @@ export function createPackageLifecycle(
       if (shared.length === 0) {
         continue;
       }
-      const otherEntry = catalog.get(otherId);
+      const otherEntry =
+        catalog.get(other.packageId, other.packageVersion) ??
+        catalog.get(other.packageId);
       if (otherEntry === undefined) {
-        return `cannot revalidate installed package "${otherId}"`;
+        return `cannot revalidate installed package "${other.packageId}"`;
       }
       const otherPlan = await loader.plan(otherEntry.module, {
         installed: other,
@@ -429,7 +557,7 @@ export function createPackageLifecycle(
         otherPlan.plan.moduleDigest !== other.moduleDigest ||
         otherPlan.plan.manifestDigest !== other.manifestDigest
       ) {
-        return `cannot revalidate installed package "${otherId}"`;
+        return `cannot revalidate installed package "${other.packageId}"`;
       }
       const theirs = planContracts(otherPlan.plan);
       for (const ref of shared) {
@@ -437,7 +565,7 @@ export function createPackageLifecycle(
           canonicalizeJson(mine.get(ref), "contract") !==
           canonicalizeJson(theirs.get(ref), "contract")
         ) {
-          return `contract "${ref}" conflicts with package "${otherId}"`;
+          return `contract "${ref}" conflicts with package "${other.packageId}"`;
         }
       }
     }
@@ -446,16 +574,20 @@ export function createPackageLifecycle(
 
   const checkInUse = async (
     packageId: string,
+    packageVersion: string | undefined,
     step: InstallStep | undefined,
-    record: PackageRecord
+    record: PackageRecord,
+    includeStopped = false
   ): Promise<LifecycleResult | undefined> => {
     if (options.isPackageInUse === undefined) {
       return undefined;
     }
     let inUse: boolean;
     try {
-      inUse = await options.isPackageInUse(packageId);
-    } catch (error) {
+      inUse = await options.isPackageInUse(packageId, packageVersion, {
+        includeStopped,
+      });
+    } catch {
       return failure(
         "io_error",
         step,
@@ -509,18 +641,25 @@ export function createPackageLifecycle(
   const installWindow = async (
     packageId: string,
     actor: OperatorRef,
-    allowUpgrade = false
+    allowUpgrade = false,
+    packageVersion?: string
   ): Promise<LifecycleResult> => {
-    const existing = recordOf(packageId);
-    const outcome = await planFor(packageId, existing);
+    const existing = recordOf(packageId, packageVersion);
+    const outcome = await planFor(packageId, existing, packageVersion);
     if (!outcome.ok) {
       return failure(outcome.code, outcome.step, existing ?? null);
     }
     const plan = outcome.plan;
+    const siblingRecords = packageRecordsFor(packageId).filter(
+      (record) => record.packageVersion !== plan.packageVersion
+    );
+    const isMultiVersionSibling =
+      packageVersion !== undefined && siblingRecords.length > 0;
     const isUpgrade =
       allowUpgrade &&
       existing !== undefined &&
       (existing.state === "available" || existing.state === "install_failed");
+    const replaceInPlace = isUpgrade && packageVersion === undefined;
     if (
       existing !== undefined &&
       !isUpgrade &&
@@ -589,7 +728,7 @@ export function createPackageLifecycle(
         },
       ],
     };
-    await save(working);
+    await save(working, { replaceInPlace });
     if (!stepCompleted(priorForSteps ?? working, "precheck")) {
       working = {
         ...working,
@@ -603,7 +742,7 @@ export function createPackageLifecycle(
           },
         ],
       };
-      await save(working);
+      await save(working, { replaceInPlace });
     }
 
     const recordStep = async (
@@ -627,7 +766,7 @@ export function createPackageLifecycle(
           },
         ],
       };
-      await save(working);
+      await save(working, { replaceInPlace });
     };
 
     let currentStep: InstallStep = "knowledge";
@@ -740,24 +879,27 @@ export function createPackageLifecycle(
               continue;
             }
             let expectedRevision = 0;
-            if (isUpgrade) {
+            if (isUpgrade || isMultiVersionSibling) {
               const existingSummaries = await registry.listAuthorized(
                 { namespaces: [ref.namespace], includeCandidates: false },
                 readerContext(ref.namespace)
               );
-              const existingIdentity = existingSummaries.find(
+              const matchingIdentities = existingSummaries.filter(
                 (summary) =>
                   summary.namespace === ref.namespace &&
                   summary.skillId === ref.skillId
               );
-              if (existingIdentity !== undefined) {
+              for (const existingIdentity of matchingIdentities) {
                 const priorView = await readExact({
                   namespace: existingIdentity.namespace,
                   skillId: existingIdentity.skillId,
                   version: existingIdentity.version,
                   contentHash: existingIdentity.contentHash,
                 });
-                if (priorView !== null) {
+                if (
+                  priorView !== null &&
+                  priorView.aggregateRevision > expectedRevision
+                ) {
                   expectedRevision = priorView.aggregateRevision;
                 }
               }
@@ -1000,7 +1142,7 @@ export function createPackageLifecycle(
           },
         ],
       };
-      await save(working);
+      await save(working, { replaceInPlace });
       return { ok: true, record: working };
     } catch (error) {
       const mapped = mapStepError(error, currentStep);
@@ -1027,51 +1169,93 @@ export function createPackageLifecycle(
           },
         ],
       };
-      await save(working);
+      await save(working, { replaceInPlace });
       return failure(mapped.code, mapped.step, working);
     }
   };
 
-  const install = (packageId: string, actor: OperatorRef): Promise<LifecycleResult> =>
+  const install = (
+    packageId: string,
+    actor: OperatorRef,
+    packageVersion?: string
+  ): Promise<LifecycleResult> =>
     serialize(async () => {
-      const record = recordOf(packageId);
+      const record = recordOf(packageId, packageVersion);
       const state = record?.state ?? "available";
       if (state !== "available" && state !== "install_failed") {
         return failure("invalid_state", "precheck", record ?? null);
       }
       return runGated(
         "precheck",
-        () => installWindow(packageId, actor, false),
-        () => recordOf(packageId) ?? null
+        () => installWindow(packageId, actor, false, packageVersion),
+        () => recordOf(packageId, packageVersion) ?? null
       );
     });
 
-  const upgrade = (packageId: string, actor: OperatorRef): Promise<LifecycleResult> =>
+  const upgrade = (
+    packageId: string,
+    actor: OperatorRef,
+    packageVersion?: string
+  ): Promise<LifecycleResult> =>
     serialize(async () => {
-      const record = recordOf(packageId);
+      const record = recordOf(packageId, packageVersion);
       const state = record?.state ?? "available";
       if (state !== "available" && state !== "install_failed") {
         return failure("invalid_state", "precheck", record ?? null);
       }
       return runGated(
         "precheck",
-        () => installWindow(packageId, actor, true),
-        () => recordOf(packageId) ?? null
+        () => installWindow(packageId, actor, true, packageVersion),
+        () => recordOf(packageId, packageVersion) ?? null
       );
     });
+
+  const isSkillRefReferencedByOtherSlot = (
+    refKey: string,
+    excludingPackageId: string,
+    excludingVersion: string
+  ): boolean => {
+    const activeStates = new Set(["installing", "installed", "enabled"]);
+    for (const other of Object.values(stateStore.read().packages)) {
+      if (
+        other.packageId === excludingPackageId &&
+        other.packageVersion === excludingVersion
+      ) {
+        continue;
+      }
+      if (!activeStates.has(other.state)) {
+        continue;
+      }
+      if (
+        other.baseRegistrations.some(
+          (registration) => skillKey(registration.skillRef) === refKey
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const uninstallWindow = async (
     packageId: string,
-    actor: OperatorRef
+    actor: OperatorRef,
+    packageVersion?: string
   ): Promise<LifecycleResult> => {
-    const record = recordOf(packageId);
+    const record = recordOf(packageId, packageVersion);
     if (record === undefined) {
       return failure("not_found", "disable_releases", null);
     }
     if (record.state !== "installed" && record.state !== "uninstall_failed") {
       return failure("invalid_state", "disable_releases", record);
     }
-    const inUse = await checkInUse(packageId, "disable_releases", record);
+    const inUse = await checkInUse(
+      packageId,
+      record.packageVersion,
+      "disable_releases",
+      record,
+      true
+    );
     if (inUse !== undefined) {
       return inUse;
     }
@@ -1110,6 +1294,7 @@ export function createPackageLifecycle(
         ["registry.read", "registry.lifecycle"]
       );
       for (const registration of record.baseRegistrations) {
+        const refKey = skillKey(registration.skillRef);
         const view = await readExact(registration.skillRef);
         if (view === null) {
           throw new SagaFailure(
@@ -1118,6 +1303,28 @@ export function createPackageLifecycle(
             `base registration for ${registration.skillRef.skillId} is missing`
           );
         }
+        if (
+          isSkillRefReferencedByOtherSlot(
+            refKey,
+            record.packageId,
+            record.packageVersion
+          )
+        ) {
+          // Keep shared base skill releases active for sibling adapter versions.
+          const current =
+            view.releases[0]?.status ??
+            view.baseRegistration?.status ??
+            "active";
+          registrations.set(
+            refKey,
+            registrationRecord(
+              registration.skillRef,
+              registration.registrationId,
+              current
+            )
+          );
+          continue;
+        }
         const active = view.releases.filter(
           (release) =>
             release.status === "active" || release.status === "deprecated"
@@ -1125,7 +1332,7 @@ export function createPackageLifecycle(
         if (active.length === 0) {
           const current = view.releases[0]?.status ?? view.baseRegistration?.status ?? "registered";
           registrations.set(
-            skillKey(registration.skillRef),
+            refKey,
             registrationRecord(
               registration.skillRef,
               registration.registrationId,
@@ -1150,7 +1357,7 @@ export function createPackageLifecycle(
           context
         );
         registrations.set(
-          skillKey(registration.skillRef),
+          refKey,
           registrationRecord(
             registration.skillRef,
             registration.registrationId,
@@ -1176,7 +1383,23 @@ export function createPackageLifecycle(
           },
         ],
       };
-      await save(working);
+      const snapshot = stateStore.read();
+      let defaultUpdate: string | null | undefined;
+      if (snapshot.defaultVersions?.[packageId] === record.packageVersion) {
+        const remainingEnabled = packageRecordsFor(packageId).filter(
+          (other) =>
+            other.packageVersion !== record.packageVersion &&
+            other.state === "enabled"
+        );
+        defaultUpdate =
+          remainingEnabled.length > 0
+            ? remainingEnabled[remainingEnabled.length - 1]!.packageVersion
+            : null;
+      }
+      await save(
+        working,
+        defaultUpdate === undefined ? undefined : { defaultVersion: defaultUpdate }
+      );
       return { ok: true, record: working };
     } catch (error) {
       const mapped = mapStepError(error, "disable_releases");
@@ -1210,29 +1433,31 @@ export function createPackageLifecycle(
 
   const uninstall = (
     packageId: string,
-    actor: OperatorRef
+    actor: OperatorRef,
+    packageVersion?: string
   ): Promise<LifecycleResult> =>
     serialize(() =>
       runGated(
         "disable_releases",
-        () => uninstallWindow(packageId, actor),
-        () => recordOf(packageId) ?? null
+        () => uninstallWindow(packageId, actor, packageVersion),
+        () => recordOf(packageId, packageVersion) ?? null
       )
     );
 
   const enable = (
     packageId: string,
-    actor: OperatorRef
+    actor: OperatorRef,
+    packageVersion?: string
   ): Promise<LifecycleResult> =>
     serialize(async () => {
-      const record = recordOf(packageId);
+      const record = recordOf(packageId, packageVersion);
       if (record === undefined) {
         return failure("not_found", undefined, null);
       }
       if (record.state !== "installed") {
         return failure("invalid_state", undefined, record);
       }
-      const entry = catalog.get(packageId);
+      const entry = catalog.get(packageId, record.packageVersion) ?? catalog.get(packageId);
       if (entry === undefined) {
         return failure("not_found", undefined, record);
       }
@@ -1269,17 +1494,23 @@ export function createPackageLifecycle(
 
   const disable = (
     packageId: string,
-    actor: OperatorRef
+    actor: OperatorRef,
+    packageVersion?: string
   ): Promise<LifecycleResult> =>
     serialize(async () => {
-      const record = recordOf(packageId);
+      const record = recordOf(packageId, packageVersion);
       if (record === undefined) {
         return failure("not_found", undefined, null);
       }
       if (record.state !== "enabled") {
         return failure("invalid_state", undefined, record);
       }
-      const inUse = await checkInUse(packageId, undefined, record);
+      const inUse = await checkInUse(
+        packageId,
+        record.packageVersion,
+        undefined,
+        record
+      );
       if (inUse !== undefined) {
         return inUse;
       }
@@ -1311,7 +1542,23 @@ export function createPackageLifecycle(
                 : []),
             ],
           };
-          await save(next);
+          const snapshot = stateStore.read();
+          let defaultUpdate: string | null | undefined;
+          if (snapshot.defaultVersions?.[packageId] === record.packageVersion) {
+            const remainingEnabled = packageRecordsFor(packageId).filter(
+              (other) =>
+                other.packageVersion !== record.packageVersion &&
+                other.state === "enabled"
+            );
+            defaultUpdate =
+              remainingEnabled.length > 0
+                ? remainingEnabled[remainingEnabled.length - 1]!.packageVersion
+                : null;
+          }
+          await save(
+            next,
+            defaultUpdate === undefined ? undefined : { defaultVersion: defaultUpdate }
+          );
           return { ok: true as const, record: next };
         },
         () => record
@@ -1320,20 +1567,50 @@ export function createPackageLifecycle(
 
   const retry = (
     packageId: string,
-    actor: OperatorRef
+    actor: OperatorRef,
+    packageVersion?: string
   ): Promise<LifecycleResult> => {
-    const record = recordOf(packageId);
+    const record = recordOf(packageId, packageVersion);
     if (record === undefined) {
       return Promise.resolve(failure("not_found", undefined, null));
     }
     if (record.state === "install_failed") {
-      return install(packageId, actor);
+      return install(packageId, actor, packageVersion);
     }
     if (record.state === "uninstall_failed") {
-      return uninstall(packageId, actor);
+      return uninstall(packageId, actor, packageVersion);
     }
     return Promise.resolve(failure("invalid_state", undefined, record));
   };
+
+  const setDefaultVersion = (
+    packageId: string,
+    packageVersion: string,
+    actor: OperatorRef
+  ): Promise<LifecycleResult> =>
+    serialize(async () => {
+      const record = recordOf(packageId, packageVersion);
+      if (record === undefined) {
+        return failure("not_found", undefined, null);
+      }
+      if (record.state !== "enabled") {
+        return failure("invalid_state", undefined, record);
+      }
+      const next: PackageRecord = {
+        ...record,
+        history: [
+          ...record.history,
+          {
+            action: "set_default_version",
+            at: now(),
+            by: actor.actorId,
+            result: packageVersion,
+          },
+        ],
+      };
+      await save(next, { defaultVersion: packageVersion });
+      return { ok: true as const, record: next };
+    });
 
   const deriveNamespaces = (record: PackageRecord): readonly string[] => [
     ...new Set(record.baseRegistrations.map((entry) => entry.skillRef.namespace)),
@@ -1387,15 +1664,21 @@ export function createPackageLifecycle(
 
   return {
     async listCatalog(): Promise<readonly CatalogEntry[]> {
-      return catalog.list().map((entry) =>
-        toCatalogEntry(entry, recordOf(entry.packageId))
-      );
+      return catalog.list().map((entry) => {
+        const versionsForPkg = catalog.listVersions(entry.packageId);
+        const record =
+          recordOf(entry.packageId, entry.packageVersion) ??
+          (versionsForPkg.length === 1 ? recordOf(entry.packageId) : undefined);
+        return toCatalogEntry(entry, record, {
+          isDefault: resolveDefaultVersion(entry.packageId) === entry.packageVersion,
+        });
+      });
     },
 
-    async inspect(packageId): Promise<PackageDetail> {
-      const record = recordOf(packageId);
-      const entry = catalog.get(packageId);
-      const plan = await planFor(packageId, record);
+    async inspect(packageId, packageVersion): Promise<PackageDetail> {
+      const record = recordOf(packageId, packageVersion);
+      const entry = catalog.get(packageId, packageVersion);
+      const plan = await planFor(packageId, record, packageVersion);
       const registrations: PackageRegistrationDetail[] = [];
       for (const registration of record?.baseRegistrations ?? []) {
         const view = await readExact(registration.skillRef);
@@ -1412,15 +1695,21 @@ export function createPackageLifecycle(
       return {
         packageId,
         record: record ?? null,
-        catalog: entry === undefined ? null : toCatalogEntry(entry, record),
+        catalog:
+          entry === undefined
+            ? null
+            : toCatalogEntry(entry, record, {
+                isDefault:
+                  resolveDefaultVersion(entry.packageId) === entry.packageVersion,
+              }),
         plan,
         registrations,
         affectedDerivedSkills: await affectedDerivedSkills(record),
       };
     },
 
-    plan(packageId) {
-      return planFor(packageId, recordOf(packageId));
+    plan(packageId, packageVersion) {
+      return planFor(packageId, recordOf(packageId, packageVersion), packageVersion);
     },
 
     install,
@@ -1429,14 +1718,22 @@ export function createPackageLifecycle(
     uninstall,
     upgrade,
     retry,
+    setDefaultVersion,
+    getDefaultVersion(packageId) {
+      return resolveDefaultVersion(packageId);
+    },
 
     async resolveActivation(input): Promise<ActivationOutcome> {
-      const record = recordOf(input.packageId);
+      const exactRecord = recordOf(input.packageId, input.packageVersion);
+      const recordsForPkg = packageRecordsFor(input.packageId);
+      const record =
+        exactRecord ??
+        (recordsForPkg.length === 1 ? recordsForPkg[0] : undefined);
       if (record === undefined) {
         return {
           ok: false,
           code: "not_found",
-          reason: `package "${input.packageId}" is not installed`,
+          reason: `package "${input.packageId}@${input.packageVersion}" is not installed`,
         };
       }
       if (record.state !== "enabled") {
@@ -1467,7 +1764,9 @@ export function createPackageLifecycle(
           reason: "the enabled record has no matching operator approval",
         };
       }
-      const entry = catalog.get(input.packageId);
+      const entry =
+        catalog.get(input.packageId, input.packageVersion) ??
+        catalog.get(input.packageId);
       if (entry === undefined) {
         return {
           ok: false,

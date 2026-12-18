@@ -31,6 +31,7 @@ import type {
 } from "@ludensagent/cognitive-resources/world";
 import { createWorkerSqliteWorldModelProvider } from "@ludensagent/cognitive-resources/world-sqlite";
 import type { ContractDefinition } from "@ludensagent/capabilities/validation/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   createSkillRegistry,
   type LockedClosureValidator,
@@ -114,6 +115,8 @@ export function hindsightBankIdForScope(scope: MemoryPartitionScope): string {
 export interface SessionRegistryOpenOptions {
   readonly contracts?: readonly ContractDefinition[];
   readonly namespaces?: readonly string[];
+  /** Exact Base Skill refs belonging to this Session's bound adapter version. */
+  readonly allowedBaseRefs?: readonly SkillRef[];
   readonly lockedClosureValidator?:
     | LockedClosureValidator
     | ((layeredRegistry: SkillRegistry) => LockedClosureValidator);
@@ -186,6 +189,12 @@ export interface DeploymentStores {
    * be safely deleted on Windows and Unix alike.
    */
   releaseSession(sessionKey: string): Promise<void>;
+  /**
+   * Closes and evicts a cached memory provider handle for any partition scope
+   * (`session`, `world`, or `shared`) so consistent SQLite snapshots and
+   * restores can proceed without open handles.
+   */
+  releaseMemoryPartition?(scope: MemoryPartitionScope): Promise<void>;
   /** Names in the order this deployment closed owned resources. */
   readonly closeOrder: readonly string[];
   close(): Promise<void>;
@@ -780,14 +789,25 @@ export async function createDeploymentStores(
         const sessionKey = assertSafePathSegment(rawSessionKey, "sessionKey");
         const existing = sessionRegistries.get(sessionKey);
         if (existing !== undefined) {
-          if (
-            options !== undefined &&
-            (options.lockedClosureValidator !== undefined ||
-              (options.contracts !== undefined &&
-                options.namespaces !== undefined &&
-                options.namespaces.length > 0))
-          ) {
-            existing.closureOptions = options;
+          if (options !== undefined) {
+            const nextOptions: SessionRegistryOpenOptions = {
+              ...(existing.closureOptions ?? {}),
+              ...(options.lockedClosureValidator !== undefined
+                ? { lockedClosureValidator: options.lockedClosureValidator }
+                : {}),
+              ...(options.contracts !== undefined &&
+              options.namespaces !== undefined &&
+              options.namespaces.length > 0
+                ? {
+                    contracts: options.contracts,
+                    namespaces: options.namespaces,
+                  }
+                : {}),
+              ...(options.allowedBaseRefs !== undefined
+                ? { allowedBaseRefs: options.allowedBaseRefs }
+                : {}),
+            };
+            existing.closureOptions = nextOptions;
           }
           return existing.opening;
         }
@@ -842,6 +862,7 @@ export async function createDeploymentStores(
           store: createFileRegistryStore({
             filePath: join(sessionsDir, sessionKey, "skills", "registry.json"),
           }),
+          allowedBaseRefs: () => holder.closureOptions?.allowedBaseRefs,
           lockedClosureValidator: dynamicClosureValidator,
         });
         const opening = sessionRegistry.open().then(() => sessionRegistry);
@@ -1053,6 +1074,32 @@ export async function createDeploymentStores(
             errors,
             `failed to release session stores for ${sessionKey}`
           );
+        }
+      },
+      async releaseMemoryPartition(scope) {
+        let key: string;
+        if (scope.kind === "session") {
+          const sessionKey = assertSafePathSegment(
+            scope.sessionKey,
+            "sessionKey"
+          );
+          key = `session:${sessionKey}`;
+        } else if (scope.kind === "world") {
+          const profileId = assertSafePathSegment(scope.profileId, "profileId");
+          const worldKey = assertSafePathSegment(scope.worldKey, "worldKey");
+          key = `world:${profileId}:${worldKey}`;
+        } else {
+          const profileId = assertSafePathSegment(scope.profileId, "profileId");
+          key = `shared:${profileId}`;
+        }
+        const entry = memoryProviders.get(key);
+        if (entry === undefined) {
+          return;
+        }
+        memoryProviders.delete(key);
+        const value = await entry;
+        if (value.owned) {
+          await value.provider.close?.();
         }
       },
       async close() {

@@ -179,6 +179,12 @@ export interface SessionSpec {
   readonly profileRevision: number;
   /** Must be enabled in the F2 package lifecycle at start time. */
   readonly packageId: string;
+  /**
+   * Optional pinned adapter package version (for example `"0.1.0"` or `"0.1.1"`).
+   * When omitted on new sessions, SessionService binds the package's default
+   * version at creation time; legacy specs without it are backfilled on load.
+   */
+  readonly adapterVersion?: string;
   /** Validated by the adapter module's connection schema before use. */
   readonly connection: unknown;
   /** Operator-declared stable world/save identity. */
@@ -1243,6 +1249,17 @@ export function validateSessionSpec(input: unknown): SessionSpec {
     "profileRevision"
   );
   const packageId = assertIdentifier(input.packageId, "packageId");
+  const rawAdapterVersion = input.adapterVersion;
+  let adapterVersion: string | undefined;
+  if (rawAdapterVersion !== undefined) {
+    if (
+      typeof rawAdapterVersion !== "string" ||
+      !/^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(rawAdapterVersion)
+    ) {
+      invalid("adapterVersion must be a valid version string");
+    }
+    adapterVersion = rawAdapterVersion;
+  }
   const worldKey = assertIdentifier(input.worldKey, "worldKey");
   const connection = assertJsonConnection(input.connection);
   const brief = validateBrief(input.brief);
@@ -1256,6 +1273,7 @@ export function validateSessionSpec(input: unknown): SessionSpec {
     profileId,
     profileRevision,
     packageId,
+    ...(adapterVersion === undefined ? {} : { adapterVersion }),
     connection,
     worldKey,
     ...(brief === undefined ? {} : { brief }),

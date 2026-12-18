@@ -12,6 +12,7 @@
  * Skills, never on Derived Skills from another Session.
  */
 
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   RegistryError,
   createSkillRegistry,
@@ -24,11 +25,29 @@ import type { RegistryStore } from "@ludensagent/capabilities/storage/store";
 export interface SessionSkillRegistryOptions {
   readonly baseRegistry: SkillRegistry;
   readonly store: RegistryStore;
+  /**
+   * Optional allowlist (or dynamic resolver) of exact Base Skill refs visible
+   * to this Session. When multiple versions of the same adapter package
+   * coexist in `baseRegistry`, scoping by the Session's bound package record
+   * prevents a Session from seeing Base Skills from another version slot.
+   */
+  readonly allowedBaseRefs?:
+    | readonly SkillRef[]
+    | (() => readonly SkillRef[] | undefined);
   readonly lockedClosureValidator?:
     | LockedClosureValidator
     | ((layeredRegistry: SkillRegistry) => LockedClosureValidator);
   readonly clock?: () => string;
   readonly idFactory?: () => string;
+}
+
+function exactSkillRefKey(ref: {
+  readonly namespace: string;
+  readonly skillId: string;
+  readonly version: string;
+  readonly contentHash: string;
+}): string {
+  return `${ref.namespace}|${ref.skillId}|${ref.version}|${ref.contentHash}`;
 }
 
 function isNotFoundError(error: unknown): boolean {
@@ -70,9 +89,33 @@ export function createSessionSkillRegistry(
 
   const baseRegistry = options.baseRegistry;
 
+  const resolveAllowedBaseRefKeys = (): ReadonlySet<string> | undefined => {
+    const raw =
+      typeof options.allowedBaseRefs === "function"
+        ? options.allowedBaseRefs()
+        : options.allowedBaseRefs;
+    if (raw === undefined) {
+      return undefined;
+    }
+    return new Set(raw.map((ref) => exactSkillRefKey(ref)));
+  };
+
+  const isAllowedBaseRef = (ref: {
+    readonly namespace: string;
+    readonly skillId: string;
+    readonly version: string;
+    readonly contentHash: string;
+  }): boolean => {
+    const allowed = resolveAllowedBaseRefKeys();
+    return allowed === undefined || allowed.has(exactSkillRefKey(ref));
+  };
+
   const readBaseDefinition = async (
     ref: { readonly namespace: string; readonly skillId: string; readonly version: string; readonly contentHash: string }
   ) => {
+    if (!isAllowedBaseRef(ref)) {
+      return null;
+    }
     try {
       const view = await baseRegistry.getExact(ref, {
         actorId: "session-skill-registry",
@@ -150,6 +193,12 @@ export function createSessionSkillRegistry(
           throw error;
         }
       }
+      if (!isAllowedBaseRef(ref)) {
+        throw new RegistryError(
+          "not_found",
+          `skill ${ref.namespace}/${ref.skillId}@${ref.version} not found`
+        );
+      }
       const baseView = await baseRegistry.getExact(ref, context);
       if (baseView.definition.kind !== "base") {
         throw new RegistryError(
@@ -181,6 +230,7 @@ export function createSessionSkillRegistry(
     },
 
     async listAuthorized(scope, context) {
+      const allowed = resolveAllowedBaseRefKeys();
       const [baseSummaries, derivedSummaries] = await Promise.all([
         baseRegistry.listAuthorized(
           { ...scope, includeCandidates: false },
@@ -189,7 +239,11 @@ export function createSessionSkillRegistry(
         derivedRegistry.listAuthorized(scope, context),
       ]);
       return [
-        ...baseSummaries.filter((summary) => summary.kind === "base"),
+        ...baseSummaries.filter(
+          (summary) =>
+            summary.kind === "base" &&
+            (allowed === undefined || allowed.has(exactSkillRefKey(summary)))
+        ),
         ...derivedSummaries.filter((summary) => summary.kind === "derived"),
       ];
     },
@@ -226,13 +280,17 @@ export function createSessionSkillRegistry(
           context.readableNamespaces === undefined ||
           context.readableNamespaces.includes(namespace);
         if (readable) {
+          const allowed = resolveAllowedBaseRefKeys();
           const baseEntries = await baseRegistry.listAuthorized(
             { namespaces: [namespace], includeCandidates: false },
             baseReadContextFor(context, namespace)
           );
           if (
             baseEntries.some(
-              (entry) => entry.kind === "base" && entry.skillId === skillId
+              (entry) =>
+                entry.kind === "base" &&
+                entry.skillId === skillId &&
+                (allowed === undefined || allowed.has(exactSkillRefKey(entry)))
             )
           ) {
             throw new RegistryError(

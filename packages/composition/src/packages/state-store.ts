@@ -20,6 +20,7 @@ import { createSerialQueue } from "@ludensagent/composition/packages/serialize";
 import {
   INSTALL_STEPS,
   PACKAGE_STATES,
+  parsePackageSlotKey,
   type InstallStep,
   type PackageAllowlistEntry,
   type PackageHistoryEntry,
@@ -82,6 +83,8 @@ function corrupt(reason: string): never {
 
 /** Same identifier rule as the package manifest; also rejects `__proto__`. */
 const PACKAGE_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/;
+/** Safe package version rule for versioned slot keys and defaultVersions entries. */
+const PACKAGE_VERSION = /^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/;
 
 function knownKeys(
   value: Readonly<Record<string, unknown>>,
@@ -190,10 +193,12 @@ function parseAllowlist(
 }
 
 function parseRecord(
-  packageId: string,
+  slotKey: string,
+  expectedPackageId: string,
+  expectedVersion: string | undefined,
   value: unknown
 ): PackageRecord {
-  const path = `packages.${packageId}`;
+  const path = `packages.${slotKey}`;
   if (!isRecord(value)) {
     return corrupt(`${path} must be an object`);
   }
@@ -217,8 +222,12 @@ function parseRecord(
     ],
     path
   );
-  if (value.packageId !== packageId) {
+  if (value.packageId !== expectedPackageId) {
     return corrupt(`${path}.packageId must equal its key`);
+  }
+  const packageVersion = stringAt(value, "packageVersion", path);
+  if (expectedVersion !== undefined && packageVersion !== expectedVersion) {
+    return corrupt(`${path}.packageVersion must equal its slot key version`);
   }
   const state = value.state;
   if (
@@ -235,8 +244,8 @@ function parseRecord(
   }
   const allowlist = parseAllowlist(value.allowlist, `${path}.allowlist`);
   return deepFreeze({
-    packageId,
-    packageVersion: stringAt(value, "packageVersion", path),
+    packageId: expectedPackageId,
+    packageVersion,
     adapterId: stringAt(value, "adapterId", path),
     moduleId: stringAt(value, "moduleId", path),
     runtimeVersion: stringAt(value, "runtimeVersion", path),
@@ -302,12 +311,34 @@ function parseRecord(
   });
 }
 
+function parseDefaultVersions(
+  value: unknown
+): Readonly<Record<string, string>> | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isRecord(value)) {
+    return corrupt("defaultVersions must be an object");
+  }
+  const out: Record<string, string> = {};
+  for (const [packageId, version] of Object.entries(value)) {
+    if (!PACKAGE_ID.test(packageId)) {
+      return corrupt(`defaultVersions key "${packageId}" is not a valid packageId`);
+    }
+    if (typeof version !== "string" || !PACKAGE_VERSION.test(version)) {
+      return corrupt(`defaultVersions.${packageId} is not a valid packageVersion`);
+    }
+    out[packageId] = version;
+  }
+  return Object.keys(out).length === 0 ? undefined : out;
+}
+
 function parseSnapshot(value: unknown): PackageStateSnapshot {
   if (!isRecord(value)) {
     return corrupt("package state must be an object");
   }
   for (const key of Object.keys(value)) {
-    if (key !== "revision" && key !== "packages") {
+    if (key !== "revision" && key !== "packages" && key !== "defaultVersions") {
       return corrupt(`unexpected top-level field "${key}"`);
     }
   }
@@ -323,13 +354,30 @@ function parseSnapshot(value: unknown): PackageStateSnapshot {
     return corrupt("packages must be an object");
   }
   const packages: Record<string, PackageRecord> = {};
-  for (const [packageId, entry] of Object.entries(value.packages)) {
-    if (!PACKAGE_ID.test(packageId)) {
-      return corrupt(`packages key "${packageId}" is not a valid packageId`);
+  for (const [slotKey, entry] of Object.entries(value.packages)) {
+    const parsed = parsePackageSlotKey(slotKey);
+    if (!PACKAGE_ID.test(parsed.packageId)) {
+      return corrupt(`packages key "${slotKey}" is not a valid packageId`);
     }
-    packages[packageId] = parseRecord(packageId, entry);
+    if (
+      parsed.packageVersion !== undefined &&
+      !PACKAGE_VERSION.test(parsed.packageVersion)
+    ) {
+      return corrupt(`packages key "${slotKey}" has an invalid packageVersion`);
+    }
+    packages[slotKey] = parseRecord(
+      slotKey,
+      parsed.packageId,
+      parsed.packageVersion,
+      entry
+    );
   }
-  return deepFreeze({ revision, packages });
+  const defaultVersions = parseDefaultVersions(value.defaultVersions);
+  return deepFreeze({
+    revision,
+    packages,
+    ...(defaultVersions === undefined ? {} : { defaultVersions }),
+  });
 }
 
 const EMPTY_STATE: PackageStateSnapshot = deepFreeze({
@@ -444,6 +492,9 @@ export function createPackageStateStore(
       const next: PackageStateSnapshot = {
         revision: disk.revision + 1,
         packages: normalized.packages,
+        ...(disk.defaultVersions === undefined
+          ? {}
+          : { defaultVersions: disk.defaultVersions }),
       };
       await writeAtomic(next);
       state = next;

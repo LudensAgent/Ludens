@@ -14,11 +14,13 @@ import {
   createPackageLoader,
   type TrustedModuleFacts,
 } from "@ludensagent/composition/packages/loader";
-import type {
-  CatalogEntry,
-  GamePackageManifest,
-  PackageErrorCode,
-  PackageRecord,
+import {
+  comparePackageVersions,
+  packageSlotKey,
+  type CatalogEntry,
+  type GamePackageManifest,
+  type PackageErrorCode,
+  type PackageRecord,
 } from "@ludensagent/composition/packages/types";
 
 export interface CatalogAdapterPackage {
@@ -27,6 +29,7 @@ export interface CatalogAdapterPackage {
   readonly contracts: readonly ContractDefinition[];
   readonly packageId: string;
   readonly packageVersion: string;
+  readonly slotKey: string;
   readonly adapterId: string;
   readonly gameId: string;
   readonly moduleId: string;
@@ -35,15 +38,35 @@ export interface CatalogAdapterPackage {
   readonly manifestDigest: string;
 }
 
+export interface RegisterModuleOptions {
+  /**
+   * When true (used by local-path adapter reloads), replaces an existing entry
+   * with the same `(packageId, packageVersion)` even when its digests changed.
+   */
+  readonly replaceVersion?: boolean;
+}
+
 export interface AdapterCatalog {
   list(): readonly CatalogAdapterPackage[];
-  get(packageId: string): CatalogAdapterPackage | undefined;
+  /**
+   * Returns a specific version when `packageVersion` is provided, or the
+   * highest-versioned catalog entry for `packageId` when omitted.
+   */
+  get(
+    packageId: string,
+    packageVersion?: string
+  ): CatalogAdapterPackage | undefined;
+  /** Lists all registered version entries for `packageId`, ordered oldest to newest. */
+  listVersions(packageId: string): readonly CatalogAdapterPackage[];
   /**
    * Dynamically registers an operator-installed adapter module after running
    * the full package loader validation. Returns the existing entry when an
-   * identical package + digests is already registered.
+   * identical package + version + digests is already registered.
    */
-  register?(module: GameAdapterModule): Promise<CatalogAdapterPackage>;
+  register?(
+    module: GameAdapterModule,
+    options?: RegisterModuleOptions
+  ): Promise<CatalogAdapterPackage>;
   /**
    * Trusted-catalog membership check used by the package loader (L3-E §2.1
    * check 8). True only when the full allowlist identity
@@ -76,6 +99,13 @@ function descriptorIdentity(module: GameAdapterModule): string {
     : "<unknown>";
 }
 
+function descriptorVersion(module: GameAdapterModule): string {
+  const descriptor = module?.descriptor;
+  return typeof descriptor?.runtimeVersion === "string"
+    ? descriptor.runtimeVersion
+    : "";
+}
+
 /**
  * Deployment helper for the static catalog file. It only performs synchronous
  * structural checks; `createAdapterCatalog` performs the full validation.
@@ -92,10 +122,11 @@ export function defineAdapterCatalog(
     if (moduleId === "<unknown>") {
       throw new Error("adapter catalog entry has no moduleId");
     }
-    if (seen.has(moduleId)) {
+    const key = `${moduleId}@${descriptorVersion(module)}`;
+    if (seen.has(key)) {
       throw new Error(`adapter catalog contains duplicate moduleId "${moduleId}"`);
     }
-    seen.add(moduleId);
+    seen.add(key);
   }
   return Object.freeze([...modules]);
 }
@@ -107,11 +138,14 @@ export function defineAdapterCatalog(
  */
 export function toCatalogEntry(
   entry: CatalogAdapterPackage,
-  record: PackageRecord | undefined
+  record: PackageRecord | undefined,
+  options?: { readonly isDefault?: boolean }
 ): CatalogEntry {
   return {
     packageId: entry.packageId,
     packageVersion: entry.packageVersion,
+    slotKey: entry.slotKey,
+    ...(options?.isDefault === undefined ? {} : { isDefault: options.isDefault }),
     adapterId: entry.adapterId,
     gameId: entry.gameId,
     moduleId: entry.moduleId,
@@ -136,13 +170,24 @@ export async function createAdapterCatalog(
 ): Promise<AdapterCatalog> {
   const loader = createPackageLoader();
   const entries: CatalogAdapterPackage[] = [];
-  const byPackage = new Map<string, CatalogAdapterPackage>();
-  const byModule = new Map<string, CatalogAdapterPackage>();
+  const bySlot = new Map<string, CatalogAdapterPackage>();
+  const byPackage = new Map<string, CatalogAdapterPackage[]>();
+  const moduleOwner = new Map<string, string>();
   let snapshot: readonly CatalogAdapterPackage[] = Object.freeze([]);
+
+  const rebuildSnapshot = () => {
+    for (const list of byPackage.values()) {
+      list.sort((left, right) =>
+        comparePackageVersions(left.packageVersion, right.packageVersion)
+      );
+    }
+    snapshot = Object.freeze([...entries]);
+  };
 
   const addModule = async (
     module: GameAdapterModule,
-    allowIdempotent: boolean
+    allowIdempotent: boolean,
+    replaceVersion: boolean
   ): Promise<CatalogAdapterPackage> => {
     const outcome = await loader.plan(module);
     if (!outcome.ok) {
@@ -153,28 +198,32 @@ export async function createAdapterCatalog(
       );
     }
     const { plan } = outcome;
-    const existingPkg = byPackage.get(plan.packageId);
-    if (existingPkg !== undefined) {
-      if (
-        allowIdempotent &&
-        existingPkg.moduleId === plan.moduleId &&
-        existingPkg.moduleDigest === plan.moduleDigest &&
-        existingPkg.manifestDigest === plan.manifestDigest
-      ) {
-        return existingPkg;
-      }
-      throw new AdapterCatalogError(
-        plan.moduleId,
-        "duplicate",
-        `packageId "${plan.packageId}" is already in the catalog`
-      );
-    }
-    if (byModule.has(plan.moduleId)) {
+    const owner = moduleOwner.get(plan.moduleId);
+    if (owner !== undefined && owner !== plan.packageId) {
       throw new AdapterCatalogError(
         plan.moduleId,
         "duplicate",
         "moduleId is already in the catalog"
       );
+    }
+    const slotKey = packageSlotKey(plan.packageId, plan.packageVersion);
+    const existingSlot = bySlot.get(slotKey);
+    if (existingSlot !== undefined) {
+      if (
+        allowIdempotent &&
+        existingSlot.moduleId === plan.moduleId &&
+        existingSlot.moduleDigest === plan.moduleDigest &&
+        existingSlot.manifestDigest === plan.manifestDigest
+      ) {
+        return existingSlot;
+      }
+      if (!replaceVersion) {
+        throw new AdapterCatalogError(
+          plan.moduleId,
+          "duplicate",
+          `packageId "${plan.packageId}@${plan.packageVersion}" is already in the catalog`
+        );
+      }
     }
     const entry: CatalogAdapterPackage = Object.freeze({
       module,
@@ -182,6 +231,7 @@ export async function createAdapterCatalog(
       contracts: Object.freeze(plan.contracts.map((c) => c.definition)),
       packageId: plan.packageId,
       packageVersion: plan.packageVersion,
+      slotKey,
       adapterId: plan.adapterId,
       gameId: plan.gameId,
       moduleId: plan.moduleId,
@@ -189,31 +239,62 @@ export async function createAdapterCatalog(
       moduleDigest: plan.moduleDigest,
       manifestDigest: plan.manifestDigest,
     });
-    entries.push(entry);
-    byPackage.set(entry.packageId, entry);
-    byModule.set(entry.moduleId, entry);
-    snapshot = Object.freeze([...entries]);
+    if (existingSlot !== undefined) {
+      const idx = entries.indexOf(existingSlot);
+      if (idx >= 0) {
+        entries[idx] = entry;
+      }
+      const pkgList = byPackage.get(plan.packageId);
+      if (pkgList !== undefined) {
+        const pkgIdx = pkgList.indexOf(existingSlot);
+        if (pkgIdx >= 0) {
+          pkgList[pkgIdx] = entry;
+        }
+      }
+    } else {
+      entries.push(entry);
+      const pkgList = byPackage.get(plan.packageId) ?? [];
+      pkgList.push(entry);
+      byPackage.set(plan.packageId, pkgList);
+    }
+    bySlot.set(slotKey, entry);
+    moduleOwner.set(entry.moduleId, entry.packageId);
+    rebuildSnapshot();
     return entry;
   };
 
   for (const module of modules) {
-    await addModule(module, false);
+    await addModule(module, false, false);
   }
 
   return {
     list() {
       return snapshot;
     },
-    get(packageId) {
-      return byPackage.get(packageId);
+    get(packageId, packageVersion) {
+      if (packageVersion !== undefined) {
+        return bySlot.get(packageSlotKey(packageId, packageVersion));
+      }
+      const versions = byPackage.get(packageId);
+      if (versions === undefined || versions.length === 0) {
+        return undefined;
+      }
+      return versions[versions.length - 1];
     },
-    async register(module) {
-      return addModule(module, true);
+    listVersions(packageId) {
+      const versions = byPackage.get(packageId);
+      return versions === undefined ? Object.freeze([]) : Object.freeze([...versions]);
+    },
+    async register(module, options) {
+      return addModule(module, true, options?.replaceVersion === true);
     },
     isTrustedModule(facts) {
-      const entry = byModule.get(facts.moduleId);
+      const entry = bySlot.get(
+        packageSlotKey(facts.packageId, facts.packageVersion)
+      );
       return (
         entry !== undefined &&
+        entry.moduleId === facts.moduleId &&
         entry.packageId === facts.packageId &&
         entry.packageVersion === facts.packageVersion &&
         entry.adapterId === facts.adapterId &&

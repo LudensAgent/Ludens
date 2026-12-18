@@ -593,6 +593,20 @@ export interface SessionService {
   ): Promise<ExternalSignalSamplerStatus | null>;
   /** Flushes any pending operator-debug Skill metrics writes for a live Session. */
   flushSkillMetrics?(sessionKey: string): Promise<void>;
+  /**
+   * Backfills `adapterVersion` on legacy Sessions created before multi-version
+   * adapter support, pinning each to the oldest available version of its package
+   * so installing newer adapter versions never silently upgrades existing saves.
+   */
+  backfillLegacyAdapterVersions?(): Promise<readonly string[]>;
+  /**
+   * Rebinds a non-live Session's pinned `adapterVersion` in both `spec.json`
+   * and `state.json`. Used by explicit Session upgrade and atomic backup rollback.
+   */
+  rebindAdapterVersion?(
+    sessionKey: string,
+    adapterVersion: string
+  ): Promise<SessionStateRecord>;
   close(): Promise<void>;
 }
 
@@ -2539,6 +2553,9 @@ export function createSessionService(
       profileId: spec.profileId,
       profileRevision: profile.revision,
       packageId: spec.packageId,
+      ...(spec.adapterVersion === undefined
+        ? {}
+        : { adapterVersion: spec.adapterVersion }),
       connection: spec.connection,
       worldKey: spec.worldKey,
       ...(spec.brief === undefined ? {} : { brief: spec.brief }),
@@ -2574,32 +2591,69 @@ export function createSessionService(
     };
   };
 
-  const packageRecord = async (
+  const resolveLegacyAdapterVersion = (
     packageId: string
+  ): string | undefined => {
+    const versions = options.catalog.listVersions(packageId);
+    if (versions.length > 0) {
+      // Pick the oldest installed version so unpinned legacy sessions are
+      // never silently upgraded to a newly installed adapter version.
+      return versions[0]!.packageVersion;
+    }
+    return options.lifecycle.getDefaultVersion(packageId);
+  };
+
+  const resolveDefaultAdapterVersion = (
+    packageId: string
+  ): string | undefined =>
+    options.lifecycle.getDefaultVersion(packageId) ??
+    options.catalog.get(packageId)?.packageVersion;
+
+  const packageRecord = async (
+    packageId: string,
+    adapterVersion?: string
   ): Promise<PackageRecord> => {
-    const detail = await options.lifecycle.inspect(packageId);
+    const detail = await options.lifecycle.inspect(packageId, adapterVersion);
     if (detail.record === null) {
       throw new SessionServiceError(
         "package_not_found",
-        `package ${packageId} is not installed`
+        adapterVersion === undefined
+          ? `package ${packageId} is not installed`
+          : `package ${packageId}@${adapterVersion} is not installed`
       );
     }
     return detail.record;
   };
 
-  const assertEnabled = async (packageId: string): Promise<void> => {
-    const catalog = await options.lifecycle.listCatalog();
-    const entry = catalog.find((item) => item.packageId === packageId);
+  const assertEnabled = async (
+    packageId: string,
+    adapterVersion?: string
+  ): Promise<void> => {
+    const catalogEntries = await options.lifecycle.listCatalog();
+    const entry =
+      adapterVersion !== undefined
+        ? catalogEntries.find(
+            (item) =>
+              item.packageId === packageId &&
+              item.packageVersion === adapterVersion
+          )
+        : catalogEntries.find(
+            (item) => item.packageId === packageId && item.isDefault === true
+          ) ?? catalogEntries.find((item) => item.packageId === packageId);
     if (entry === undefined) {
       throw new SessionServiceError(
         "package_not_found",
-        `package ${packageId} is not linked in the adapter catalog`
+        adapterVersion === undefined
+          ? `package ${packageId} is not linked in the adapter catalog`
+          : `package ${packageId}@${adapterVersion} is not linked in the adapter catalog`
       );
     }
     if (entry.state !== "enabled") {
       throw new SessionServiceError(
         "package_not_enabled",
-        `package ${packageId} is ${entry.state}`
+        adapterVersion === undefined
+          ? `package ${packageId} is ${entry.state}`
+          : `package ${packageId}@${adapterVersion} is ${entry.state}`
       );
     }
   };
@@ -2628,25 +2682,40 @@ export function createSessionService(
         `session ${record.sessionKey} state does not match its persisted spec`
       );
     }
+    const effectiveAdapterVersion =
+      record.adapterVersion ??
+      spec.adapterVersion ??
+      resolveLegacyAdapterVersion(record.packageId);
     const profile = await currentProfile(record);
-    await assertEnabled(record.packageId);
-    const moduleEntry = options.catalog.get(record.packageId);
+    await assertEnabled(record.packageId, effectiveAdapterVersion);
+    const moduleEntry = options.catalog.get(
+      record.packageId,
+      effectiveAdapterVersion
+    );
     if (moduleEntry === undefined) {
       throw new SessionServiceError(
         "package_not_found",
-        `package ${record.packageId} is not linked in the adapter catalog`
+        effectiveAdapterVersion === undefined
+          ? `package ${record.packageId} is not linked in the adapter catalog`
+          : `package ${record.packageId}@${effectiveAdapterVersion} is not linked in the adapter catalog`
       );
     }
     validateConnection(moduleEntry.module.connectionSchema, spec.connection);
     validateExternalSignalsForSpec(spec.externalSignals);
-    const plan = await options.lifecycle.plan(record.packageId);
+    const plan = await options.lifecycle.plan(
+      record.packageId,
+      effectiveAdapterVersion
+    );
     if (!plan.ok) {
       throw new SessionServiceError(
         "activation_failed",
         `package ${record.packageId} cannot be activated: ${plan.code}`
       );
     }
-    const recordState = await packageRecord(record.packageId);
+    const recordState = await packageRecord(
+      record.packageId,
+      effectiveAdapterVersion
+    );
     const baseImplementations = await createPackageBaseImplementations({
       registry: options.stores.registry,
       record: recordState,
@@ -2878,6 +2947,9 @@ export function createSessionService(
         {
           contracts: plan.plan.contracts.map((entry) => entry.definition),
           namespaces: spec.grants.allowedNamespaces,
+          allowedBaseRefs: recordState.baseRegistrations.map(
+            (entry) => entry.skillRef
+          ),
         }
       );
       const learningNamespaces = [...spec.grants.allowedNamespaces];
@@ -4559,14 +4631,20 @@ export function createSessionService(
           `profile ${profileId} is at revision ${profile.revision}`
         );
       }
-      await assertEnabled(rawSpec.packageId);
-      const entry = options.catalog.get(rawSpec.packageId);
+      const resolvedVersion =
+        rawSpec.adapterVersion ??
+        resolveDefaultAdapterVersion(rawSpec.packageId);
+      await assertEnabled(rawSpec.packageId, resolvedVersion);
+      const entry = options.catalog.get(rawSpec.packageId, resolvedVersion);
       if (entry === undefined) {
         throw new SessionServiceError(
           "package_not_found",
-          `package ${rawSpec.packageId} is not linked in the adapter catalog`
+          resolvedVersion === undefined
+            ? `package ${rawSpec.packageId} is not linked in the adapter catalog`
+            : `package ${rawSpec.packageId}@${resolvedVersion} is not linked in the adapter catalog`
         );
       }
+      const boundVersion = entry.packageVersion;
       try {
         validateConnection(entry.module.connectionSchema, rawSpec.connection);
       } catch (error) {
@@ -4592,7 +4670,11 @@ export function createSessionService(
         rawSpec.sessionKey
       );
       validateExternalSignalsForSpec(rawSpec.externalSignals);
-      const persisted = await specStore.create(rawSpec, {
+      const specToCreate: SessionSpec = {
+        ...rawSpec,
+        adapterVersion: boundVersion,
+      };
+      const persisted = await specStore.create(specToCreate, {
         profileId: profile.profileId,
         memoryScope: profile.memoryScope,
         revision: profile.revision,
@@ -4604,6 +4686,7 @@ export function createSessionService(
         profileId: persisted.profileId,
         profileRevision: persisted.profileRevision,
         packageId: persisted.packageId,
+        adapterVersion: boundVersion,
         worldKey: persisted.worldKey,
         memoryPartition: partition,
         world,
@@ -4627,12 +4710,21 @@ export function createSessionService(
         );
       }
       const profile = await profileForAdoption(record);
-      await assertEnabled(record.packageId);
-      const entry = options.catalog.get(record.packageId);
+      const effectiveAdapterVersion =
+        record.adapterVersion ??
+        persisted.adapterVersion ??
+        resolveLegacyAdapterVersion(record.packageId);
+      await assertEnabled(record.packageId, effectiveAdapterVersion);
+      const entry = options.catalog.get(
+        record.packageId,
+        effectiveAdapterVersion
+      );
       if (entry === undefined) {
         throw new SessionServiceError(
           "package_not_found",
-          `package ${record.packageId} is not linked in the adapter catalog`
+          effectiveAdapterVersion === undefined
+            ? `package ${record.packageId} is not linked in the adapter catalog`
+            : `package ${record.packageId}@${effectiveAdapterVersion} is not linked in the adapter catalog`
         );
       }
       // Omitted fields keep their persisted value. In particular, the
@@ -4686,6 +4778,9 @@ export function createSessionService(
         profileId: record.profileId,
         profileRevision: profile.revision,
         packageId: record.packageId,
+        ...(effectiveAdapterVersion === undefined
+          ? {}
+          : { adapterVersion: effectiveAdapterVersion }),
         connection,
         worldKey: record.worldKey,
         ...(brief === undefined ? {} : { brief }),
@@ -4719,7 +4814,9 @@ export function createSessionService(
     async deleteSession(sessionKey) {
       const record = await recordFor(sessionKey);
       assertOperatorMutable(sessionKey, record, "deleting");
-      const entry = options.catalog.get(record.packageId);
+      const entry =
+        options.catalog.get(record.packageId, record.adapterVersion) ??
+        options.catalog.get(record.packageId);
       const relatedIds = new Set<string>([sessionKey]);
       if (record.coreSessionId !== undefined) {
         relatedIds.add(record.coreSessionId);
@@ -5706,7 +5803,9 @@ export function createSessionService(
       if (persisted === null) {
         return null;
       }
-      const entry = options.catalog.get(persisted.packageId);
+      const entry =
+        options.catalog.get(persisted.packageId, persisted.adapterVersion) ??
+        options.catalog.get(persisted.packageId);
       if (!isRecord(persisted.connection)) {
         return { ...persisted, connection: { redacted: true } };
       }
@@ -6202,6 +6301,124 @@ export function createSessionService(
         };
       }
       return disabledExternalSignalsStatus();
+    },
+
+    async backfillLegacyAdapterVersions() {
+      const allSpecs = await options.specs.list();
+      if (allSpecs.length === 0) {
+        return [];
+      }
+      const updated: string[] = [];
+      const allRecords = await states.list();
+      const specByKey = new Map(allSpecs.map((spec) => [spec.sessionKey, spec]));
+      const toSpecWithVersion = (
+        persisted: PersistedSessionSpec,
+        adapterVersion: string
+      ): SessionSpec => ({
+        sessionKey: persisted.sessionKey,
+        profileId: persisted.profileId,
+        profileRevision: persisted.profileRevision,
+        packageId: persisted.packageId,
+        adapterVersion,
+        connection: persisted.connection,
+        worldKey: persisted.worldKey,
+        ...(persisted.brief === undefined ? {} : { brief: persisted.brief }),
+        limits: persisted.limits,
+        grants: persisted.grants,
+        driver: persisted.driver,
+        ...(persisted.debug === undefined ? {} : { debug: persisted.debug }),
+        ...(persisted.affect === undefined ? {} : { affect: persisted.affect }),
+        ...(persisted.actionThought === undefined
+          ? {}
+          : { actionThought: persisted.actionThought }),
+        ...(persisted.externalSignals === undefined
+          ? {}
+          : { externalSignals: persisted.externalSignals }),
+        ...(persisted.supervision === undefined
+          ? {}
+          : { supervision: persisted.supervision }),
+      });
+      for (const record of allRecords) {
+        const persisted = specByKey.get(record.sessionKey) ?? null;
+        if (
+          record.adapterVersion !== undefined &&
+          (persisted === null || persisted.adapterVersion !== undefined)
+        ) {
+          continue;
+        }
+        const resolved =
+          record.adapterVersion ??
+          persisted?.adapterVersion ??
+          resolveLegacyAdapterVersion(record.packageId);
+        if (resolved === undefined) {
+          continue;
+        }
+        if (persisted !== null && persisted.adapterVersion === undefined) {
+          await options.specs.update(
+            record.sessionKey,
+            persisted.revision,
+            toSpecWithVersion(persisted, resolved)
+          );
+        }
+        if (record.adapterVersion === undefined) {
+          await states.save({
+            ...record,
+            adapterVersion: resolved,
+            updatedAt: clock(),
+          });
+        }
+        updated.push(record.sessionKey);
+      }
+      return updated;
+    },
+
+    async rebindAdapterVersion(sessionKey, adapterVersion) {
+      const record = await recordFor(sessionKey);
+      assertOperatorMutable(sessionKey, record, "rebinding adapter version");
+      const persisted = await options.specs.get(sessionKey);
+      if (persisted === null) {
+        throw new SessionServiceError(
+          "not_found",
+          `session ${sessionKey} has no spec`
+        );
+      }
+      await assertEnabled(record.packageId, adapterVersion);
+      const entry = options.catalog.get(record.packageId, adapterVersion);
+      if (entry === undefined) {
+        throw new SessionServiceError(
+          "package_not_found",
+          `package ${record.packageId}@${adapterVersion} is not linked in the adapter catalog`
+        );
+      }
+      await options.specs.update(sessionKey, persisted.revision, {
+        sessionKey: persisted.sessionKey,
+        profileId: persisted.profileId,
+        profileRevision: persisted.profileRevision,
+        packageId: persisted.packageId,
+        adapterVersion,
+        connection: persisted.connection,
+        worldKey: persisted.worldKey,
+        ...(persisted.brief === undefined ? {} : { brief: persisted.brief }),
+        limits: persisted.limits,
+        grants: persisted.grants,
+        driver: persisted.driver,
+        ...(persisted.debug === undefined ? {} : { debug: persisted.debug }),
+        ...(persisted.affect === undefined ? {} : { affect: persisted.affect }),
+        ...(persisted.actionThought === undefined
+          ? {}
+          : { actionThought: persisted.actionThought }),
+        ...(persisted.externalSignals === undefined
+          ? {}
+          : { externalSignals: persisted.externalSignals }),
+        ...(persisted.supervision === undefined
+          ? {}
+          : { supervision: persisted.supervision }),
+      });
+      return states.save({
+        ...record,
+        adapterVersion,
+        updatedAt: clock(),
+      });
     },
 
     async flushSkillMetrics(sessionKey) {
