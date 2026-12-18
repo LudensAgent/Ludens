@@ -1602,16 +1602,36 @@ function lookupAssetCount(
 ): number | undefined {
   const exact = counts.get(resource.trim());
   if (exact !== undefined) return exact;
+  const aliasesOf = (term: string): readonly string[] => [
+    term,
+    ...(term.endsWith("es") && term.length > 2 ? [term.slice(0, -2)] : []),
+    ...(term.endsWith("s") && term.length > 1 ? [term.slice(0, -1)] : []),
+  ];
   const key = normalizeAssetKey(resource);
-  const aliases = [key];
-  if (key.endsWith("es") && key.length > 2) aliases.push(key.slice(0, -2));
-  if (key.endsWith("s") && key.length > 1) aliases.push(key.slice(0, -1));
+  const aliases = aliasesOf(key);
+  const entries = [...counts];
   // A human-readable alias can refer to an exact asset only when the match is unique.
-  const matches = [...counts].filter(([id]) => {
-    const candidate = key.includes(":") ? id : id.slice(id.lastIndexOf(":") + 1);
+  const matches = entries.filter(([id]) => {
+    const candidate = key.includes(":") ? id : localAssetKey(id);
     return aliases.includes(normalizeAssetKey(candidate));
   });
-  return matches.length > 1 ? undefined : matches[0]?.[1] ?? 0;
+  if (matches.length > 0) {
+    return matches.length > 1 ? undefined : matches[0]![1];
+  }
+  if (!key.includes(":")) return 0;
+  const local = localAssetKey(key);
+  if (!local) return 0;
+  // A qualified need (e.g. "supply:crystal") matches an unqualified inventory key
+  // ("crystal") only when no foreign-namespaced key shares that local name.
+  const localAliases = aliasesOf(local);
+  const bareMatches = entries.filter(
+    ([id]) => !id.includes(":") && localAliases.includes(normalizeAssetKey(id))
+  );
+  if (bareMatches.length === 0) return 0;
+  const hasForeignQualified = entries.some(
+    ([id]) => id.includes(":") && localAliases.includes(normalizeAssetKey(localAssetKey(id)))
+  );
+  return hasForeignQualified || bareMatches.length > 1 ? undefined : bareMatches[0]![1];
 }
 
 function lookupNeedHolding(
