@@ -31,6 +31,10 @@ import {
   type SessionSpecStore,
 } from "@ludensagent/composition/profiles";
 import {
+  createSessionBackupManager,
+  type SessionBackupManager,
+} from "@ludensagent/composition/session-backup";
+import {
   createSessionService,
   type SessionService,
   type SessionServiceOptions,
@@ -62,6 +66,10 @@ import {
   ControlPlaneConfigError,
   type ControlPlaneConfig,
 } from "@ludensagent/control-plane/config";
+import {
+  CONTROL_PLANE_VERSION,
+} from "@ludensagent/control-plane/api-types";
+import { releaseVoxelMapReader } from "@ludensagent/control-plane/voxel-map-reader";
 import type { AuditLog } from "@ludensagent/control-plane/audit";
 import { createEventHub, type EventHub } from "@ludensagent/control-plane/event-hub";
 import { createAdapterRoutes } from "@ludensagent/control-plane/adapters-routes";
@@ -151,6 +159,7 @@ export interface ControlPlaneApp {
   readonly providers: ProviderStore;
   readonly operations: OperationRegistry;
   readonly sessions: SessionService;
+  readonly backups: SessionBackupManager;
   readonly driver: SessionDriver;
   readonly supervisor: SessionSupervisor;
   readonly events: EventHub;
@@ -268,13 +277,35 @@ export async function createControlPlaneApp(
       });
     }
 
-    const isPackageInUse = async (packageId: string): Promise<boolean> => {
+    const matchesVersion = (
+      packageId: string,
+      boundVersion: string | undefined,
+      targetVersion: string | undefined
+    ): boolean => {
+      if (targetVersion === undefined) {
+        return true;
+      }
+      if (boundVersion !== undefined) {
+        return boundVersion === targetVersion;
+      }
+      // Legacy unpinned records belong to the oldest installed version slot of this package.
+      const oldest = catalog.listVersions(packageId)[0];
+      return oldest === undefined || oldest.packageVersion === targetVersion;
+    };
+
+    const isPackageInUse = async (
+      packageId: string,
+      packageVersion?: string,
+      inUseOptions?: { readonly includeStopped?: boolean }
+    ): Promise<boolean> => {
+      const includeStopped = inUseOptions?.includeStopped === true;
       const records = await states.list();
       if (
         records.some(
           (record) =>
             record.packageId === packageId &&
-            !CLOSED_PHASES.has(record.phase)
+            matchesVersion(packageId, record.adapterVersion, packageVersion) &&
+            (includeStopped || !CLOSED_PHASES.has(record.phase))
         )
       ) {
         return true;
@@ -283,7 +314,9 @@ export async function createControlPlaneApp(
       return persisted.some(
         (spec) =>
           spec.packageId === packageId &&
-          !records.some((record) => record.sessionKey === spec.sessionKey)
+          matchesVersion(packageId, spec.adapterVersion, packageVersion) &&
+          (includeStopped ||
+            !records.some((record) => record.sessionKey === spec.sessionKey))
       );
     };
 
@@ -406,6 +439,7 @@ export async function createControlPlaneApp(
         ? {}
         : { workspaceStoreFor: options.workspaceStoreFor }),
     });
+    await sessions.backfillLegacyAdapterVersions?.();
     const driver = createSessionDriver({
       service: sessions,
       wakeups,
@@ -585,11 +619,60 @@ export async function createControlPlaneApp(
       });
     });
 
+    const backups = createSessionBackupManager({
+      dataDir: options.config.dataDir,
+      ludensVersion: CONTROL_PLANE_VERSION,
+      memoryBackend: () =>
+        activeHindsightConfig === undefined ? "sqlite" : "hindsight",
+      stores,
+      specs,
+      states,
+      catalog,
+      lifecycle,
+      clock,
+      ...(generateId === undefined ? {} : { generateId }),
+      suspendSupervision: (sessionKey) => supervisor.disarm(sessionKey),
+      resumeSupervision: (sessionKey) => supervisor.arm(sessionKey),
+      beforeReplaceSqlite: () => releaseVoxelMapReader(),
+      stopSession: (sessionKey) =>
+        serializeSession(sessionKey, async () => {
+          supervisor.disarm(sessionKey);
+          await driver.stop(sessionKey).catch(() => undefined);
+          const stopped = await sessions.stop(sessionKey);
+          projector.detach(sessionKey);
+          runEvents.observeState(stopped, "stop");
+        }),
+      startSession: (sessionKey) =>
+        serializeSession(sessionKey, async () => {
+          const started = await sessions.start(sessionKey);
+          await attachSession(sessionKey);
+          await driver.start(sessionKey, {
+            waitForFirstRun: false,
+            triggerInitialRun: true,
+          });
+          await supervisor.arm(sessionKey);
+          runEvents.observeState(started, "start");
+        }),
+      rebindAdapterVersion: async (sessionKey, adapterVersion) => {
+        if (sessions.rebindAdapterVersion === undefined) {
+          throw new Error("session service does not support adapter version rebinding");
+        }
+        return sessions.rebindAdapterVersion(sessionKey, adapterVersion);
+      },
+    });
+
     const routes: ControlRoute[] = [
       ...(options.audit === undefined
         ? []
         : createAuditRoutes({ audit: options.audit })),
-      ...createAdapterRoutes({ lifecycle, catalog, operations }),
+      ...createAdapterRoutes({
+        lifecycle,
+        catalog,
+        operations,
+        dataDir: options.config.dataDir,
+        states,
+        backups,
+      }),
       ...createProviderRoutes({
         providers,
         profiles,
@@ -602,6 +685,7 @@ export async function createControlPlaneApp(
         service: sessions,
         driver,
         supervisor,
+        backups,
         steh,
         serialize: serializeSession,
         stores: { ...stores, profiles },
@@ -664,6 +748,7 @@ export async function createControlPlaneApp(
       providers,
       operations,
       sessions,
+      backups,
       driver,
       supervisor,
       events,

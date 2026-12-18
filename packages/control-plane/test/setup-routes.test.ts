@@ -15,8 +15,17 @@ import {
 import { loadControlPlaneConfig } from "@ludensagent/control-plane/config";
 import {
   CURATED_PLUGINS,
+  PluginHostIncompatibleError,
+  checkCuratedPluginUpdates,
+  clearPluginUpdateCache,
+  defaultReadHostPackageVersion,
   loadPluginModule,
   loadStartupPlugins,
+  readPersistedPluginRegistry,
+  satisfiesSemverRange,
+  setIgnoredPluginUpdate,
+  upsertPersistedPlugin,
+  versionedPluginDir,
 } from "@ludensagent/control-plane/plugin-installer";
 import { createControlPlaneServer } from "@ludensagent/control-plane/server";
 
@@ -754,58 +763,306 @@ describe("setup routes & plugin installer", () => {
       assert.match(installed.module.descriptor.runtimeVersion, /^1\.2\.3-.+/);
       assert.equal(installed.installedVersion, "1.2.3");
 
-      // 7. Curated Minecraft npm install includes companion spatial memory & better-sqlite3 runtime dependency
+      // 7. Curated Minecraft npm install resolves pure-JS peerDependencies per version slot and shares native better-sqlite3 in parent plugins root.
       const mcPlugin = CURATED_PLUGINS.find((p) => p.id === "minecraft");
       assert.ok(mcPlugin, "minecraft curated plugin must exist");
-      const capturedPackages: string[][] = [];
+      const capturedCalls: Array<{
+        readonly pluginsDir: string;
+        readonly packages: readonly string[];
+        readonly omitPeers?: boolean;
+      }> = [];
       const npmTestDataDir = join(tempRoot, "mc-npm-data");
-      await loadPluginModule(
+      const installResult = await loadPluginModule(
         {
           dataDir: npmTestDataDir,
           plugin: mcPlugin,
           source: "npm",
+          version: "0.1.1",
         },
         {
+          readHostPackageVersion: async (pkgName) =>
+            pkgName === "@ludensagent/core" ? "0.1.0" : undefined,
           runNpmInstall: async (req) => {
-            capturedPackages.push([...req.packages]);
-            const fakePkgDir = join(
-              req.pluginsDir,
-              "node_modules",
-              "@ludensagent",
-              "minecraft-adapter"
-            );
-            await mkdir(join(fakePkgDir, "dist"), { recursive: true });
-            await writeFile(
-              join(fakePkgDir, "package.json"),
-              JSON.stringify({
-                name: "@ludensagent/minecraft-adapter",
-                version: "0.1.0",
-                type: "module",
-                exports: { "./module": "./dist/module.mjs" },
-              }),
-              "utf8"
-            );
-            await writeFile(
-              join(fakePkgDir, "dist", "module.mjs"),
-              [
-                "export const adapterModule = {",
-                '  descriptor: { moduleId: "ludens.minecraft.java", adapterId: "minecraft", gameId: "minecraft", runtimeVersion: "0.1.0" },',
-                '  packageRoot: new URL("../", import.meta.url),',
-                "  createHost() { throw new Error('not called'); },",
-                "};",
-              ].join("\n"),
-              "utf8"
-            );
+            capturedCalls.push({
+              pluginsDir: req.pluginsDir,
+              packages: [...req.packages],
+              omitPeers: req.omitPeers,
+            });
+            if (req.packages[0]?.startsWith("@ludensagent/minecraft-adapter")) {
+              const fakePkgDir = join(
+                req.pluginsDir,
+                "node_modules",
+                "@ludensagent",
+                "minecraft-adapter"
+              );
+              await mkdir(join(fakePkgDir, "dist"), { recursive: true });
+              await writeFile(
+                join(fakePkgDir, "package.json"),
+                JSON.stringify({
+                  name: "@ludensagent/minecraft-adapter",
+                  version: "0.1.1",
+                  type: "module",
+                  exports: { "./module": "./dist/module.mjs" },
+                  peerDependencies: {
+                    "@ludensagent/core": "^0.1.0",
+                    "@ludensagent/minecraft-3d-memory": "^0.12.0",
+                  },
+                }),
+                "utf8"
+              );
+              await writeFile(
+                join(fakePkgDir, "dist", "module.mjs"),
+                [
+                  "export const adapterModule = {",
+                  '  descriptor: { moduleId: "ludens.minecraft.java", adapterId: "minecraft", gameId: "minecraft", runtimeVersion: "0.1.1" },',
+                  '  packageRoot: new URL("../", import.meta.url),',
+                  "  createHost() { throw new Error('not called'); },",
+                  "};",
+                ].join("\n"),
+                "utf8"
+              );
+              return;
+            }
+            if (req.packages[0]?.startsWith("@ludensagent/minecraft-3d-memory")) {
+              const memDir = join(
+                req.pluginsDir,
+                "node_modules",
+                "@ludensagent",
+                "minecraft-3d-memory"
+              );
+              await mkdir(memDir, { recursive: true });
+              await writeFile(
+                join(memDir, "package.json"),
+                JSON.stringify({
+                  name: "@ludensagent/minecraft-3d-memory",
+                  version: "0.12.0",
+                  peerDependencies: { "better-sqlite3": "^12.0.0" },
+                }),
+                "utf8"
+              );
+              return;
+            }
+            if (req.packages[0]?.startsWith("better-sqlite3")) {
+              const sqliteDir = join(
+                req.pluginsDir,
+                "node_modules",
+                "better-sqlite3"
+              );
+              await mkdir(sqliteDir, { recursive: true });
+              await writeFile(
+                join(sqliteDir, "package.json"),
+                JSON.stringify({ name: "better-sqlite3", version: "12.11.1" }),
+                "utf8"
+              );
+            }
           },
         }
       );
-      assert.deepEqual(capturedPackages, [
-        [
-          "@ludensagent/minecraft-adapter",
-          "@ludensagent/minecraft-3d-memory@0.11.8",
-          "better-sqlite3@12.11.1",
-        ],
+      assert.equal(installResult.installedVersion, "0.1.1");
+      assert.equal(installResult.layout, "versioned");
+      assert.deepEqual(installResult.resolvedCompanions, {
+        "@ludensagent/minecraft-3d-memory": "0.12.0",
+        "better-sqlite3": "12.11.1",
+      });
+      assert.equal(capturedCalls.length, 3);
+      assert.deepEqual(capturedCalls[0]?.packages, [
+        "@ludensagent/minecraft-adapter@0.1.1",
       ]);
+      assert.deepEqual(capturedCalls[1]?.packages, [
+        "@ludensagent/minecraft-3d-memory@^0.12.0",
+      ]);
+      assert.deepEqual(capturedCalls[2]?.packages, ["better-sqlite3@^12.0.0"]);
+      assert.equal(
+        capturedCalls[2]?.pluginsDir,
+        join(npmTestDataDir, "plugins"),
+        "shared native module installs in parent plugins root"
+      );
+      const promotedPkg = JSON.parse(
+        await readFile(
+          join(
+            versionedPluginDir(npmTestDataDir, "ludens.minecraft.java", "0.1.1"),
+            "node_modules",
+            "@ludensagent",
+            "minecraft-adapter",
+            "package.json"
+          ),
+          "utf8"
+        )
+      ) as { version: string };
+      assert.equal(promotedPkg.version, "0.1.1");
+
+      // 8. Host peerDependencies incompatibility rejects install before promoting slot.
+      await assert.rejects(
+        loadPluginModule(
+          {
+            dataDir: npmTestDataDir,
+            plugin: mcPlugin,
+            source: "npm",
+            version: "0.2.0",
+          },
+          {
+            readHostPackageVersion: async () => "0.1.0",
+            runNpmInstall: async (req) => {
+              const fakePkgDir = join(
+                req.pluginsDir,
+                "node_modules",
+                "@ludensagent",
+                "minecraft-adapter"
+              );
+              await mkdir(join(fakePkgDir, "dist"), { recursive: true });
+              await writeFile(
+                join(fakePkgDir, "package.json"),
+                JSON.stringify({
+                  name: "@ludensagent/minecraft-adapter",
+                  version: "0.2.0",
+                  type: "module",
+                  exports: { "./module": "./dist/module.mjs" },
+                  peerDependencies: { "@ludensagent/core": "^0.2.0" },
+                }),
+                "utf8"
+              );
+              await writeFile(join(fakePkgDir, "dist", "module.mjs"), "export default {};\n", "utf8");
+            },
+          }
+        ),
+        (err: unknown) => err instanceof PluginHostIncompatibleError && err.code === "host_incompatible"
+      );
+
+      // 9. Legacy v1 plugins.json adopts flat 0.1.0 in place alongside versioned 0.1.1 on startup.
+      const legacyFlatDir = join(
+        npmTestDataDir,
+        "plugins",
+        "node_modules",
+        "@ludensagent",
+        "minecraft-adapter"
+      );
+      await mkdir(join(legacyFlatDir, "dist"), { recursive: true });
+      await writeFile(
+        join(legacyFlatDir, "package.json"),
+        JSON.stringify({
+          name: "@ludensagent/minecraft-adapter",
+          version: "0.1.0",
+          type: "module",
+          exports: { "./module": "./dist/module.mjs" },
+        }),
+        "utf8"
+      );
+      await writeFile(
+        join(legacyFlatDir, "dist", "module.mjs"),
+        [
+          "export const adapterModule = {",
+          '  descriptor: { moduleId: "ludens.minecraft.java", adapterId: "minecraft", gameId: "minecraft", runtimeVersion: "0.1.0" },',
+          '  packageRoot: new URL("../", import.meta.url),',
+          "  createHost() { throw new Error('not called'); },",
+          "};",
+        ].join("\n"),
+        "utf8"
+      );
+      await writeFile(
+        join(npmTestDataDir, "plugins", "plugins.json"),
+        JSON.stringify({
+          version: 1,
+          plugins: [
+            {
+              id: "minecraft",
+              packageId: "ludens.minecraft.java",
+              sourceKind: "npm",
+              npmPackage: "@ludensagent/minecraft-adapter",
+              installedVersion: "0.1.0",
+              installedAt: "2026-12-01T00:00:00.000Z",
+            },
+          ],
+        }),
+        "utf8"
+      );
+      const adopted = await readPersistedPluginRegistry(npmTestDataDir);
+      assert.equal(adopted.slots.length, 1);
+      assert.equal(adopted.slots[0]?.layout, "legacy-flat");
+      await upsertPersistedPlugin(
+        npmTestDataDir,
+        {
+          id: "minecraft",
+          packageId: "ludens.minecraft.java",
+          sourceKind: "npm",
+          layout: "versioned",
+          npmPackage: "@ludensagent/minecraft-adapter",
+          installedVersion: "0.1.1",
+          installedAt: "2026-12-18T00:00:00.000Z",
+        },
+        { setAsDefault: true }
+      );
+      const startup = await loadStartupPlugins(npmTestDataDir);
+      assert.equal(startup.warnings.length, 0);
+      assert.deepEqual(
+        startup.modules.map((m) => m.descriptor.runtimeVersion).sort(),
+        ["0.1.0", "0.1.1"]
+      );
+
+      // 10. Real host package version lookup (even when exports omit ./package.json or "."),
+      // semver ranges, and non-blocking cached update checks + ignore-update persistence.
+      for (const hostPkg of [
+        "@ludensagent/capabilities",
+        "@ludensagent/cognitive-resources",
+        "@ludensagent/composition",
+        "@ludensagent/control-plane",
+        "@ludensagent/core",
+        "@ludensagent/execution",
+      ]) {
+        const hostVersion = await defaultReadHostPackageVersion(hostPkg);
+        assert.match(
+          hostVersion ?? "",
+          /^\d+\.\d+\.\d+/,
+          `expected real host package ${hostPkg} version to resolve without ./package.json export`
+        );
+      }
+      assert.equal(
+        await defaultReadHostPackageVersion("@ludensagent/nonexistent-host-pkg"),
+        undefined
+      );
+
+      assert.equal(satisfiesSemverRange("0.1.0", "^0.1.0"), true);
+      assert.equal(satisfiesSemverRange("0.1.1", "^0.1.0"), true);
+      assert.equal(satisfiesSemverRange("0.2.0", "^0.1.0"), false);
+      assert.equal(satisfiesSemverRange("12.11.1", ">=12.0.0 <13.0.0"), true);
+      assert.equal(satisfiesSemverRange("0.12.0", "~0.12.0"), true);
+
+      clearPluginUpdateCache();
+      let fetchCount = 0;
+      const updates1 = await checkCuratedPluginUpdates(
+        {
+          dataDir: npmTestDataDir,
+          installedByPackage: new Map([["ludens.minecraft.java", ["0.1.0"]]]),
+          npmRegistry: "https://registry.npmmirror.com",
+        },
+        {
+          clock: () => 10_000,
+          fetch: async (url) => {
+            fetchCount += 1;
+            assert.match(String(url), /^https:\/\/registry\.npmmirror\.com\//);
+            return new Response(JSON.stringify({ version: "0.1.1" }), { status: 200 });
+          },
+        }
+      );
+      assert.equal(fetchCount, 1);
+      assert.equal(updates1[0]?.hasUpdate, true);
+      assert.equal(updates1[0]?.isIgnored, false);
+      await setIgnoredPluginUpdate(npmTestDataDir, "ludens.minecraft.java", "0.1.1");
+      const updates2 = await checkCuratedPluginUpdates(
+        {
+          dataDir: npmTestDataDir,
+          installedByPackage: new Map([["ludens.minecraft.java", ["0.1.0"]]]),
+          npmRegistry: "https://registry.npmmirror.com",
+        },
+        {
+          clock: () => 20_000,
+          fetch: async () => {
+            fetchCount += 1;
+            return new Response(JSON.stringify({ version: "0.1.1" }), { status: 200 });
+          },
+        }
+      );
+      assert.equal(fetchCount, 1, "cached update check avoids duplicate network call");
+      assert.equal(updates2[0]?.isIgnored, true);
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }

@@ -1,22 +1,29 @@
 /**
- * Local plugin discovery, installation, and persistence for the Setup Wizard.
+ * Local plugin discovery, multi-version isolated installation, update checks,
+ * and persistence for the Setup Wizard and Adapter Manager.
  *
- * Plugins installed via the Setup Wizard are recorded in
- * `<dataDir>/plugins/plugins.json`. npm-sourced packages are installed into
- * `<dataDir>/plugins/node_modules` with bounded timeouts and streamed logs;
- * local-path packages are loaded directly from their built `./module` entry;
- * built-in packages resolve workspace-bundled adapters.
+ * Plugins are recorded in `<dataDir>/plugins/plugins.json` (v2, with seamless
+ * read-time adoption of legacy v1 entries). Versioned npm plugins live under
+ * `<dataDir>/plugins/versions/<safePackageId>/<version>/` with their pure-JS
+ * companion peerDependencies isolated per version, while shared native modules
+ * (such as `better-sqlite3`) live once in parent `<dataDir>/plugins/node_modules/`
+ * so Node.js resolves them via upward lookup without duplicating `.node`
+ * binaries or causing Windows unlink locks when uninstalling older versions.
  */
 
 import { spawn } from "node:child_process";
-import { mkdir, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
-import { registerHooks } from "node:module";
+import { randomUUID } from "node:crypto";
+import { mkdir, open, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { createRequire, registerHooks } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
+import {
+  comparePackageVersions,
+  packageSlotKey,
+} from "@ludensagent/composition/packages";
 import type { GameAdapterModule } from "@ludensagent/composition/adapter-module";
 import { renameWithRetry } from "@ludensagent/core/fs";
-import { rename } from "node:fs/promises";
 import { isMissingFileError } from "@ludensagent/control-plane/fs-errors";
 import { isRecord } from "@ludensagent/control-plane/guards";
 
@@ -29,6 +36,19 @@ const HOST_PACKAGE_PREFIXES = [
   "@ludensagent/execution",
   "@ludensagent/gridworld-adapter",
 ] as const;
+
+/**
+ * Native addon packages that are installed once in `<dataDir>/plugins/node_modules`
+ * and resolved upward by all versioned pure-JS plugin slots.
+ */
+const SHARED_NATIVE_PEER_PACKAGES = new Set<string>(["better-sqlite3"]);
+
+const DEFAULT_NPM_REGISTRY = "https://registry.npmjs.org";
+const DEFAULT_NPM_TIMEOUT_MS = 5 * 60 * 1_000;
+const DEFAULT_UPDATE_CHECK_TIMEOUT_MS = 4_000;
+const DEFAULT_UPDATE_CACHE_TTL_MS = 6 * 60 * 60 * 1_000;
+const PLUGINS_MANIFEST_FILE = "plugins.json";
+const SAFE_SEGMENT = /^[0-9A-Za-z][0-9A-Za-z._+-]{0,127}$/;
 
 let hostHooksRegistered = false;
 
@@ -60,14 +80,36 @@ function ensureHostPackageResolution(): void {
   });
 }
 
+export class PluginHostIncompatibleError extends Error {
+  readonly code = "host_incompatible";
+  readonly hostPackage: string;
+  readonly requiredRange: string;
+  readonly actualVersion: string | undefined;
+
+  constructor(
+    hostPackage: string,
+    requiredRange: string,
+    actualVersion: string | undefined
+  ) {
+    super(
+      `adapter requires ${hostPackage}@${requiredRange}, but host has ${actualVersion ?? "unknown"}`
+    );
+    this.name = "PluginHostIncompatibleError";
+    this.hostPackage = hostPackage;
+    this.requiredRange = requiredRange;
+    this.actualVersion = actualVersion;
+  }
+}
+
 export type SetupPluginSource = "npm" | "local" | "builtin";
+export type PluginDiskLayout = "legacy-flat" | "versioned";
 
 export interface CuratedPluginDefinition {
   readonly id: string;
   readonly packageId: string;
   readonly npmPackage?: string;
-  readonly companionPackage?: string;
-  readonly companionPackages?: readonly string[];
+  /** Optional shared native packages guaranteed in `<dataDir>/plugins/node_modules`. */
+  readonly sharedNativePackages?: readonly string[];
   readonly builtinSpecifier?: string;
   readonly title: string;
   readonly subtitle: string;
@@ -79,23 +121,28 @@ export interface CuratedPluginDefinition {
 export interface PersistedPluginEntry {
   readonly id: string;
   readonly packageId: string;
+  readonly slotKey?: string;
   readonly sourceKind: SetupPluginSource;
+  readonly layout?: PluginDiskLayout;
   readonly npmPackage?: string;
-  readonly companionPackage?: string;
+  readonly resolvedCompanions?: Readonly<Record<string, string>>;
   readonly localPath?: string;
   readonly installedVersion?: string;
   readonly installedAt: string;
 }
 
-export interface PersistedPluginRegistry {
-  readonly version: 1;
-  readonly plugins: readonly PersistedPluginEntry[];
+export interface PersistedPluginRegistryV2 {
+  readonly version: 2;
+  readonly defaultSlots: Readonly<Record<string, string>>;
+  readonly ignoredUpdates: Readonly<Record<string, string>>;
+  readonly slots: readonly PersistedPluginEntry[];
 }
 
 export interface NpmInstallRequest {
   readonly pluginsDir: string;
   readonly packages: readonly string[];
   readonly registry?: string;
+  readonly omitPeers?: boolean;
   readonly timeoutMs: number;
   readonly onLog: (line: string) => void;
 }
@@ -103,6 +150,25 @@ export interface NpmInstallRequest {
 export interface PluginInstallerSeams {
   readonly runNpmInstall?: (request: NpmInstallRequest) => Promise<void>;
   readonly importModule?: (specifier: string) => Promise<Record<string, unknown>>;
+  readonly readHostPackageVersion?: (
+    packageName: string
+  ) => Promise<string | undefined>;
+  readonly fetch?: typeof fetch;
+  readonly clock?: () => number;
+}
+
+export interface PluginUpdateInfo {
+  readonly pluginId: string;
+  readonly packageId: string;
+  readonly npmPackage: string;
+  readonly checked: boolean;
+  readonly latestVersion?: string;
+  readonly installedVersions: readonly string[];
+  readonly highestInstalledVersion?: string;
+  readonly hasUpdate: boolean;
+  readonly ignoredVersion?: string;
+  readonly isIgnored: boolean;
+  readonly checkedAt?: string;
 }
 
 export const CURATED_PLUGINS: readonly CuratedPluginDefinition[] = Object.freeze([
@@ -110,12 +176,11 @@ export const CURATED_PLUGINS: readonly CuratedPluginDefinition[] = Object.freeze
     id: "minecraft",
     packageId: "ludens.minecraft.java",
     npmPackage: "@ludensagent/minecraft-adapter",
-    companionPackage: "@ludensagent/minecraft-3d-memory@0.11.8",
-    companionPackages: ["better-sqlite3@12.11.1"],
+    sharedNativePackages: ["better-sqlite3"],
     title: "Minecraft Java 1.20.1",
-    subtitle: "@ludensagent/minecraft-adapter + 3D 体素记忆 0.11.8",
+    subtitle: "@ludensagent/minecraft-adapter · 按版本自动配对 3D 体素记忆",
     description:
-      "通过 Mineflayer 接入局域网或本地 Java 1.20.1 服务器，自带 3D 体素地图记忆与基础生存技能包。",
+      "通过 Mineflayer 接入局域网或本地 Java 1.20.1 服务器，自动按适配器版本配对 3D 体素地图记忆与基础生存技能包。",
     recommended: true,
   },
   {
@@ -130,15 +195,199 @@ export const CURATED_PLUGINS: readonly CuratedPluginDefinition[] = Object.freeze
   },
 ]);
 
-const DEFAULT_NPM_TIMEOUT_MS = 5 * 60 * 1_000;
-const PLUGINS_MANIFEST_FILE = "plugins.json";
-
 export function pluginsDirFor(dataDir: string): string {
   return join(dataDir, "plugins");
 }
 
 export function pluginsManifestPath(dataDir: string): string {
   return join(pluginsDirFor(dataDir), PLUGINS_MANIFEST_FILE);
+}
+
+function assertSafeSegment(value: string, label: string): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    !SAFE_SEGMENT.test(trimmed)
+  ) {
+    throw new Error(`${label} "${value}" is not a valid path segment`);
+  }
+  return trimmed;
+}
+
+export function versionedPluginDir(
+  dataDir: string,
+  packageId: string,
+  version: string
+): string {
+  return join(
+    pluginsDirFor(dataDir),
+    "versions",
+    assertSafeSegment(packageId, "packageId"),
+    assertSafeSegment(version, "version")
+  );
+}
+
+interface ParsedSemver {
+  readonly major: number;
+  readonly minor: number;
+  readonly patch: number;
+  readonly prerelease?: string;
+}
+
+function parseSemver(raw: string): ParsedSemver | null {
+  const trimmed = raw.trim().replace(/^v/, "");
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(
+    trimmed
+  );
+  if (match === null) {
+    return null;
+  }
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    ...(match[4] === undefined ? {} : { prerelease: match[4] }),
+  };
+}
+
+function compareParsedSemver(left: ParsedSemver, right: ParsedSemver): number {
+  if (left.major !== right.major) return left.major - right.major;
+  if (left.minor !== right.minor) return left.minor - right.minor;
+  if (left.patch !== right.patch) return left.patch - right.patch;
+  if (left.prerelease === right.prerelease) return 0;
+  if (left.prerelease === undefined) return 1;
+  if (right.prerelease === undefined) return -1;
+  return left.prerelease.localeCompare(right.prerelease);
+}
+
+function matchesSingleComparator(actual: ParsedSemver, token: string): boolean {
+  const cleaned = token.trim();
+  if (cleaned === "" || cleaned === "*" || cleaned === "x" || cleaned === "latest") {
+    return true;
+  }
+  if (cleaned.startsWith("^")) {
+    const base = parseSemver(cleaned.slice(1));
+    if (base === null) return false;
+    if (compareParsedSemver(actual, base) < 0) return false;
+    if (base.major > 0) {
+      return actual.major === base.major;
+    }
+    if (base.minor > 0) {
+      return actual.major === 0 && actual.minor === base.minor;
+    }
+    return actual.major === 0 && actual.minor === 0 && actual.patch === base.patch;
+  }
+  if (cleaned.startsWith("~")) {
+    const base = parseSemver(cleaned.slice(1));
+    if (base === null) return false;
+    return (
+      compareParsedSemver(actual, base) >= 0 &&
+      actual.major === base.major &&
+      actual.minor === base.minor
+    );
+  }
+  const opMatch = /^(>=|<=|>|<|=)?\s*(.+)$/.exec(cleaned);
+  if (opMatch === null) return false;
+  const op = opMatch[1] ?? "=";
+  const target = parseSemver(opMatch[2]!);
+  if (target === null) return false;
+  const cmp = compareParsedSemver(actual, target);
+  switch (op) {
+    case ">=":
+      return cmp >= 0;
+    case "<=":
+      return cmp <= 0;
+    case ">":
+      return cmp > 0;
+    case "<":
+      return cmp < 0;
+    default:
+      return cmp === 0;
+  }
+}
+
+/**
+ * Evaluates a standard npm semver range (`^`, `~`, comparators, `||` unions, `*`).
+ */
+export function satisfiesSemverRange(actualVersion: string, range: string): boolean {
+  const trimmedRange = range.trim();
+  if (trimmedRange === "" || trimmedRange === "*" || trimmedRange === "latest") {
+    return true;
+  }
+  const actual = parseSemver(actualVersion);
+  if (actual === null) {
+    return actualVersion.trim() === trimmedRange;
+  }
+  const branches = trimmedRange.split("||");
+  return branches.some((branch) => {
+    const tokens = branch.trim().split(/\s+/).filter((part) => part.length > 0);
+    if (tokens.length === 0) return true;
+    return tokens.every((token) => matchesSingleComparator(actual, token));
+  });
+}
+
+const hostRequire = createRequire(import.meta.url);
+
+async function readMatchingPackageVersion(
+  pkgJsonPath: string,
+  expectedName: string
+): Promise<string | undefined> {
+  try {
+    const raw = await readFile(pkgJsonPath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      isRecord(parsed) &&
+      parsed["name"] === expectedName &&
+      typeof parsed["version"] === "string" &&
+      parsed["version"].trim().length > 0
+    ) {
+      return parsed["version"].trim();
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolves a host package's installed version without relying on `"./package.json"`
+ * or `"."` being exposed in its `exports` map (many internal Ludens workspace
+ * packages intentionally omit `"./package.json"` or `"."` exports).
+ */
+export async function defaultReadHostPackageVersion(
+  packageName: string
+): Promise<string | undefined> {
+  const segments = packageName.split("/");
+  let currentDir = dirname(fileURLToPath(import.meta.url));
+  for (let depth = 0; depth < 16; depth += 1) {
+    const selfVersion = await readMatchingPackageVersion(
+      join(currentDir, "package.json"),
+      packageName
+    );
+    if (selfVersion !== undefined) {
+      return selfVersion;
+    }
+    const depVersion = await readMatchingPackageVersion(
+      join(currentDir, "node_modules", ...segments, "package.json"),
+      packageName
+    );
+    if (depVersion !== undefined) {
+      return depVersion;
+    }
+    const parent = dirname(currentDir);
+    if (parent === currentDir) {
+      break;
+    }
+    currentDir = parent;
+  }
+  try {
+    const pkgPath = hostRequire.resolve(`${packageName}/package.json`);
+    return await readMatchingPackageVersion(pkgPath, packageName);
+  } catch {
+    return undefined;
+  }
 }
 
 export function isGameAdapterModule(value: unknown): value is GameAdapterModule {
@@ -187,16 +436,104 @@ export function extractAdapterModule(
   );
 }
 
-export async function readPersistedPlugins(
+function parsePersistedEntry(
+  item: unknown,
+  legacyV1: boolean
+): PersistedPluginEntry | null {
+  if (!isRecord(item)) return null;
+  const id = item["id"];
+  const packageId = item["packageId"];
+  const sourceKind = item["sourceKind"];
+  const installedAt = item["installedAt"];
+  if (
+    typeof id !== "string" ||
+    typeof packageId !== "string" ||
+    (sourceKind !== "npm" && sourceKind !== "local" && sourceKind !== "builtin") ||
+    typeof installedAt !== "string"
+  ) {
+    return null;
+  }
+  const installedVersion =
+    typeof item["installedVersion"] === "string"
+      ? item["installedVersion"]
+      : undefined;
+  const explicitLayout =
+    item["layout"] === "legacy-flat" || item["layout"] === "versioned"
+      ? item["layout"]
+      : undefined;
+  const layout: PluginDiskLayout | undefined =
+    explicitLayout ??
+    (sourceKind === "npm" ? (legacyV1 ? "legacy-flat" : "versioned") : undefined);
+  const slotKey =
+    typeof item["slotKey"] === "string"
+      ? item["slotKey"]
+      : sourceKind === "local"
+        ? `${packageId}@local`
+        : installedVersion !== undefined
+          ? packageSlotKey(packageId, installedVersion)
+          : undefined;
+  let resolvedCompanions: Record<string, string> | undefined;
+  if (isRecord(item["resolvedCompanions"])) {
+    const map: Record<string, string> = {};
+    for (const [dep, ver] of Object.entries(item["resolvedCompanions"])) {
+      if (typeof ver === "string" && ver.length > 0) {
+        map[dep] = ver;
+      }
+    }
+    if (Object.keys(map).length > 0) {
+      resolvedCompanions = map;
+    }
+  }
+  return {
+    id,
+    packageId,
+    ...(slotKey === undefined ? {} : { slotKey }),
+    sourceKind,
+    ...(layout === undefined ? {} : { layout }),
+    ...(typeof item["npmPackage"] === "string"
+      ? { npmPackage: item["npmPackage"] }
+      : {}),
+    ...(resolvedCompanions === undefined ? {} : { resolvedCompanions }),
+    ...(typeof item["localPath"] === "string"
+      ? { localPath: item["localPath"] }
+      : {}),
+    ...(installedVersion === undefined ? {} : { installedVersion }),
+    installedAt,
+  };
+}
+
+function parseStringRecord(value: unknown): Readonly<Record<string, string>> {
+  if (!isRecord(value)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === "string" && entry.length > 0) {
+      out[key] = entry;
+    }
+  }
+  return out;
+}
+
+const EMPTY_REGISTRY: PersistedPluginRegistryV2 = Object.freeze({
+  version: 2,
+  defaultSlots: Object.freeze({}),
+  ignoredUpdates: Object.freeze({}),
+  slots: Object.freeze([]),
+});
+
+/**
+ * Reads `<dataDir>/plugins/plugins.json`, seamlessly adopting v1 flat entries
+ * in place as `layout: "legacy-flat"` version slots.
+ */
+export async function readPersistedPluginRegistry(
   dataDir: string
-): Promise<readonly PersistedPluginEntry[]> {
+): Promise<PersistedPluginRegistryV2> {
   const path = pluginsManifestPath(dataDir);
   let raw: string;
   try {
     raw = await readFile(path, "utf8");
   } catch (error) {
     if (isMissingFileError(error)) {
-      return [];
+      return EMPTY_REGISTRY;
     }
     throw error;
   }
@@ -204,59 +541,55 @@ export async function readPersistedPlugins(
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return [];
+    return EMPTY_REGISTRY;
   }
-  if (!isRecord(parsed) || !Array.isArray(parsed["plugins"])) {
-    return [];
+  if (!isRecord(parsed)) {
+    return EMPTY_REGISTRY;
   }
-  const out: PersistedPluginEntry[] = [];
-  for (const item of parsed["plugins"]) {
-    if (!isRecord(item)) continue;
-    const id = item["id"];
-    const packageId = item["packageId"];
-    const sourceKind = item["sourceKind"];
-    const installedAt = item["installedAt"];
-    if (
-      typeof id !== "string" ||
-      typeof packageId !== "string" ||
-      (sourceKind !== "npm" && sourceKind !== "local" && sourceKind !== "builtin") ||
-      typeof installedAt !== "string"
-    ) {
-      continue;
+  if (parsed["version"] === 2 && Array.isArray(parsed["slots"])) {
+    const slots = parsed["slots"]
+      .map((item) => parsePersistedEntry(item, false))
+      .filter((entry): entry is PersistedPluginEntry => entry !== null);
+    return {
+      version: 2,
+      defaultSlots: parseStringRecord(parsed["defaultSlots"]),
+      ignoredUpdates: parseStringRecord(parsed["ignoredUpdates"]),
+      slots,
+    };
+  }
+  if (Array.isArray(parsed["plugins"])) {
+    const slots = parsed["plugins"]
+      .map((item) => parsePersistedEntry(item, true))
+      .filter((entry): entry is PersistedPluginEntry => entry !== null);
+    const defaultSlots: Record<string, string> = {};
+    for (const slot of slots) {
+      if (slot.slotKey !== undefined) {
+        defaultSlots[slot.packageId] = slot.slotKey;
+      }
     }
-    out.push({
-      id,
-      packageId,
-      sourceKind,
-      ...(typeof item["npmPackage"] === "string"
-        ? { npmPackage: item["npmPackage"] }
-        : {}),
-      ...(typeof item["companionPackage"] === "string"
-        ? { companionPackage: item["companionPackage"] }
-        : {}),
-      ...(typeof item["localPath"] === "string"
-        ? { localPath: item["localPath"] }
-        : {}),
-      ...(typeof item["installedVersion"] === "string"
-        ? { installedVersion: item["installedVersion"] }
-        : {}),
-      installedAt,
-    });
+    return {
+      version: 2,
+      defaultSlots,
+      ignoredUpdates: {},
+      slots,
+    };
   }
-  return out;
+  return EMPTY_REGISTRY;
 }
 
-export async function writePersistedPlugins(
+export async function writePersistedPluginRegistry(
   dataDir: string,
-  entries: readonly PersistedPluginEntry[]
+  registry: PersistedPluginRegistryV2
 ): Promise<void> {
   const path = pluginsManifestPath(dataDir);
   await mkdir(dirname(path), { recursive: true });
-  const payload: PersistedPluginRegistry = {
-    version: 1,
-    plugins: entries,
+  const payload: PersistedPluginRegistryV2 = {
+    version: 2,
+    defaultSlots: registry.defaultSlots,
+    ignoredUpdates: registry.ignoredUpdates,
+    slots: registry.slots,
   };
-  const tempPath = `${path}.${process.pid}.${Date.now()}.tmp`;
+  const tempPath = `${path}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`;
   const handle = await open(tempPath, "w");
   try {
     await handle.writeFile(`${JSON.stringify(payload, null, 2)}\n`, "utf8");
@@ -270,30 +603,171 @@ export async function writePersistedPlugins(
   await renameWithRetry({ rename }, tempPath, path);
 }
 
-export async function upsertPersistedPlugin(
-  dataDir: string,
-  entry: PersistedPluginEntry
+export async function readPersistedPlugins(
+  dataDir: string
 ): Promise<readonly PersistedPluginEntry[]> {
-  const existing = await readPersistedPlugins(dataDir);
-  const filtered = existing.filter(
-    (item) => item.id !== entry.id && item.packageId !== entry.packageId
-  );
-  const next = [...filtered, entry];
-  await writePersistedPlugins(dataDir, next);
-  return next;
+  const registry = await readPersistedPluginRegistry(dataDir);
+  return registry.slots;
 }
 
-async function resolvePackageModuleEntry(
+export async function writePersistedPlugins(
+  dataDir: string,
+  entries: readonly PersistedPluginEntry[]
+): Promise<void> {
+  const existing = await readPersistedPluginRegistry(dataDir);
+  await writePersistedPluginRegistry(dataDir, {
+    ...existing,
+    slots: entries,
+  });
+}
+
+function canonicalSlotKeyFor(entry: PersistedPluginEntry): string {
+  if (entry.slotKey !== undefined && entry.slotKey.length > 0) {
+    return entry.slotKey;
+  }
+  if (entry.sourceKind === "local") {
+    return `${entry.packageId}@local`;
+  }
+  if (entry.installedVersion !== undefined && entry.installedVersion.length > 0) {
+    return packageSlotKey(entry.packageId, entry.installedVersion);
+  }
+  return entry.packageId;
+}
+
+export async function upsertPersistedPlugin(
+  dataDir: string,
+  entry: PersistedPluginEntry,
+  options?: { readonly setAsDefault?: boolean }
+): Promise<readonly PersistedPluginEntry[]> {
+  const registry = await readPersistedPluginRegistry(dataDir);
+  const slotKey = canonicalSlotKeyFor(entry);
+  const normalized: PersistedPluginEntry = {
+    ...entry,
+    slotKey,
+  };
+  const filtered = registry.slots.filter((item) => {
+    const itemKey = canonicalSlotKeyFor(item);
+    return !(item.packageId === normalized.packageId && itemKey === slotKey);
+  });
+  const nextSlots = [...filtered, normalized];
+  const nextDefaults: Record<string, string> = { ...registry.defaultSlots };
+  const shouldSetDefault =
+    options?.setAsDefault === true ||
+    (options?.setAsDefault !== false && nextDefaults[normalized.packageId] === undefined);
+  if (shouldSetDefault) {
+    nextDefaults[normalized.packageId] = slotKey;
+  }
+  await writePersistedPluginRegistry(dataDir, {
+    ...registry,
+    defaultSlots: nextDefaults,
+    slots: nextSlots,
+  });
+  return nextSlots;
+}
+
+export async function setDefaultPersistedPluginSlot(
+  dataDir: string,
+  packageId: string,
+  versionOrSlotKey: string
+): Promise<PersistedPluginRegistryV2> {
+  const registry = await readPersistedPluginRegistry(dataDir);
+  const targetSlotKey = versionOrSlotKey.includes("@")
+    ? versionOrSlotKey
+    : packageSlotKey(packageId, versionOrSlotKey);
+  const nextRegistry: PersistedPluginRegistryV2 = {
+    ...registry,
+    defaultSlots: {
+      ...registry.defaultSlots,
+      [packageId]: targetSlotKey,
+    },
+  };
+  await writePersistedPluginRegistry(dataDir, nextRegistry);
+  return nextRegistry;
+}
+
+export async function setIgnoredPluginUpdate(
+  dataDir: string,
+  packageId: string,
+  ignoredVersion: string | null
+): Promise<PersistedPluginRegistryV2> {
+  const registry = await readPersistedPluginRegistry(dataDir);
+  const nextIgnored: Record<string, string> = { ...registry.ignoredUpdates };
+  if (ignoredVersion === null || ignoredVersion.trim().length === 0) {
+    delete nextIgnored[packageId];
+  } else {
+    nextIgnored[packageId] = ignoredVersion.trim();
+  }
+  const nextRegistry: PersistedPluginRegistryV2 = {
+    ...registry,
+    ignoredUpdates: nextIgnored,
+  };
+  await writePersistedPluginRegistry(dataDir, nextRegistry);
+  return nextRegistry;
+}
+
+export async function removePersistedPluginSlot(
+  dataDir: string,
+  packageId: string,
+  version: string
+): Promise<PersistedPluginRegistryV2> {
+  const registry = await readPersistedPluginRegistry(dataDir);
+  const targetKey = packageSlotKey(packageId, version);
+  const removed = registry.slots.find(
+    (slot) =>
+      slot.packageId === packageId &&
+      (canonicalSlotKeyFor(slot) === targetKey || slot.installedVersion === version)
+  );
+  const nextSlots = registry.slots.filter((slot) => slot !== removed);
+  const nextDefaults: Record<string, string> = { ...registry.defaultSlots };
+  if (nextDefaults[packageId] === targetKey) {
+    const remaining = nextSlots
+      .filter((slot) => slot.packageId === packageId)
+      .sort((a, b) =>
+        comparePackageVersions(
+          a.installedVersion ?? "0.0.0",
+          b.installedVersion ?? "0.0.0"
+        )
+      );
+    const fallback = remaining[remaining.length - 1];
+    if (fallback !== undefined) {
+      nextDefaults[packageId] = canonicalSlotKeyFor(fallback);
+    } else {
+      delete nextDefaults[packageId];
+    }
+  }
+  const nextRegistry: PersistedPluginRegistryV2 = {
+    ...registry,
+    defaultSlots: nextDefaults,
+    slots: nextSlots,
+  };
+  await writePersistedPluginRegistry(dataDir, nextRegistry);
+  if (
+    removed !== undefined &&
+    removed.sourceKind === "npm" &&
+    removed.layout === "versioned" &&
+    removed.installedVersion !== undefined
+  ) {
+    const dir = versionedPluginDir(dataDir, packageId, removed.installedVersion);
+    await rm(dir, { recursive: true, force: true });
+  }
+  return nextRegistry;
+}
+
+interface PackageJsonInspection {
+  readonly entryFile: string;
+  readonly version?: string;
+  readonly peerDependencies: Readonly<Record<string, string>>;
+}
+
+async function inspectPackageDir(
   packageDir: string
-): Promise<{ readonly entryFile: string; readonly version?: string }> {
+): Promise<PackageJsonInspection> {
   const pkgJsonPath = join(packageDir, "package.json");
   let raw: string;
   try {
     raw = await readFile(pkgJsonPath, "utf8");
   } catch {
-    throw new Error(
-      `package.json not found in adapter directory`
-    );
+    throw new Error("package.json not found in adapter directory");
   }
   let pkg: unknown;
   try {
@@ -305,6 +779,7 @@ async function resolvePackageModuleEntry(
     throw new Error("adapter package.json must contain an object");
   }
   const version = typeof pkg["version"] === "string" ? pkg["version"] : undefined;
+  const peerDependencies = parseStringRecord(pkg["peerDependencies"]);
   const candidates: string[] = [];
   const exportsField = pkg["exports"];
   if (isRecord(exportsField)) {
@@ -330,12 +805,46 @@ async function resolvePackageModuleEntry(
       return {
         entryFile: resolved,
         ...(version === undefined ? {} : { version }),
+        peerDependencies,
       };
     }
   }
   throw new Error(
     "adapter module entry was not found (ensure the adapter package is built, e.g. `npm run build`)"
   );
+}
+
+async function readInstalledPackageVersion(
+  rootDir: string,
+  pkgName: string
+): Promise<{
+  readonly version?: string;
+  readonly peerDependencies: Readonly<Record<string, string>>;
+} | null> {
+  const pkgJsonPath = join(
+    rootDir,
+    "node_modules",
+    ...pkgName.split("/"),
+    "package.json"
+  );
+  let raw: string;
+  try {
+    raw = await readFile(pkgJsonPath, "utf8");
+  } catch {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return null;
+    return {
+      ...(typeof parsed["version"] === "string"
+        ? { version: parsed["version"] }
+        : {}),
+      peerDependencies: parseStringRecord(parsed["peerDependencies"]),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function defaultRunNpmInstall(
@@ -364,6 +873,7 @@ export async function defaultRunNpmInstall(
     "install",
     "--no-audit",
     "--no-fund",
+    ...(request.omitPeers === true ? ["--omit=peer"] : []),
     "--loglevel=info",
     ...request.packages,
   ];
@@ -449,9 +959,12 @@ export async function loadPluginModule(
     readonly dataDir: string;
     readonly plugin: CuratedPluginDefinition;
     readonly source: SetupPluginSource;
+    readonly version?: string;
+    readonly layout?: PluginDiskLayout;
     readonly localPath?: string;
     readonly npmRegistry?: string;
     readonly installDependencies?: boolean;
+    readonly cacheBustReload?: boolean;
     readonly onLog?: (line: string) => void;
     readonly timeoutMs?: number;
   },
@@ -459,9 +972,13 @@ export async function loadPluginModule(
 ): Promise<{
   readonly module: GameAdapterModule;
   readonly installedVersion?: string;
+  readonly layout?: PluginDiskLayout;
+  readonly resolvedCompanions?: Readonly<Record<string, string>>;
   readonly resolvedLocalPath?: string;
 }> {
   const importFn = seams.importModule ?? defaultImportModule;
+  const readHostVersion =
+    seams.readHostPackageVersion ?? defaultReadHostPackageVersion;
   const log = input.onLog ?? (() => undefined);
 
   if (input.source === "builtin") {
@@ -481,7 +998,7 @@ export async function loadPluginModule(
   if (input.source === "local") {
     const rawPath = input.localPath?.trim();
     if (rawPath === undefined || rawPath.length === 0) {
-      throw new Error("localPath is required when source is \"local\"");
+      throw new Error('localPath is required when source is "local"');
     }
     const targetDir = isAbsolute(rawPath) ? rawPath : resolve(rawPath);
     const dirInfo = await stat(targetDir).catch(() => null);
@@ -490,8 +1007,10 @@ export async function loadPluginModule(
     }
     log("Inspecting local adapter package…");
     ensureHostPackageResolution();
-    const { entryFile, version } = await resolvePackageModuleEntry(targetDir);
-    const url = pathToFileURL(entryFile).href;
+    const { entryFile, version } = await inspectPackageDir(targetDir);
+    const baseUrl = pathToFileURL(entryFile).href;
+    const url =
+      input.cacheBustReload === true ? `${baseUrl}?reload=${Date.now()}` : baseUrl;
     const ns = await importFn(url);
     const mod = extractAdapterModule(ns, input.plugin.id);
     return {
@@ -506,42 +1025,209 @@ export async function loadPluginModule(
     throw new Error(`plugin "${input.plugin.id}" does not define an npm package`);
   }
   const pluginsDir = pluginsDirFor(input.dataDir);
+  const timeoutMs = input.timeoutMs ?? DEFAULT_NPM_TIMEOUT_MS;
+  const runNpm = seams.runNpmInstall ?? defaultRunNpmInstall;
+
   if (input.installDependencies !== false) {
-    const packages = [
-      ...new Set([
-        npmPackage,
-        ...(input.plugin.companionPackage === undefined
-          ? []
-          : [input.plugin.companionPackage]),
-        ...(input.plugin.companionPackages ?? []),
-      ]),
-    ];
-    const runNpm = seams.runNpmInstall ?? defaultRunNpmInstall;
-    await runNpm({
-      pluginsDir,
-      packages,
-      ...(input.npmRegistry === undefined ? {} : { registry: input.npmRegistry }),
-      timeoutMs: input.timeoutMs ?? DEFAULT_NPM_TIMEOUT_MS,
-      onLog: log,
-    });
+    const requestedVersion = input.version?.trim();
+    const targetSpec =
+      requestedVersion !== undefined &&
+      requestedVersion.length > 0 &&
+      requestedVersion !== "latest"
+        ? `${npmPackage}@${requestedVersion}`
+        : npmPackage;
+    const stagingDir = join(pluginsDir, ".staging", randomUUID());
+    await mkdir(stagingDir, { recursive: true });
+    try {
+      log(`Installing ${targetSpec} into isolated staging slot…`);
+      await runNpm({
+        pluginsDir: stagingDir,
+        packages: [targetSpec],
+        ...(input.npmRegistry === undefined ? {} : { registry: input.npmRegistry }),
+        omitPeers: true,
+        timeoutMs,
+        onLog: log,
+      });
+
+      const stagedPackageDir = join(
+        stagingDir,
+        "node_modules",
+        ...npmPackage.split("/")
+      );
+      const inspection = await inspectPackageDir(stagedPackageDir);
+      const resolvedVersion =
+        inspection.version ??
+        (requestedVersion !== undefined && requestedVersion !== "latest"
+          ? requestedVersion
+          : undefined);
+      if (resolvedVersion === undefined) {
+        throw new Error(`installed package "${npmPackage}" has no version field`);
+      }
+
+      // 1. Validate host @ludensagent/* peerDependencies before committing.
+      const pureJsPeerSpecs: string[] = [];
+      const nativePeerRanges = new Map<string, string>();
+      for (const pkgName of input.plugin.sharedNativePackages ?? []) {
+        nativePeerRanges.set(pkgName, "*");
+      }
+      for (const [peerName, range] of Object.entries(inspection.peerDependencies)) {
+        if (isHostPackageSpecifier(peerName)) {
+          const actual = await readHostVersion(peerName);
+          if (actual === undefined) {
+            throw new PluginHostIncompatibleError(
+              peerName,
+              range,
+              "not installed in host"
+            );
+          }
+          if (!satisfiesSemverRange(actual, range)) {
+            throw new PluginHostIncompatibleError(peerName, range, actual);
+          }
+          continue;
+        }
+        if (SHARED_NATIVE_PEER_PACKAGES.has(peerName)) {
+          nativePeerRanges.set(peerName, range);
+          continue;
+        }
+        pureJsPeerSpecs.push(`${peerName}@${range}`);
+      }
+
+      // 2. Install version-isolated pure-JS companion peerDependencies into staging.
+      const resolvedCompanions: Record<string, string> = {};
+      if (pureJsPeerSpecs.length > 0) {
+        log(
+          `Installing version-isolated companions for ${resolvedVersion}: ${pureJsPeerSpecs.join(", ")}`
+        );
+        await runNpm({
+          pluginsDir: stagingDir,
+          packages: pureJsPeerSpecs,
+          ...(input.npmRegistry === undefined ? {} : { registry: input.npmRegistry }),
+          omitPeers: true,
+          timeoutMs,
+          onLog: log,
+        });
+        for (const spec of pureJsPeerSpecs) {
+          const atIdx = spec.lastIndexOf("@");
+          const depName = atIdx > 0 ? spec.slice(0, atIdx) : spec;
+          const installedCompanion = await readInstalledPackageVersion(
+            stagingDir,
+            depName
+          );
+          if (installedCompanion?.version !== undefined) {
+            resolvedCompanions[depName] = installedCompanion.version;
+          }
+          for (const [subPeer, subRange] of Object.entries(
+            installedCompanion?.peerDependencies ?? {}
+          )) {
+            if (SHARED_NATIVE_PEER_PACKAGES.has(subPeer)) {
+              const prev = nativePeerRanges.get(subPeer);
+              if (prev === undefined || prev === "*") {
+                nativePeerRanges.set(subPeer, subRange);
+              }
+            }
+          }
+        }
+      }
+
+      // 3. Ensure shared native modules exist once in parent `<dataDir>/plugins/node_modules`.
+      const missingNativeSpecs: string[] = [];
+      for (const [nativePkg, range] of nativePeerRanges.entries()) {
+        const existingNative = await readInstalledPackageVersion(
+          pluginsDir,
+          nativePkg
+        );
+        if (
+          existingNative?.version === undefined ||
+          !satisfiesSemverRange(existingNative.version, range)
+        ) {
+          missingNativeSpecs.push(
+            range === "*" ? nativePkg : `${nativePkg}@${range}`
+          );
+        } else {
+          resolvedCompanions[nativePkg] = existingNative.version;
+        }
+      }
+      if (missingNativeSpecs.length > 0) {
+        log(
+          `Installing shared native runtime dependency into plugins root: ${missingNativeSpecs.join(", ")}`
+        );
+        await runNpm({
+          pluginsDir,
+          packages: missingNativeSpecs,
+          ...(input.npmRegistry === undefined ? {} : { registry: input.npmRegistry }),
+          omitPeers: true,
+          timeoutMs,
+          onLog: log,
+        });
+        for (const spec of missingNativeSpecs) {
+          const atIdx = spec.lastIndexOf("@");
+          const depName = atIdx > 0 ? spec.slice(0, atIdx) : spec;
+          const installedNative = await readInstalledPackageVersion(
+            pluginsDir,
+            depName
+          );
+          if (installedNative?.version !== undefined) {
+            resolvedCompanions[depName] = installedNative.version;
+          }
+        }
+      }
+
+      // 4. Promote staged directory atomically to `versions/<packageId>/<version>/`.
+      const finalSlotDir = versionedPluginDir(
+        input.dataDir,
+        input.plugin.packageId,
+        resolvedVersion
+      );
+      await mkdir(dirname(finalSlotDir), { recursive: true });
+      await rm(finalSlotDir, { recursive: true, force: true });
+      await renameWithRetry({ rename }, stagingDir, finalSlotDir);
+
+      const finalPackageDir = join(
+        finalSlotDir,
+        "node_modules",
+        ...npmPackage.split("/")
+      );
+      ensureHostPackageResolution();
+      const { entryFile } = await inspectPackageDir(finalPackageDir);
+      const url = pathToFileURL(entryFile).href;
+      const ns = await importFn(url);
+      const mod = extractAdapterModule(ns, npmPackage);
+      return {
+        module: mod,
+        installedVersion: resolvedVersion,
+        layout: "versioned",
+        ...(Object.keys(resolvedCompanions).length === 0
+          ? {}
+          : { resolvedCompanions }),
+      };
+    } finally {
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 
-  const packageDir = join(pluginsDir, "node_modules", ...npmPackage.split("/"));
+  // Startup / already-installed load: honor exact layout (`legacy-flat` vs `versioned`).
+  const baseRoot =
+    input.layout === "versioned" && input.version !== undefined
+      ? versionedPluginDir(input.dataDir, input.plugin.packageId, input.version)
+      : pluginsDir;
+  const packageDir = join(baseRoot, "node_modules", ...npmPackage.split("/"));
   ensureHostPackageResolution();
-  const { entryFile, version } = await resolvePackageModuleEntry(packageDir);
+  const { entryFile, version } = await inspectPackageDir(packageDir);
   const url = pathToFileURL(entryFile).href;
   const ns = await importFn(url);
   const mod = extractAdapterModule(ns, npmPackage);
   return {
     module: mod,
     ...(version === undefined ? {} : { installedVersion: version }),
+    ...(input.layout === undefined ? {} : { layout: input.layout }),
   };
 }
 
 /**
- * Loads all previously installed plugins recorded in `<dataDir>/plugins/plugins.json`
- * at process startup. Missing or broken plugin entries emit a warning instead
- * of crashing startup so the operator can repair or reinstall via `#/setup`.
+ * Loads all previously installed plugin version slots recorded in
+ * `<dataDir>/plugins/plugins.json` at process startup. Legacy v1 flat entries
+ * are loaded in place as `legacy-flat` slots so existing `0.1.0` installations
+ * keep running without moving files on disk.
  */
 export async function loadStartupPlugins(
   dataDir: string,
@@ -549,13 +1235,15 @@ export async function loadStartupPlugins(
 ): Promise<{
   readonly modules: readonly GameAdapterModule[];
   readonly warnings: readonly string[];
+  readonly defaultSlots: Readonly<Record<string, string>>;
+  readonly ignoredUpdates: Readonly<Record<string, string>>;
 }> {
-  const persisted = await readPersistedPlugins(dataDir);
+  const registry = await readPersistedPluginRegistry(dataDir);
   const modules: GameAdapterModule[] = [];
   const warnings: string[] = [];
-  const seenIds = new Set<string>();
+  const seenSlots = new Set<string>();
 
-  for (const entry of persisted) {
+  for (const entry of registry.slots) {
     const curated = CURATED_PLUGINS.find(
       (plugin) => plugin.id === entry.id || plugin.packageId === entry.packageId
     );
@@ -563,9 +1251,6 @@ export async function loadStartupPlugins(
       id: entry.id,
       packageId: entry.packageId,
       ...(entry.npmPackage === undefined ? {} : { npmPackage: entry.npmPackage }),
-      ...(entry.companionPackage === undefined
-        ? {}
-        : { companionPackage: entry.companionPackage }),
       title: entry.id,
       subtitle: entry.packageId,
       description: "",
@@ -576,22 +1261,150 @@ export async function loadStartupPlugins(
           dataDir,
           plugin: def,
           source: entry.sourceKind,
+          ...(entry.installedVersion === undefined
+            ? {}
+            : { version: entry.installedVersion }),
+          ...(entry.layout === undefined ? {} : { layout: entry.layout }),
           ...(entry.localPath === undefined ? {} : { localPath: entry.localPath }),
           installDependencies: false,
         },
         seams
       );
-      if (!seenIds.has(loaded.module.descriptor.moduleId)) {
-        seenIds.add(loaded.module.descriptor.moduleId);
+      const version =
+        loaded.installedVersion ?? loaded.module.descriptor.runtimeVersion;
+      const dedupeKey = packageSlotKey(entry.packageId, version);
+      if (!seenSlots.has(dedupeKey)) {
+        seenSlots.add(dedupeKey);
         modules.push(loaded.module);
       }
     } catch (error) {
       warnings.push(
-        `skipped installed plugin "${entry.id}": ${
+        `skipped installed plugin "${entry.id}@${entry.installedVersion ?? "unknown"}": ${
           error instanceof Error ? error.message : String(error)
         }`
       );
     }
   }
-  return { modules, warnings };
+  return {
+    modules,
+    warnings,
+    defaultSlots: registry.defaultSlots,
+    ignoredUpdates: registry.ignoredUpdates,
+  };
+}
+
+interface UpdateCacheEntry {
+  readonly checkedAtMs: number;
+  readonly latestVersion?: string;
+  readonly checked: boolean;
+}
+
+const updateCheckCache = new Map<string, UpdateCacheEntry>();
+
+export function clearPluginUpdateCache(): void {
+  updateCheckCache.clear();
+}
+
+/**
+ * Non-blocking, TTL-cached npm update check for curated npm plugins.
+ * Honors custom `npmRegistry`, times out cleanly, and degrades silently offline.
+ */
+export async function checkCuratedPluginUpdates(
+  options: {
+    readonly dataDir: string;
+    readonly installedByPackage: ReadonlyMap<string, readonly string[]>;
+    readonly npmRegistry?: string;
+    readonly force?: boolean;
+    readonly cacheTtlMs?: number;
+    readonly timeoutMs?: number;
+  },
+  seams: Pick<PluginInstallerSeams, "fetch" | "clock"> = {}
+): Promise<readonly PluginUpdateInfo[]> {
+  const fetchImpl = seams.fetch ?? globalThis.fetch;
+  const clock = seams.clock ?? Date.now;
+  const ttlMs = options.cacheTtlMs ?? DEFAULT_UPDATE_CACHE_TTL_MS;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_UPDATE_CHECK_TIMEOUT_MS;
+  const baseRegistry = (
+    options.npmRegistry !== undefined && options.npmRegistry.trim().length > 0
+      ? options.npmRegistry.trim()
+      : DEFAULT_NPM_REGISTRY
+  ).replace(/\/+$/, "");
+
+  const persisted = await readPersistedPluginRegistry(options.dataDir);
+  const npmPlugins = CURATED_PLUGINS.filter(
+    (plugin): plugin is CuratedPluginDefinition & { readonly npmPackage: string } =>
+      typeof plugin.npmPackage === "string" && plugin.npmPackage.length > 0
+  );
+
+  return Promise.all(
+    npmPlugins.map(async (plugin): Promise<PluginUpdateInfo> => {
+      const installedVersions = [
+        ...(options.installedByPackage.get(plugin.packageId) ?? []),
+      ].sort(comparePackageVersions);
+      const highestInstalled = installedVersions[installedVersions.length - 1];
+      const ignoredVersion = persisted.ignoredUpdates[plugin.packageId];
+      const cacheKey = `${baseRegistry}::${plugin.npmPackage}`;
+      const nowMs = clock();
+      let cached = options.force === true ? undefined : updateCheckCache.get(cacheKey);
+      if (cached !== undefined && nowMs - cached.checkedAtMs >= ttlMs) {
+        cached = undefined;
+      }
+      if (cached === undefined) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const encoded = plugin.npmPackage.replace("/", "%2F");
+          const response = await fetchImpl(`${baseRegistry}/${encoded}/latest`, {
+            method: "GET",
+            headers: { accept: "application/json" },
+            signal: controller.signal,
+          });
+          if (response.ok) {
+            const payload: unknown = await response.json();
+            const latestVersion =
+              isRecord(payload) && typeof payload["version"] === "string"
+                ? payload["version"]
+                : undefined;
+            cached = {
+              checkedAtMs: nowMs,
+              checked: latestVersion !== undefined,
+              ...(latestVersion === undefined ? {} : { latestVersion }),
+            };
+          } else {
+            cached = { checkedAtMs: nowMs, checked: false };
+          }
+        } catch {
+          cached = { checkedAtMs: nowMs, checked: false };
+        } finally {
+          clearTimeout(timer);
+        }
+        updateCheckCache.set(cacheKey, cached);
+      }
+
+      const latestVersion = cached.latestVersion;
+      const hasUpdate =
+        cached.checked &&
+        latestVersion !== undefined &&
+        highestInstalled !== undefined &&
+        comparePackageVersions(latestVersion, highestInstalled) > 0;
+      const isIgnored =
+        hasUpdate && ignoredVersion !== undefined && ignoredVersion === latestVersion;
+
+      return {
+        pluginId: plugin.id,
+        packageId: plugin.packageId,
+        npmPackage: plugin.npmPackage,
+        checked: cached.checked,
+        ...(latestVersion === undefined ? {} : { latestVersion }),
+        installedVersions,
+        ...(highestInstalled === undefined
+          ? {}
+          : { highestInstalledVersion: highestInstalled }),
+        hasUpdate,
+        ...(ignoredVersion === undefined ? {} : { ignoredVersion }),
+        isIgnored,
+        checkedAt: new Date(cached.checkedAtMs).toISOString(),
+      };
+    })
+  );
 }

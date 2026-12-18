@@ -211,8 +211,26 @@ function startReader() {
         }
       });
     },
+    async close(): Promise<void> {
+      if (reader === client) reader = undefined;
+      clearTimeout(idleTimer);
+      await worker.terminate().catch(() => undefined);
+    },
   };
   return client;
+}
+
+/**
+ * Terminates the cached read-only voxel map worker so Windows SQLite handles
+ * are released before restoring or replacing a Session's `spatial.sqlite`.
+ */
+export async function releaseVoxelMapReader(): Promise<void> {
+  if (reader === undefined) {
+    return;
+  }
+  const active = reader;
+  reader = undefined;
+  await active.close();
 }
 
 /** Reads directory metadata and chunk tiles from a Session's spatial database. */

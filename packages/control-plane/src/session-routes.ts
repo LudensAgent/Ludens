@@ -18,6 +18,7 @@ import type { SessionUpdate } from "@ludensagent/composition/session-service";
 import type { SessionDriver } from "@ludensagent/composition/driver";
 import { createReflexStore } from "@ludensagent/composition/reflex";
 import { createFileReflexDesignJobStore } from "@ludensagent/composition/reflex-design";
+import type { SessionBackupManager } from "@ludensagent/composition/session-backup";
 import type { SessionService } from "@ludensagent/composition/session-service";
 import { createLlmTraceRecorder } from "@ludensagent/composition/llm-trace";
 import { createSkillMetricsRecorder } from "@ludensagent/composition/skill-metrics";
@@ -60,6 +61,7 @@ export interface SessionRoutesOptions {
   readonly service: Omit<SessionService, "workspaces"> & { readonly workspaces?: SessionService["workspaces"] };
   readonly driver: SessionDriver;
   readonly supervisor?: SessionSupervisor;
+  readonly backups?: SessionBackupManager;
   readonly steh?: SessionStehStore;
   /** Shared per-Session lifecycle lock so routes and supervision never race. */
   readonly serialize?: <T>(
@@ -113,6 +115,7 @@ const SESSION_UPDATE_FIELDS = new Set([
   "supervision",
   "profileId",
   "packageId",
+  "adapterVersion",
   "worldKey",
 ]);
 
@@ -1800,8 +1803,17 @@ export function createSessionRoutes(
       path: `${API_PREFIX}/sessions/:sessionKey/voxel-map/summary`,
       handler: async (context) => {
         const sessionKey = context.params["sessionKey"]!;
+        if (options.backups?.isUnderMaintenance(sessionKey) === true) {
+          throw new HttpError(
+            409,
+            "maintenance_in_progress",
+            `session ${sessionKey} is currently undergoing backup or restore`
+          );
+        }
         const state = await requireSession(sessionKey);
-        const entry = catalog.get(state.packageId);
+        const entry =
+          catalog.get(state.packageId, state.adapterVersion) ??
+          catalog.get(state.packageId);
         if (entry === undefined) {
           throw new HttpError(
             404,
@@ -1849,8 +1861,17 @@ export function createSessionRoutes(
       path: `${API_PREFIX}/sessions/:sessionKey/voxel-map/region`,
       handler: async (context) => {
         const sessionKey = context.params["sessionKey"]!;
+        if (options.backups?.isUnderMaintenance(sessionKey) === true) {
+          throw new HttpError(
+            409,
+            "maintenance_in_progress",
+            `session ${sessionKey} is currently undergoing backup or restore`
+          );
+        }
         const state = await requireSession(sessionKey);
-        const entry = catalog.get(state.packageId);
+        const entry =
+          catalog.get(state.packageId, state.adapterVersion) ??
+          catalog.get(state.packageId);
         if (entry === undefined) {
           throw new HttpError(
             404,
@@ -1922,5 +1943,215 @@ export function createSessionRoutes(
         }
       },
     },
+    ...(options.backups === undefined
+      ? []
+      : (() => {
+          const backups = options.backups;
+          return [
+            {
+              method: "GET" as const,
+              path: `${API_PREFIX}/sessions/:sessionKey/backups`,
+              handler: async (context: Parameters<ControlRoute["handler"]>[0]) => {
+                const sessionKey = context.params["sessionKey"]!;
+                await requireSession(sessionKey);
+                return {
+                  status: 200,
+                  body: await backups.listBackups(sessionKey),
+                };
+              },
+            },
+            {
+              method: "POST" as const,
+              path: `${API_PREFIX}/sessions/:sessionKey/backups`,
+              handler: async (context: Parameters<ControlRoute["handler"]>[0]) => {
+                const sessionKey = context.params["sessionKey"]!;
+                await requireSession(sessionKey);
+                const body =
+                  context.body === undefined || context.body === null
+                    ? {}
+                    : objectBody(context.body);
+                const label =
+                  typeof body["label"] === "string" && body["label"].trim().length > 0
+                    ? body["label"].trim()
+                    : undefined;
+                const includeTraces = body["includeTraces"] === true;
+                const stopIfRunning = body["stopIfRunning"] === true;
+                const resumeAfter = body["resumeAfter"] === true;
+                const result = await backups.createBackup(sessionKey, {
+                  kind: "manual",
+                  ...(label === undefined ? {} : { label }),
+                  includeTraces,
+                  stopIfRunning,
+                  resumeAfter,
+                });
+                return { status: 201, body: result };
+              },
+            },
+            {
+              method: "POST" as const,
+              path: `${API_PREFIX}/sessions/:sessionKey/backups/:backupId/restore`,
+              handler: async (context: Parameters<ControlRoute["handler"]>[0]) => {
+                const sessionKey = context.params["sessionKey"]!;
+                const backupId = context.params["backupId"]!;
+                await requireSession(sessionKey);
+                const body =
+                  context.body === undefined || context.body === null
+                    ? {}
+                    : objectBody(context.body);
+                const result = await backups.restoreBackup(sessionKey, backupId, {
+                  stopIfRunning: body["stopIfRunning"] === true,
+                  resumeAfter: body["resumeAfter"] === true,
+                  restoreSharedMemory: body["restoreSharedMemory"] === true,
+                });
+                const updatedState = await service.get(sessionKey);
+                if (updatedState !== null) {
+                  void Promise.resolve(
+                    options.onSessionState?.(updatedState, "restore_backup")
+                  ).catch(() => undefined);
+                }
+                return { status: 200, body: result };
+              },
+            },
+            {
+              method: "POST" as const,
+              path: `${API_PREFIX}/sessions/:sessionKey/backups/:backupId/clone`,
+              handler: async (context: Parameters<ControlRoute["handler"]>[0]) => {
+                const sessionKey = context.params["sessionKey"]!;
+                const backupId = context.params["backupId"]!;
+                await requireSession(sessionKey);
+                const body =
+                  context.body === undefined ? {} : objectBody(context.body);
+                const targetSessionKey =
+                  typeof body["targetSessionKey"] === "string" &&
+                  body["targetSessionKey"].trim().length > 0
+                    ? body["targetSessionKey"].trim()
+                    : undefined;
+                const targetWorldKey =
+                  typeof body["targetWorldKey"] === "string" &&
+                  body["targetWorldKey"].trim().length > 0
+                    ? body["targetWorldKey"].trim()
+                    : undefined;
+                const result = await backups.cloneFromBackup(sessionKey, backupId, {
+                  ...(targetSessionKey === undefined ? {} : { targetSessionKey }),
+                  ...(targetWorldKey === undefined ? {} : { targetWorldKey }),
+                  ...(body["connectionOverride"] === undefined
+                    ? {}
+                    : { connectionOverride: body["connectionOverride"] }),
+                  startCloned: body["startCloned"] === true,
+                });
+                const clonedState = await service.get(result.clonedSessionKey);
+                if (clonedState !== null) {
+                  void Promise.resolve(
+                    options.onSessionState?.(clonedState, "clone_from_backup")
+                  ).catch(() => undefined);
+                }
+                return { status: 201, body: result };
+              },
+            },
+            {
+              method: "DELETE" as const,
+              path: `${API_PREFIX}/sessions/:sessionKey/backups/:backupId`,
+              handler: async (context: Parameters<ControlRoute["handler"]>[0]) => {
+                const sessionKey = context.params["sessionKey"]!;
+                const backupId = context.params["backupId"]!;
+                await requireSession(sessionKey);
+                const deleted = await backups.deleteBackup(sessionKey, backupId);
+                if (!deleted) {
+                  throw new HttpError(
+                    404,
+                    "not_found",
+                    `backup ${backupId} not found for session ${sessionKey}`
+                  );
+                }
+                return { status: 200, body: { deleted: true, backupId } };
+              },
+            },
+            {
+              method: "POST" as const,
+              path: `${API_PREFIX}/sessions/:sessionKey/migration/plan`,
+              handler: async (context: Parameters<ControlRoute["handler"]>[0]) => {
+                const sessionKey = context.params["sessionKey"]!;
+                await requireSession(sessionKey);
+                const body = objectBody(context.body);
+                const targetVersion = requiredString(
+                  body["targetVersion"],
+                  "targetVersion"
+                );
+                const mode = body["mode"];
+                if (mode !== "in_place" && mode !== "clone") {
+                  throw new HttpError(
+                    400,
+                    "invalid_input",
+                    'mode must be "in_place" or "clone"'
+                  );
+                }
+                const plan = await backups.planMigration(sessionKey, {
+                  targetVersion,
+                  mode,
+                });
+                return { status: 200, body: plan };
+              },
+            },
+            {
+              method: "POST" as const,
+              path: `${API_PREFIX}/sessions/:sessionKey/migration/execute`,
+              handler: async (context: Parameters<ControlRoute["handler"]>[0]) => {
+                const sessionKey = context.params["sessionKey"]!;
+                await requireSession(sessionKey);
+                const body = objectBody(context.body);
+                const targetVersion = requiredString(
+                  body["targetVersion"],
+                  "targetVersion"
+                );
+                const mode = body["mode"];
+                if (mode !== "in_place" && mode !== "clone") {
+                  throw new HttpError(
+                    400,
+                    "invalid_input",
+                    'mode must be "in_place" or "clone"'
+                  );
+                }
+                const targetSessionKey =
+                  typeof body["targetSessionKey"] === "string" &&
+                  body["targetSessionKey"].trim().length > 0
+                    ? body["targetSessionKey"].trim()
+                    : undefined;
+                const targetWorldKey =
+                  typeof body["targetWorldKey"] === "string" &&
+                  body["targetWorldKey"].trim().length > 0
+                    ? body["targetWorldKey"].trim()
+                    : undefined;
+                const result = await backups.executeMigration(sessionKey, {
+                  targetVersion,
+                  mode,
+                  stopIfRunning: body["stopIfRunning"] === true,
+                  resumeAfter: body["resumeAfter"] === true,
+                  includeTraces: body["includeTraces"] === true,
+                  ...(targetSessionKey === undefined ? {} : { targetSessionKey }),
+                  ...(targetWorldKey === undefined ? {} : { targetWorldKey }),
+                  ...(body["connectionOverride"] === undefined
+                    ? {}
+                    : { connectionOverride: body["connectionOverride"] }),
+                  startCloned: body["startCloned"] === true,
+                });
+                const notifyKey =
+                  result.mode === "clone" ? result.clonedSessionKey : sessionKey;
+                const updatedState = await service.get(notifyKey);
+                if (updatedState !== null) {
+                  void Promise.resolve(
+                    options.onSessionState?.(
+                      updatedState,
+                      result.mode === "clone" ? "clone" : "migrate"
+                    )
+                  ).catch(() => undefined);
+                }
+                return {
+                  status: result.mode === "clone" ? 201 : 200,
+                  body: result,
+                };
+              },
+            },
+          ] satisfies ControlRoute[];
+        })()),
   ];
 }

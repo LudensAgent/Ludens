@@ -133,6 +133,12 @@ export interface PackageRecordView {
 export interface CatalogEntryView {
   readonly packageId: string;
   readonly packageVersion: string;
+  readonly slotKey?: string;
+  readonly isDefault?: boolean;
+  readonly boundSessionCount?: number;
+  readonly backupRefCount?: number;
+  readonly hostCompatible?: boolean;
+  readonly sourceKind?: "npm" | "local" | "builtin";
   readonly adapterId: string;
   readonly gameId: string;
   readonly moduleId: string;
@@ -143,6 +149,130 @@ export interface CatalogEntryView {
   readonly allowlist: PackageAllowlistEntryView | null;
   readonly upgradeAvailable: boolean;
 }
+
+export interface PluginUpdateInfoView {
+  readonly pluginId: string;
+  readonly packageId: string;
+  readonly npmPackage: string;
+  readonly checked: boolean;
+  readonly latestVersion?: string;
+  readonly installedVersions: readonly string[];
+  readonly highestInstalledVersion?: string;
+  readonly hasUpdate: boolean;
+  readonly ignoredVersion?: string;
+  readonly isIgnored: boolean;
+  readonly checkedAt?: string;
+}
+
+export interface SessionBackupSummaryView {
+  readonly backupId: string;
+  readonly sessionKey: string;
+  readonly kind: "manual" | "pre_upgrade";
+  readonly label?: string;
+  readonly createdAt: string;
+  readonly ludensVersion: string;
+  readonly packageId: string;
+  readonly adapterId: string;
+  readonly adapterVersion: string;
+  readonly worldKey: string;
+  readonly memoryPartition: MemoryPartitionView;
+  readonly memoryBackend: "sqlite" | "hindsight";
+  readonly sharedPartition: boolean;
+  readonly includesTraces: boolean;
+  readonly upgradeFromVersion?: string;
+  readonly upgradeToVersion?: string;
+  readonly totalBytes: number;
+  readonly backupPath: string;
+  readonly canRollback: boolean;
+  readonly missingAdapterVersion: boolean;
+}
+
+export interface SessionBackupListView {
+  readonly sessionKey: string;
+  readonly totalBytes: number;
+  readonly tracesBytes?: number;
+  readonly availableDiskBytes?: number | null;
+  readonly backups: readonly SessionBackupSummaryView[];
+}
+
+export interface CloneFromBackupResultView {
+  readonly sourceSessionKey: string;
+  readonly backupId: string;
+  readonly clonedSessionKey: string;
+  readonly clonedWorldKey: string;
+  readonly adapterVersion: string;
+  readonly clonedStarted: boolean;
+  readonly clonedStartError?: string;
+}
+
+export interface CreateSessionBackupResultView {
+  readonly backup: SessionBackupSummaryView;
+  readonly stoppedForBackup: boolean;
+  readonly resumed: boolean;
+  readonly resumeError?: string;
+}
+
+export interface RestoreSessionBackupResultView {
+  readonly sessionKey: string;
+  readonly backupId: string;
+  readonly restoredAdapterVersion: string;
+  readonly restoredSharedMemory: boolean;
+  readonly resumed: boolean;
+  readonly resumeError?: string;
+}
+
+export interface SessionMigrationPlanView {
+  readonly sessionKey: string;
+  readonly packageId: string;
+  readonly mode: "in_place" | "clone";
+  readonly currentVersion: string;
+  readonly targetVersion: string;
+  readonly targetEnabled: boolean;
+  readonly isLive: boolean;
+  readonly estimatedBackupBytes: number;
+  readonly tracesBytes: number;
+  readonly availableDiskBytes: number | null;
+  readonly memoryPartition: MemoryPartitionView;
+  readonly memoryBackend: "sqlite" | "hindsight";
+  readonly sharedPartition: boolean;
+  readonly baseSkillDiff: {
+    readonly added: readonly string[];
+    readonly changed: readonly string[];
+    readonly removed: readonly string[];
+  };
+  readonly affectedDerivedSkills: readonly {
+    readonly namespace: string;
+    readonly skillId: string;
+    readonly version: string;
+    readonly dependsOn: readonly string[];
+  }[];
+  readonly connectionConflictSessions: readonly string[];
+  readonly warnings: readonly string[];
+}
+
+export type ExecuteSessionMigrationResultView =
+  | {
+      readonly mode: "in_place";
+      readonly sessionKey: string;
+      readonly fromVersion: string;
+      readonly toVersion: string;
+      readonly backup: SessionBackupSummaryView;
+      readonly resumed: boolean;
+      readonly resumeError?: string;
+    }
+  | {
+      readonly mode: "clone";
+      readonly sourceSessionKey: string;
+      readonly clonedSessionKey: string;
+      readonly clonedWorldKey: string;
+      readonly fromVersion: string;
+      readonly toVersion: string;
+      readonly sourceStoppedForSnapshot: boolean;
+      readonly sourceResumed: boolean;
+      readonly sourceResumeError?: string;
+      readonly clonedStarted: boolean;
+      readonly clonedStartError?: string;
+    };
 
 export interface InstallPlanView {
   readonly packageId: string;
@@ -346,6 +476,7 @@ export interface SessionStateView {
   readonly profileId: string;
   readonly profileRevision: number;
   readonly packageId: string;
+  readonly adapterVersion?: string;
   readonly worldKey: string;
   readonly memoryPartition: MemoryPartitionView;
   readonly world: AdapterWorldIdentityView;
@@ -512,6 +643,7 @@ export interface SessionSpecView {
   readonly profileId: string;
   readonly profileRevision: number;
   readonly packageId: string;
+  readonly adapterVersion?: string;
   readonly connection: unknown;
   readonly worldKey: string;
   readonly brief?: SessionBriefView;

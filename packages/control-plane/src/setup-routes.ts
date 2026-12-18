@@ -30,9 +30,11 @@ import { HttpError, type ControlRoute } from "@ludensagent/control-plane/http";
 import { sanitizeOperatorError } from "@ludensagent/control-plane/operator-errors";
 import {
   CURATED_PLUGINS,
+  checkCuratedPluginUpdates,
   loadPluginModule,
   pluginsDirFor,
   readPersistedPlugins,
+  setIgnoredPluginUpdate,
   upsertPersistedPlugin,
   type CuratedPluginDefinition,
   type PluginInstallerSeams,
@@ -274,9 +276,6 @@ export function createSetupRoutes(
         id: def.id,
         packageId: effectivePackageId,
         ...(def.npmPackage === undefined ? {} : { npmPackage: def.npmPackage }),
-        ...(def.companionPackage === undefined
-          ? {}
-          : { companionPackage: def.companionPackage }),
         title: def.title,
         subtitle: def.subtitle,
         description: def.description,
@@ -398,6 +397,12 @@ export function createSetupRoutes(
         if (npmRegistry !== undefined) {
           assertHttpUrl(npmRegistry, "npmRegistry");
         }
+        const requestedVersion =
+          typeof body["version"] === "string" && body["version"].trim().length > 0
+            ? body["version"].trim()
+            : undefined;
+        const setAsDefault =
+          typeof body["setAsDefault"] === "boolean" ? body["setAsDefault"] : true;
 
         const existingOpId = activeByPlugin.get(pluginId);
         if (existingOpId !== undefined) {
@@ -445,8 +450,12 @@ export function createSetupRoutes(
                 dataDir: options.config.dataDir,
                 plugin,
                 source: source as SetupPluginSource,
+                ...(requestedVersion === undefined
+                  ? {}
+                  : { version: requestedVersion }),
                 ...(localPath === undefined ? {} : { localPath }),
                 ...(npmRegistry === undefined ? {} : { npmRegistry }),
+                cacheBustReload: source === "local",
                 onLog: (line) => appendLog(op, line),
               },
               options.pluginSeams
@@ -462,24 +471,32 @@ export function createSetupRoutes(
                 "adapter catalog does not support runtime registration"
               );
             }
-            const registered = await options.catalog.register(loaded.module);
-            await upsertPersistedPlugin(options.config.dataDir, {
-              id: plugin.id,
-              packageId: registered.packageId,
-              sourceKind: source,
-              ...(plugin.npmPackage === undefined
-                ? {}
-                : { npmPackage: plugin.npmPackage }),
-              ...(plugin.companionPackage === undefined
-                ? {}
-                : { companionPackage: plugin.companionPackage }),
-              ...(loaded.resolvedLocalPath === undefined
-                ? {}
-                : { localPath: loaded.resolvedLocalPath }),
-              installedVersion:
-                loaded.installedVersion ?? registered.packageVersion,
-              installedAt: new Date(clock()).toISOString(),
+            const registered = await options.catalog.register(loaded.module, {
+              replaceVersion: source === "local",
             });
+            const effectiveVersion =
+              loaded.installedVersion ?? registered.packageVersion;
+            await upsertPersistedPlugin(
+              options.config.dataDir,
+              {
+                id: plugin.id,
+                packageId: registered.packageId,
+                sourceKind: source,
+                ...(loaded.layout === undefined ? {} : { layout: loaded.layout }),
+                ...(plugin.npmPackage === undefined
+                  ? {}
+                  : { npmPackage: plugin.npmPackage }),
+                ...(loaded.resolvedCompanions === undefined
+                  ? {}
+                  : { resolvedCompanions: loaded.resolvedCompanions }),
+                ...(loaded.resolvedLocalPath === undefined
+                  ? {}
+                  : { localPath: loaded.resolvedLocalPath }),
+                installedVersion: effectiveVersion,
+                installedAt: new Date(clock()).toISOString(),
+              },
+              { setAsDefault }
+            );
             steps[1]!.status = "completed";
             op.progress = 55;
 
@@ -487,7 +504,9 @@ export function createSetupRoutes(
             steps[2]!.status = "running";
             const currentEntries = await options.lifecycle.listCatalog();
             const currentEntry = currentEntries.find(
-              (entry) => entry.packageId === registered.packageId
+              (entry) =>
+                entry.packageId === registered.packageId &&
+                entry.packageVersion === registered.packageVersion
             );
             if (
               currentEntry === undefined ||
@@ -496,11 +515,12 @@ export function createSetupRoutes(
             ) {
               appendLog(
                 op,
-                `Installing package ${registered.packageId} (knowledge & base skills)…`
+                `Installing package ${registered.packageId}@${registered.packageVersion} (knowledge & base skills)…`
               );
               const installResult = await options.lifecycle.install(
                 registered.packageId,
-                actor
+                actor,
+                registered.packageVersion
               );
               if (!installResult.ok) {
                 throw new Error(
@@ -514,7 +534,7 @@ export function createSetupRoutes(
             } else {
               appendLog(
                 op,
-                `Package ${registered.packageId} is already ${currentEntry.state}; skipping install step.`
+                `Package ${registered.packageId}@${registered.packageVersion} is already ${currentEntry.state}; skipping install step.`
               );
             }
             steps[2]!.status = "completed";
@@ -524,19 +544,32 @@ export function createSetupRoutes(
             steps[3]!.status = "running";
             const refreshedEntries = await options.lifecycle.listCatalog();
             const refreshedEntry = refreshedEntries.find(
-              (entry) => entry.packageId === registered.packageId
+              (entry) =>
+                entry.packageId === registered.packageId &&
+                entry.packageVersion === registered.packageVersion
             );
             if (refreshedEntry?.state !== "enabled") {
-              appendLog(op, `Enabling package ${registered.packageId}…`);
+              appendLog(
+                op,
+                `Enabling package ${registered.packageId}@${registered.packageVersion}…`
+              );
               const enableResult = await options.lifecycle.enable(
                 registered.packageId,
-                actor
+                actor,
+                registered.packageVersion
               );
               if (!enableResult.ok) {
                 throw new Error(
                   `adapter enable failed (${enableResult.code})`
                 );
               }
+            }
+            if (setAsDefault) {
+              await options.lifecycle.setDefaultVersion(
+                registered.packageId,
+                registered.packageVersion,
+                actor
+              );
             }
             steps[3]!.status = "completed";
             op.progress = 100;
@@ -791,6 +824,91 @@ export function createSetupRoutes(
             },
           };
         }
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/setup/plugins/updates`,
+      handler: async (context) => {
+        const force = context.url.searchParams.get("force") === "true";
+        const npmRegistry = context.url.searchParams.get("npmRegistry")?.trim();
+        if (npmRegistry !== undefined && npmRegistry.length > 0) {
+          assertHttpUrl(npmRegistry, "npmRegistry");
+        }
+        const catalogEntries = await options.lifecycle.listCatalog();
+        const installedByPackage = new Map<string, string[]>();
+        for (const entry of catalogEntries) {
+          if (entry.state === "installed" || entry.state === "enabled") {
+            const list = installedByPackage.get(entry.packageId) ?? [];
+            list.push(entry.packageVersion);
+            installedByPackage.set(entry.packageId, list);
+          }
+        }
+        const updates = await checkCuratedPluginUpdates(
+          {
+            dataDir: options.config.dataDir,
+            installedByPackage,
+            ...(npmRegistry !== undefined && npmRegistry.length > 0
+              ? { npmRegistry }
+              : {}),
+            force,
+          },
+          {
+            fetch: fetchImpl,
+            clock,
+          }
+        );
+        return {
+          status: 200,
+          body: { updates },
+        };
+      },
+    },
+    {
+      method: "POST",
+      path: `${API_PREFIX}/setup/plugins/:pluginId/ignore-update`,
+      handler: async (context) => {
+        const pluginId = context.params["pluginId"]!;
+        const plugin = CURATED_PLUGINS.find(
+          (item) => item.id === pluginId || item.packageId === pluginId
+        );
+        if (plugin === undefined) {
+          throw new HttpError(
+            404,
+            "plugin_not_found",
+            `unknown setup plugin "${pluginId}"`
+          );
+        }
+        const body = objectBody(context.body);
+        const rawVersion = body["version"];
+        if (
+          rawVersion !== null &&
+          rawVersion !== undefined &&
+          typeof rawVersion !== "string"
+        ) {
+          throw new HttpError(
+            400,
+            "invalid_input",
+            "version must be a string or null"
+          );
+        }
+        const ignored =
+          typeof rawVersion === "string" && rawVersion.trim().length > 0
+            ? rawVersion.trim()
+            : null;
+        await setIgnoredPluginUpdate(
+          options.config.dataDir,
+          plugin.packageId,
+          ignored
+        );
+        return {
+          status: 200,
+          body: {
+            pluginId: plugin.id,
+            packageId: plugin.packageId,
+            ignoredVersion: ignored,
+          },
+        };
       },
     },
   ];
