@@ -443,12 +443,12 @@ function outcomeStatus(result: {
 }
 
 const MAX_FAILURE_DETAIL_CHARS = 300;
-const MAX_OUTCOME_DETAIL_CHARS = 1_400;
-const MAX_MULTI_STEP_DETAIL_CHARS = 1_400;
+const MAX_OUTCOME_DETAIL_CHARS = 1_800;
+const MAX_MULTI_STEP_DETAIL_CHARS = 1_800;
 const MAX_OUTCOME_OUTPUT_CHARS = 560;
 const MAX_OUTCOME_OUTPUT_FIELDS = 10;
 const MAX_PRIOR_STEP_SUMMARY_CHARS = 200;
-const MAX_FINAL_STEP_SUMMARY_CHARS = 1_000;
+const MAX_FINAL_STEP_SUMMARY_CHARS = 1_550;
 
 function boundedText(message: string, maxChars: number): string {
   const detail = message.trim();

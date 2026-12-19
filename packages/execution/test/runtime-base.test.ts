@@ -974,7 +974,7 @@ test("terminal summaries include compact verified outcome details and bound larg
       }
     }
 
-    // 2d. Rich single-step observation summaries (>300 chars, <=1400 chars) are
+    // 2d. Rich single-step observation summaries (>300 chars, <=1800 chars) are
     // preserved without mid-field truncation, while unbounded summaries stay capped.
     const richSummaryCases: ReadonlyArray<{
       readonly label: string;
@@ -991,16 +991,16 @@ test("terminal summaries include compact verified outcome details and bound larg
         expectTruncated: false,
       },
       {
-        label: "1250-char coverage summary with trailing 2D map stays intact",
+        label: "1520-char coverage summary with trailing 2D map and gaps stays intact",
         executionId: "exec-outcome-coverage-summary",
-        summary: `spatial.query (coverage the_nether): ${"gap ".repeat(260)}\n2D map (cell=64m):\nZ=0: .@#:`,
-        expectContains: "Z=0: .@#:",
+        summary: `spatial.query (coverage the_nether): ${"gap ".repeat(365)}\n2D map (cell=64m):\n.:o#@#:  Z=0`,
+        expectContains: ".:o#@#:  Z=0",
         expectTruncated: false,
       },
       {
-        label: "1600-char oversized summary still truncates cleanly within bound",
+        label: "2000-char oversized summary still truncates cleanly within bound",
         executionId: "exec-outcome-oversized-summary",
-        summary: `scan_report ${"v".repeat(1600)} TAIL_MARKER`,
+        summary: `scan_report ${"v".repeat(2000)} TAIL_MARKER`,
         expectContains: "...",
         expectTruncated: true,
       },
@@ -1037,7 +1037,7 @@ test("terminal summaries include compact verified outcome details and bound larg
       );
       if (testCase.expectTruncated) {
         assert.ok(!text.includes("TAIL_MARKER"), `${testCase.label}: tail must be clipped`);
-        assert.ok(text.length < 1_500, `${testCase.label}: summary must stay bounded`);
+        assert.ok(text.length < 1_900, `${testCase.label}: summary must stay bounded`);
       } else {
         assert.ok(!text.includes("..."), `${testCase.label}: rich summary should not truncate`);
       }

@@ -2533,10 +2533,10 @@ test("a pending nested derived call resolves remaining paths across closures", a
 test("multi-step sequence terminal summary bounds prior steps at 200 chars and allocates remaining budget to the final step", async () => {
   const cases = [
     {
-      label: "short prior step lets a 700-char final observation summary fit verbatim inline",
+      label: "short prior step lets a 1400-char final observation summary fit verbatim inline",
       firstSummary:
         "use_item ender_eye observed eye_of_ender entityId=462666: bearing=193.4° S, outcome=dropped (dropEntityId=462670 at (823.58,88.00,-1426.82); landed on grass_block)",
-      secondSummary: `inspect_box: ${"b".repeat(680)} END_MARKER`,
+      secondSummary: `spatial.query (coverage): ${"b".repeat(1_360)} END_MARKER`,
       assertText: (text: string) => {
         assert.ok(text.includes("bearing=193.4° S"), text);
         assert.ok(text.includes("outcome=dropped (dropEntityId=462670"), text);
@@ -2544,12 +2544,13 @@ test("multi-step sequence terminal summary bounds prior steps at 200 chars and a
       },
     },
     {
-      label: "oversized prior step is bounded at 200 chars while oversized final step caps at 1000 chars",
+      label: "oversized prior step is bounded at 200 chars while oversized final step caps at remaining budget within 1550 chars",
       firstSummary: "a".repeat(260),
-      secondSummary: "x".repeat(1_200),
+      secondSummary: "x".repeat(1_700),
       assertText: (text: string) => {
         assert.ok(text.includes("throw: " + "a".repeat(197) + "..."), text);
-        assert.ok(text.includes("obs: " + "x".repeat(997) + "..."), text);
+        assert.ok(text.includes("obs: " + "x".repeat(1_510)), text);
+        assert.ok(!text.includes("x".repeat(1_551)), text);
       },
     },
   ] as const;

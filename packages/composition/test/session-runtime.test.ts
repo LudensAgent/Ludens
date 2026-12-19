@@ -4311,7 +4311,7 @@ describe("createSessionRuntime", () => {
         const measured = root === "candidate" && (delivery === "start" || delivery === "notice" || delivery === "short wait" ||
           delivery === "measured replay" || delivery === "negative output") && status !== "unknown";
         const alreadyMeasured = root === "base" && delivery === "start";
-        const richSummary = `spatial.query (coverage the_nether): ${"gap_sector ".repeat(100)}MAP_TAIL_MARKER`;
+        const richSummary = `spatial.query (coverage the_nether): ${"gap_sector ".repeat(128)}MAP_TAIL_MARKER`;
         const summary = delivery === "measured replay" ? `${"Observed step. ".repeat(130)}[elapsed=13s, travelled=26m]`
           : delivery === "long travelled" ? `${"Observed step. ".repeat(130)}travelled=12m)`
           : delivery === "long measured" ? `${"Observed step. ".repeat(130)}elapsed=5s, travelled=12m.`
