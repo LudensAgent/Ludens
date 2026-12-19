@@ -633,13 +633,31 @@ test("provider cursors resume pages and reject stale bindings", async () => {
   assert.equal(second.entries.length, 1);
   assert.equal(second.nextCursor, undefined);
 
-  await expectResourceError(
+  await assert.rejects(
     harness.service.query(
       { source: "knowledge", query: "different", cursor: first.nextCursor },
       harness.service.createCallContext()
     ),
-    "invalid_input",
-    "cursor query mismatch"
+    (error: unknown) => {
+      assert.ok(error instanceof ExtensionError);
+      assert.equal(error.code, "invalid_input");
+      assert.match(error.message, /resource query cursor does not match this query/);
+      assert.match(error.message, /omit cursor/i);
+      return true;
+    }
+  );
+  await assert.rejects(
+    harness.service.query(
+      { source: "worldState", query: "rules", cursor: first.nextCursor },
+      harness.service.createCallContext()
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof ExtensionError);
+      assert.equal(error.code, "invalid_input");
+      assert.match(error.message, /source changed/i);
+      assert.match(error.message, /omit cursor/i);
+      return true;
+    }
   );
   await expectResourceError(
     harness.service.query(

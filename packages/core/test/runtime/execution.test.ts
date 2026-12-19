@@ -3093,6 +3093,128 @@ test("multi-step Run yields after a tool batch only when a higher-priority urgen
   }
 });
 
+test("multi-step non-urgent Run yields after a completed tool batch when a terminal execution notice is waiting, without cutting short urgent runs or non-terminal notices", async (t) => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly runTrigger:
+      | { readonly type: "user_input"; readonly content: string }
+      | {
+          readonly type: "game_event";
+          readonly event: string;
+          readonly payload: { readonly urgency: "high" };
+        };
+    readonly eventType:
+      | "execution_completed"
+      | "execution_failed"
+      | "execution_cancelled"
+      | "execution_important_event";
+    readonly expectYieldAfterFirstTool: boolean;
+  }> = [
+    {
+      label: "pending execution_completed yields non-urgent Run between tool batches",
+      runTrigger: { type: "user_input", content: "inspect then act" },
+      eventType: "execution_completed",
+      expectYieldAfterFirstTool: true,
+    },
+    {
+      label: "pending execution_failed yields non-urgent Run between tool batches",
+      runTrigger: { type: "user_input", content: "inspect then act" },
+      eventType: "execution_failed",
+      expectYieldAfterFirstTool: true,
+    },
+    {
+      label: "pending execution_cancelled yields non-urgent Run between tool batches",
+      runTrigger: { type: "user_input", content: "inspect then act" },
+      eventType: "execution_cancelled",
+      expectYieldAfterFirstTool: true,
+    },
+    {
+      label: "pending execution_completed does not cut short an active high-urgency game_event Run",
+      runTrigger: { type: "game_event", event: "player.hurt", payload: { urgency: "high" } },
+      eventType: "execution_completed",
+      expectYieldAfterFirstTool: false,
+    },
+    {
+      label: "non-terminal normal execution_important_event does not force early yield",
+      runTrigger: { type: "user_input", content: "inspect then act" },
+      eventType: "execution_important_event",
+      expectYieldAfterFirstTool: false,
+    },
+  ];
+
+  for (const entry of cases) {
+    let now = 10_000;
+    const clock = () => now;
+    const port = createFakePort();
+    const journal = createInMemoryExecutionJournal();
+    let runtimeRef: ReturnType<typeof composeRuntime> | undefined;
+    let sessionId = "";
+    const provider = createFakeProvider([
+      toolResponse([{ id: "call_step1", name: "test__exec_yield_tool", arguments: {} }]),
+      textResponse("step2_or_wakeup"),
+    ]);
+    const harness = await createHarness(provider, {
+      clock,
+      tools: { accessPolicy: allowAll },
+      execution: {
+        journal,
+        port: port.port,
+        tools: () => [
+          testTool({
+            name: "test__exec_yield_tool",
+            description: "Publishes an execution notice mid-tool.",
+            parameters: { type: "object", properties: {} },
+            handler: async () => {
+              now += 100;
+              await runtimeRef!.publishEvent({
+                signal: {
+                  id: `evt_term_${entry.eventType}`,
+                  sessionId,
+                  gameId: "game_1",
+                  source: "execution",
+                  category: "execution",
+                  type: entry.eventType,
+                  urgency: "normal",
+                  handlingHint: "fast_wakeup",
+                  timestamp: now,
+                  summary: `Execution exec_bg_1 ${entry.eventType}`,
+                  payload: { executionId: "exec_bg_1" },
+                  evidence: { source: "direct_observation" },
+                },
+              });
+              return { status: "completed", content: "step1 result" };
+            },
+          }),
+        ],
+      },
+    });
+    const runtime = composeRuntime(t, harness);
+    runtimeRef = runtime;
+    const session = await runtime.createSession({
+      worldSessionId: `world_exec_yield_${entry.eventType}_${entry.runTrigger.type}`,
+    });
+    sessionId = session.id;
+
+    const firstRun = await runtime.run({ trigger: entry.runTrigger });
+    assert.equal(firstRun.status, "completed", entry.label);
+
+    if (entry.expectYieldAfterFirstTool) {
+      assert.equal(firstRun.endReason, "task_report", entry.label);
+      assert.equal(provider.requests.length, 1, entry.label);
+      await runtime.processPendingEvents(session.id);
+      await waitFor(() => provider.requests.length >= 2, entry.label);
+      assert.ok(
+        JSON.stringify(provider.requests[1]).includes(`Execution exec_bg_1 ${entry.eventType}`),
+        `${entry.label}: wakeup Run must deliver pending terminal execution notice`
+      );
+    } else {
+      assert.equal(firstRun.endReason, "final_response", entry.label);
+      assert.equal(provider.requests.length, 2, entry.label);
+    }
+    await runtime.shutdown();
+  }
+});
+
 test("high/critical event preempts an in-flight model call on a non-urgent Run but never preempts an already-urgent Run", async (t) => {
   const cases: ReadonlyArray<{
     readonly label: string;

@@ -810,8 +810,14 @@ export function createResourceService(
           cursor.query !== parsedInput.query ||
           cursor.accessHash !== accessDigest(parsedCall.access)
         ) {
+          const mismatch =
+            cursor.source !== parsedInput.source
+              ? "source changed"
+              : cursor.query !== parsedInput.query
+                ? "query changed"
+                : "access scope changed";
           throw invalidExtensionInput(
-            "resource query cursor does not match this query"
+            `resource query cursor does not match this query (${mismatch}; keep the exact same source and query to paginate, or omit cursor to start a new query)`
           );
         }
         if (

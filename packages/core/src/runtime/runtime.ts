@@ -5030,13 +5030,14 @@ export function createMindRuntimeInst(
         return { endRun: true };
       }
       // Yield a multi-step Run between tool batches when a higher-priority
-      // urgent event is waiting in the priority queue so Run finalization
-      // drains and delivers it immediately instead of delaying it until Run
-      // end. For a Run already responding to a high-urgency game event, keep
-      // brief same-type retries intact (< 5s), but yield when a different
-      // high-urgency event type arrives (e.g. damage during an approach check)
-      // or when a fresh high-urgency event arrives after 5s so a long Run
-      // never goes blind to new threats.
+      // urgent event or (for non-urgent Runs) a terminal execution notice is
+      // waiting in the priority queue so Run finalization drains and delivers
+      // it immediately instead of delaying it until Run end or trapping it
+      // behind a newly launched execution. For a Run already responding to a
+      // high-urgency game event, keep brief same-type retries intact (< 5s),
+      // but yield when a different high-urgency event type arrives (e.g.
+      // damage during an approach check) or when a fresh high-urgency event
+      // arrives after 5s so a long Run never goes blind to new threats.
       const currentActiveRun =
         activeRun?.runId === runId ? activeRun : undefined;
       const activeGameUrgency = currentActiveRun?.triggerGameUrgency;
@@ -5061,7 +5062,13 @@ export function createMindRuntimeInst(
                 )
               : pending.some(
                   (event) =>
-                    event.urgency === "high" || event.urgency === "critical"
+                    event.urgency === "high" ||
+                    event.urgency === "critical" ||
+                    (event.source === "execution" &&
+                      event.category === "execution" &&
+                      (event.type === "execution_completed" ||
+                        event.type === "execution_failed" ||
+                        event.type === "execution_cancelled"))
                 );
           if (shouldYield) {
             return { endRun: true };

@@ -2453,3 +2453,141 @@ test("carryOverSession is two-phase atomic and leaves target empty if a source r
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("project milestones auto-prune oldest dropped/done entries beyond 12 while keeping active approach target and failing when all 12 are open", async () => {
+  const { store } = createTestStore();
+  const SES = "ses_ms_prune" as SessionId;
+  const project = await store.create({
+    sessionId: SES,
+    horizon: "project",
+    goal: "Long survival run",
+    milestones: Array.from({ length: 12 }, (_, i) => ({
+      title: `Milestone ${i + 1}`,
+    })),
+    select: true,
+  });
+  let rev = project.revision;
+
+  // All 12 open: adding a 13th must still reject with budget_exceeded + guidance.
+  await assert.rejects(
+    store.update({
+      sessionId: SES,
+      workspaceId: project.workspaceId,
+      expectedRevision: rev,
+      operationId: "op_ms_13_all_open",
+      milestoneOps: [{ op: "add", title: "Milestone 13" }],
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /milestones exceeds 12 entries/);
+      assert.match(error.message, /done|drop/i);
+      return true;
+    }
+  );
+
+  // Mark ms_1 done (and pin it as approach.targetMilestoneId), mark ms_2 done, drop ms_3.
+  const afterClose = await store.update({
+    sessionId: SES,
+    workspaceId: project.workspaceId,
+    expectedRevision: rev,
+    operationId: "op_ms_close_some",
+    revisionReason: "ms_3 superseded",
+    milestoneOps: [
+      { op: "mark_done", id: "ms_1", evidence: "done 1" },
+      { op: "mark_done", id: "ms_2", evidence: "done 2" },
+      { op: "drop", id: "ms_3", note: "obsolete" },
+    ],
+    setApproach: {
+      summary: "Keep ms_1 referenced while adding new milestones",
+      targetMilestoneId: "ms_1",
+      expectedStages: 2,
+    },
+  });
+  rev = afterClose.revision;
+
+  // Adding ms_13 and ms_14 must prune ms_3 (dropped first) then ms_2 (oldest unreferenced done),
+  // never prune ms_1 (referenced by approach.targetMilestoneId), and keep monotonic IDs ms_13, ms_14.
+  const afterAddTwo = await store.update({
+    sessionId: SES,
+    workspaceId: project.workspaceId,
+    expectedRevision: rev,
+    operationId: "op_ms_add_13_14",
+    milestoneOps: [
+      { op: "add", title: "Milestone 13" },
+      { op: "add", title: "Milestone 14" },
+    ],
+  });
+  rev = afterAddTwo.revision;
+  const ids = (afterAddTwo.milestones ?? []).map((m) => m.id);
+  assert.equal(ids.length, 12);
+  assert.ok(ids.includes("ms_1"), "approach.targetMilestoneId must not be pruned");
+  assert.ok(!ids.includes("ms_3"), "dropped milestone should prune first");
+  assert.ok(!ids.includes("ms_2"), "oldest unreferenced done milestone should prune second");
+  assert.ok(ids.includes("ms_13") && ids.includes("ms_14"), `expected ms_13 & ms_14 in ${ids.join(",")}`);
+
+  // Adding ms_15 now has only ms_1 closed (protected by approach.targetMilestoneId) -> budget_exceeded.
+  await expectWorkspaceError(
+    store.update({
+      sessionId: SES,
+      workspaceId: project.workspaceId,
+      expectedRevision: rev,
+      operationId: "op_ms_add_15_protected",
+      milestoneOps: [{ op: "add", title: "Milestone 15" }],
+    }),
+    "budget_exceeded"
+  );
+});
+
+test("setDetour.resumeAnchorId mismatch lists available anchors or explains anc_* vs chk_*", async () => {
+  const { store } = createTestStore();
+  const SES = "ses_detour_hint" as SessionId;
+  const stage = await store.create({
+    sessionId: SES,
+    horizon: "stage",
+    goal: "Explore cave",
+    checklist: ["Check east shaft"],
+    select: true,
+  });
+
+  // Case 1: no anchors recorded yet.
+  await assert.rejects(
+    store.update({
+      sessionId: SES,
+      workspaceId: stage.workspaceId,
+      expectedRevision: stage.revision,
+      operationId: "op_detour_no_anchors",
+      setDetour: { reason: "resupply", resumeAnchorId: "chk_1" },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /does not match a recorded anchor/);
+      assert.match(error.message, /no anchors recorded/i);
+      assert.match(error.message, /anc_\*/);
+      return true;
+    }
+  );
+
+  // Case 2: anchors exist -> error lists recorded anchor IDs.
+  const withAnchors = await store.update({
+    sessionId: SES,
+    workspaceId: stage.workspaceId,
+    expectedRevision: stage.revision,
+    operationId: "op_add_anchors",
+    addAnchors: [{ label: "Portal", location: "(0,64,0)" }, { label: "Bridge", location: "(140,65,130)" }],
+  });
+  await assert.rejects(
+    store.update({
+      sessionId: SES,
+      workspaceId: stage.workspaceId,
+      expectedRevision: withAnchors.revision,
+      operationId: "op_detour_wrong_id",
+      setDetour: { reason: "resupply", resumeAnchorId: "chk_1" },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /anc_1/);
+      assert.match(error.message, /anc_2/);
+      return true;
+    }
+  );
+});

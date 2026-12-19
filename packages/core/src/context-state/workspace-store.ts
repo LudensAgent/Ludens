@@ -97,15 +97,18 @@ const MILESTONE_STATUSES: ReadonlySet<string> = new Set([
   "dropped",
 ]);
 
-function pruneClosedChecklistItems(
-  items: WorkingContextChecklistItem[],
-  limit: number
-): WorkingContextChecklistItem[] {
+function pruneClosedPlanItems<
+  T extends { readonly id: string; readonly status: string; readonly updatedAt: number },
+>(items: T[], limit: number, protectedId?: string): T[] {
   if (items.length <= limit) return items;
   const excess = items.length - limit;
   const closedIndices = items
     .map((item, index) => ({ item, index }))
-    .filter(({ item }) => item.status === "dropped" || item.status === "done")
+    .filter(
+      ({ item }) =>
+        item.id !== protectedId &&
+        (item.status === "dropped" || item.status === "done")
+    )
     .sort((left, right) => {
       const leftRank = left.item.status === "dropped" ? 0 : 1;
       const rightRank = right.item.status === "dropped" ? 0 : 1;
@@ -1449,9 +1452,12 @@ function enforceWorkspaceBounds(
   ];
   for (const [field, actual, limit] of counts) {
     if (actual > limit) {
-      const hint = field === "anchors"
-        ? ` (pass removeAnchorIds in a ${CONTEXT_STATE_TOOL_NAMES.workspace} update to retire superseded anchors)`
-        : "";
+      const hint =
+        field === "anchors"
+          ? ` (pass removeAnchorIds in a ${CONTEXT_STATE_TOOL_NAMES.workspace} update to retire superseded anchors)`
+          : field === "milestones"
+            ? " (mark_done or drop finished milestones first; closed milestones are pruned automatically when adding new ones)"
+            : "";
       throw workspaceError(
         "budget_exceeded",
         `${field} exceeds ${limit} entries${hint}`,
@@ -2900,7 +2906,16 @@ export function createWorkingContextStore(
               );
           }
         }
-        workspace.milestones = items;
+        const protectedMilestoneId =
+          input.setApproach === null
+            ? undefined
+            : input.setApproach?.targetMilestoneId ??
+              workspace.approach?.targetMilestoneId;
+        workspace.milestones = pruneClosedPlanItems(
+          items,
+          MAX_MILESTONES,
+          protectedMilestoneId
+        );
       }
       if (input.setApproach === null) {
         delete workspace.approach;
@@ -3094,7 +3109,7 @@ export function createWorkingContextStore(
               );
           }
         }
-        workspace.checklist = pruneClosedChecklistItems(
+        workspace.checklist = pruneClosedPlanItems(
           items,
           MAX_CHECKLIST_ITEMS
         );
@@ -3161,12 +3176,20 @@ export function createWorkingContextStore(
           throw invalidRequest("setDetour.note must be a non-empty string");
         }
         if (input.setDetour.resumeAnchorId !== undefined) {
-          const hasAnchor = (workspace.anchors ?? []).some(
+          const anchors = workspace.anchors ?? [];
+          const hasAnchor = anchors.some(
             (anchor) => anchor.id === input.setDetour!.resumeAnchorId
           );
           if (!hasAnchor) {
+            const anchorHint =
+              anchors.length === 0
+                ? "no anchors recorded yet; call addAnchors first (use anc_* anchor ids, not chk_* checklist ids)"
+                : `recorded anchors: ${anchors
+                    .slice(0, 8)
+                    .map((anchor) => anchor.id)
+                    .join(", ")}${anchors.length > 8 ? ` (+${anchors.length - 8} more)` : ""} (use anc_* anchor ids, not chk_* checklist ids)`;
             throw invalidRequest(
-              `setDetour.resumeAnchorId ${input.setDetour.resumeAnchorId} does not match a recorded anchor`
+              `setDetour.resumeAnchorId ${input.setDetour.resumeAnchorId} does not match a recorded anchor (${anchorHint})`
             );
           }
         }
