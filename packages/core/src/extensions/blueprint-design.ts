@@ -46,6 +46,7 @@ import {
   type BlueprintCultivationRules,
   type BlueprintEquivalentMaterialGroup,
   type BlueprintInPlaceTransformation,
+  type BlueprintPlacementStateRules,
   type SpatialBlueprintBounds,
   type SpatialBlueprintCell,
   type SpatialBlueprintObservedCell,
@@ -492,6 +493,8 @@ export interface BlueprintDesignDomainSpec {
   readonly subgradeMaterialGroup?: BlueprintEquivalentMaterialGroup;
   /** Occupied fixture/furnishing labels that satisfy `"empty"` blueprint clearance cells without being flagged as misplaced or scheduled for removal. */
   readonly toleratedEmptyLabels?: readonly string[];
+  /** Optional placement orientation and state reconciliation rules for this domain. */
+  readonly placementStateRules?: BlueprintPlacementStateRules;
   /**
    * Optional adapter-emitted failure reason codes that indicate raw cell-placement
    * geometry blockers (such as body overlap or blocked support faces) rather than
@@ -2534,6 +2537,9 @@ export function createBlueprintDesignSubagent(
                 nonSupportingLabels, inPlaceTransformations, equivalentMaterials, subgradeMaterials,
                 equivalentPlaceWithByTarget, toleratedEmptyLabels: new Set(options.domainSpec?.toleratedEmptyLabels),
                 fluidLabels,
+                ...(options.domainSpec?.placementStateRules === undefined
+                  ? {}
+                  : { placementStateRules: options.domainSpec.placementStateRules }),
               },
             )
           : {

@@ -353,6 +353,36 @@ export interface SpatialActorPose {
   readonly actorEyePosition?: SpatialCellCoord;
 }
 
+export type BlueprintPlacementFace = "up" | "down" | "north" | "south" | "east" | "west";
+
+export interface BlueprintPlacementStateRules {
+  /**
+   * Returns only placement-controlled state properties for a blueprint cell,
+   * dropping neighbor-derived or runtime properties so reconciliation never
+   * false-triggers rework and `next_batch` emits clean copyable properties.
+   */
+  readonly filterPlacementProperties?: (
+    expect: string,
+    properties?: Readonly<Record<string, string | number | boolean>>,
+  ) => Readonly<Record<string, string | number | boolean>> | undefined;
+  /**
+   * Returns the subset of support faces that can physically produce the cell's
+   * target block and properties. Return undefined when all 6 faces are valid.
+   */
+  readonly allowedSupportFaces?: (
+    cell: SpatialBlueprintCell,
+  ) => readonly BlueprintPlacementFace[] | undefined;
+  /**
+   * Returns the anchor cell coordinate when this cell is automatically spawned
+   * by placing another planned cell in the same blueprint (e.g. upper half of
+   * a 2-block door or head half of a 2-block bed).
+   */
+  readonly autoSpawnAnchorOf?: (
+    cell: SpatialBlueprintCell,
+    plannedByKey: ReadonlyMap<string, SpatialBlueprintCell>,
+  ) => SpatialCellCoord | undefined;
+}
+
 export interface BlueprintToolsOptions {
   readonly store: SpatialBlueprintStore;
   readonly resolveSpaceId?: () => string | undefined | Promise<string | undefined>;
@@ -374,6 +404,8 @@ export interface BlueprintToolsOptions {
   readonly subgradeMaterialGroup?: BlueprintEquivalentMaterialGroup;
   /** Trimmed occupied labels that satisfy clearance targets while retaining their physical occupancy. */
   readonly toleratedEmptyLabels?: readonly string[];
+  /** Optional domain-supplied placement orientation & state reconciliation rules. */
+  readonly placementStateRules?: BlueprintPlacementStateRules;
   /** Horizontal half-width of the actor's hitbox in cell units. Defaults to 0.3. */
   readonly actorHorizontalRadius?: number;
   /** Receives the latest records after blueprint or progress changes. */
@@ -610,6 +642,69 @@ function matchesSolidBlueprintCell(
 ): boolean {
   return actual === expect || equivalentMaterials?.get(expect)?.has(actual) === true ||
     (role === "subgrade" && subgradeMaterials?.has(actual) === true);
+}
+
+function filterControlledCellProperties(
+  expect: string,
+  properties: Readonly<Record<string, string | number | boolean>> | undefined,
+  placementStateRules?: BlueprintPlacementStateRules,
+): Readonly<Record<string, string | number | boolean>> | undefined {
+  if (properties === undefined) return undefined;
+  const filtered = placementStateRules?.filterPlacementProperties !== undefined
+    ? placementStateRules.filterPlacementProperties(expect, properties)
+    : properties;
+  if (filtered === undefined) return undefined;
+  return Object.keys(filtered).length === 0 ? undefined : filtered;
+}
+
+function propertyScalarMatches(
+  expected: string | number | boolean,
+  actual: string | number | boolean | undefined,
+): boolean {
+  if (actual === undefined) return false;
+  if (actual === expected) return true;
+  if (typeof expected === "boolean" || typeof actual === "boolean") {
+    return String(actual) === String(expected);
+  }
+  return false;
+}
+
+function matchBlueprintCellPlacementState(
+  target: SpatialBlueprintCell,
+  obs: SpatialBlueprintObservedCell,
+  placementStateRules?: BlueprintPlacementStateRules,
+):
+  | { readonly matched: true }
+  | {
+      readonly matched: false;
+      readonly expectedProperties: Readonly<Record<string, string | number | boolean>>;
+      readonly actualProperties: Readonly<Record<string, string | number | boolean>>;
+    } {
+  const expectedProperties = filterControlledCellProperties(
+    target.expect,
+    target.properties,
+    placementStateRules,
+  );
+  if (expectedProperties === undefined) return { matched: true };
+  // Historical spatial memory reads may omit block state properties; avoid
+  // fabricating wrong_state mismatches without live property evidence.
+  if (obs.properties === undefined) return { matched: true };
+  let mismatch = false;
+  const actualProperties: Record<string, string | number | boolean> = {};
+  for (const [key, expectedVal] of Object.entries(expectedProperties)) {
+    const actualVal = obs.properties[key];
+    if (actualVal !== undefined) actualProperties[key] = actualVal;
+    if (!propertyScalarMatches(expectedVal, actualVal)) mismatch = true;
+  }
+  return mismatch ? { matched: false, expectedProperties, actualProperties } : { matched: true };
+}
+
+function resolveAllowedFacesForCell(
+  cell: SpatialBlueprintCell,
+  placementStateRules?: BlueprintPlacementStateRules,
+): ReadonlySet<BlueprintPlacementFace> | undefined {
+  const faces = placementStateRules?.allowedSupportFaces?.(cell);
+  return faces !== undefined && faces.length > 0 ? new Set(faces) : undefined;
 }
 
 function isObservedFluidOccupyingNonFluidTarget(
@@ -2059,9 +2154,11 @@ function findPlacementSupport(
   target: SpatialCellCoord,
   solidAt: SolidAt,
   eye?: SpatialCellCoord,
-  reachLimit?: number
+  reachLimit?: number,
+  allowedFaces?: ReadonlySet<BlueprintPlacementFace>,
 ): Pick<ObservedSupportFact, "support" | "face"> | undefined {
   for (const { dx, dy, dz, face } of ORTHOGONAL_DIRECTIONS) {
+    if (allowedFaces !== undefined && !allowedFaces.has(face)) continue;
     const support = { x: target.x - dx, y: target.y - dy, z: target.z - dz };
     if (!solidAt(support.x, support.y, support.z)) continue;
     if (eye !== undefined && (
@@ -2265,10 +2362,12 @@ export function reconcileBlueprintData(
   subgradeMaterials?: ReadonlySet<string>,
   equivalentPlaceWithByTarget?: ReadonlyMap<string, string>,
   fluidLabels?: ReadonlySet<string>,
+  placementStateRules?: BlueprintPlacementStateRules,
 ) {
   return reconcileBlueprint(record, args, readBlueprintObservations(args, autoObserved), record, {
     nonSupportingLabels, inPlaceTransformations, toleratedEmptyLabels,
     equivalentMaterials, subgradeMaterials, equivalentPlaceWithByTarget, fluidLabels,
+    placementStateRules,
   }).data;
 }
 
@@ -2280,6 +2379,7 @@ interface BlueprintObservationRules {
   readonly subgradeMaterials?: ReadonlySet<string>;
   readonly equivalentPlaceWithByTarget?: ReadonlyMap<string, string>;
   readonly fluidLabels?: ReadonlySet<string>;
+  readonly placementStateRules?: BlueprintPlacementStateRules;
 }
 
 /** Captures the initial observation ledger and completion evidence for a new revision. */
@@ -2355,7 +2455,8 @@ function reconcileBlueprint(
   observedSolidKeys = indexObservedSolids(observedMap, rules.nonSupportingLabels),
 ) {
   const { nonSupportingLabels, inPlaceTransformations, toleratedEmptyLabels,
-    equivalentMaterials, subgradeMaterials, equivalentPlaceWithByTarget, fluidLabels } = rules;
+    equivalentMaterials, subgradeMaterials, equivalentPlaceWithByTarget, fluidLabels,
+    placementStateRules } = rules;
   const actorPosition =
     args.actorPosition === undefined
       ? undefined
@@ -2369,7 +2470,9 @@ function reconcileBlueprint(
   const maxItems = readOptionalMaxItems(args.maxItems);
 
   const solidAt: SolidAt = (x, y, z) => observedSolidKeys.has(cellKey(x, y, z));
+  const wholeCellByKey = new Map(wholeBlueprint.cells.map((cell) => [cellKey(cell.x, cell.y, cell.z), cell]));
   const solidTargetMap = new Map<string, SpatialBlueprintCell>();
+  const allowedFacesByKey = new Map<string, ReadonlySet<BlueprintPlacementFace>>();
   const requiredEmptyKeys = new Set<string>();
   for (const cell of record.cells) {
     const key = cellKey(cell.x, cell.y, cell.z);
@@ -2377,11 +2480,13 @@ function reconcileBlueprint(
       requiredEmptyKeys.add(key);
     } else {
       solidTargetMap.set(key, cell);
+      const allowedFaces = resolveAllowedFacesForCell(cell, placementStateRules);
+      if (allowedFaces !== undefined) allowedFacesByKey.set(key, allowedFaces);
     }
   }
 
   // BFS build-wave connectivity from already-observed solid cells through the
-  // 6-neighbor graph of solid blueprint targets.
+  // orientation-compatible neighbor graph of solid blueprint targets.
   const buildWaveByKey = new Map<string, number>();
   const bfsQueue: SpatialBlueprintCell[] = [];
   for (const [key, cell] of solidTargetMap.entries()) {
@@ -2390,7 +2495,9 @@ function reconcileBlueprint(
       bfsQueue.push(cell);
       continue;
     }
+    const allowedFaces = allowedFacesByKey.get(key);
     const touchesObservedSolid = ORTHOGONAL_DIRECTIONS.some((dir) =>
+      (allowedFaces === undefined || allowedFaces.has(dir.face)) &&
       observedSolidKeys.has(
         cellKey(cell.x - dir.dx, cell.y - dir.dy, cell.z - dir.dz)
       )
@@ -2414,6 +2521,8 @@ function reconcileBlueprint(
       if (buildWaveByKey.has(nextKey)) continue;
       const nextCell = solidTargetMap.get(nextKey);
       if (nextCell === undefined) continue;
+      const nextAllowedFaces = allowedFacesByKey.get(nextKey);
+      if (nextAllowedFaces !== undefined && !nextAllowedFaces.has(dir.face)) continue;
       buildWaveByKey.set(nextKey, currentWave + 1);
       bfsQueue.push(nextCell);
     }
@@ -2443,6 +2552,7 @@ function reconcileBlueprint(
     readonly buildWave?: number;
     readonly sealed?: true;
     readonly needsTemporarySupport?: boolean;
+    readonly allowedFaces?: readonly BlueprintPlacementFace[];
     readonly observedSupports?: readonly ObservedSupportFact[];
   }> = [];
   const misplaced: Array<{
@@ -2451,7 +2561,9 @@ function reconcileBlueprint(
     readonly z: number;
     readonly expect: string;
     readonly actual: string;
-    readonly reason: "occupied_required_empty" | "wrong_material";
+    readonly reason: "occupied_required_empty" | "wrong_material" | "wrong_state";
+    readonly expectedProperties?: Readonly<Record<string, string | number | boolean>>;
+    readonly actualProperties?: Readonly<Record<string, string | number | boolean>>;
     readonly inPlaceTransform?: true;
     readonly distance?: number;
     readonly withinReach?: boolean;
@@ -2473,21 +2585,41 @@ function reconcileBlueprint(
     const preserveStatus = (outsideScope && args.operation === "reconcile") ||
       (!observed && (preservePriorObservations || (obs === undefined && (outsideScope || spotCheck))));
     let status: ObservedCellStatus | "unobserved" = "unobserved";
+    let stateMismatch:
+      | {
+          readonly expectedProperties: Readonly<Record<string, string | number | boolean>>;
+          readonly actualProperties: Readonly<Record<string, string | number | boolean>>;
+        }
+      | undefined;
     if (preserveStatus) {
       status = wholeBlueprint.progress?.observedCellStatuses?.[key] ?? "unobserved";
     } else if (observed) {
       const nonSourceFluid = isNonSourceObservedFluid(target, obs, fluidLabels);
       const fluidOccupyingSolid = isObservedFluidOccupyingNonFluidTarget(target, obs, fluidLabels);
-      const matches = target.expect === "empty"
-        ? obs.empty || (obs.actual !== null && toleratedEmptyLabels?.has(obs.actual) === true)
-        : !obs.empty && obs.actual !== null && !nonSourceFluid &&
-          matchesSolidBlueprintCell(target, obs.actual, equivalentMaterials, subgradeMaterials);
+      let matches = false;
+      if (target.expect === "empty") {
+        matches = obs.empty || (obs.actual !== null && toleratedEmptyLabels?.has(obs.actual) === true);
+      } else if (
+        !obs.empty &&
+        obs.actual !== null &&
+        !nonSourceFluid &&
+        matchesSolidBlueprintCell(target, obs.actual, equivalentMaterials, subgradeMaterials)
+      ) {
+        const stateCheck = matchBlueprintCellPlacementState(target, obs, placementStateRules);
+        matches = stateCheck.matched;
+        if (!stateCheck.matched) {
+          stateMismatch = {
+            expectedProperties: stateCheck.expectedProperties,
+            actualProperties: stateCheck.actualProperties,
+          };
+        }
+      }
       // Grading an occupied, passable cell needs a placement support just like filling an empty cell.
       const passableFill = args.operation === "apron_batch" && target.role === "subgrade" &&
         obs.actual !== null && nonSupportingLabels?.has(obs.actual);
       status = matches ? "matched" : obs.empty || passableFill || nonSourceFluid || fluidOccupyingSolid ? "missing" : "misplaced";
     }
-    const inPlaceTransform = status === "misplaced" && (preserveStatus
+    const inPlaceTransform = status === "misplaced" && stateMismatch === undefined && (preserveStatus
       ? wholeBlueprint.progress?.observedInPlaceTransforms?.[key] === true
       : canTransformInPlace(inPlaceTransformations, obs?.actual, target.expect));
     if (inPlaceTransform) observedInPlaceTransforms[key] = true;
@@ -2529,7 +2661,9 @@ function reconcileBlueprint(
       });
     } else if (status === "missing") {
       const sealed = isCellSealed(target, observedSolidKeys);
+      const allowedFaces = allowedFacesByKey.get(key);
       const observedSupports: ObservedSupportFact[] = [];
+      let touchedDisallowedSolid = false;
       for (const dir of ORTHOGONAL_DIRECTIONS) {
         if (sealed) break;
         const support: SpatialCellCoord = {
@@ -2538,6 +2672,10 @@ function reconcileBlueprint(
           z: target.z - dir.dz,
         };
         if (!observedSolidKeys.has(cellKey(support.x, support.y, support.z))) {
+          continue;
+        }
+        if (allowedFaces !== undefined && !allowedFaces.has(dir.face)) {
+          touchedDisallowedSolid = true;
           continue;
         }
         if (actorEyePosition === undefined) {
@@ -2572,6 +2710,9 @@ function reconcileBlueprint(
         ...(withinReach === undefined ? {} : { withinReach }),
         ...(sealed ? { sealed: true } : {}),
         ...(wave === undefined ? { needsTemporarySupport: true } : { buildWave: wave }),
+        ...(allowedFaces !== undefined && observedSupports.length === 0 && touchedDisallowedSolid
+          ? { allowedFaces: [...allowedFaces] }
+          : {}),
         ...(observedSupports.length === 0 ? {} : { observedSupports }),
       });
     } else {
@@ -2581,7 +2722,8 @@ function reconcileBlueprint(
         z: target.z,
         expect: inPlaceTransform ? target.expect : canonicalExpect,
         actual: obs.actual ?? "unknown",
-        reason: "wrong_material",
+        reason: stateMismatch !== undefined ? "wrong_state" : "wrong_material",
+        ...(stateMismatch === undefined ? {} : stateMismatch),
         ...(inPlaceTransform ? { inPlaceTransform: true } : {}),
         ...(dist === undefined ? {} : { distance: dist }),
         ...(withinReach === undefined ? {} : { withinReach }),
@@ -2618,9 +2760,30 @@ function reconcileBlueprint(
   }> = [];
   const waitingOnBlueprint: Array<Record<string, unknown>> = [];
   const disconnectedMissing: typeof missing = [];
+  const autoSpawnedPartnerKeys = new Set<string>();
 
   for (const item of missing) {
     if (item.sealed) continue;
+    const itemKey = cellKey(item.x, item.y, item.z);
+    const targetCell = solidTargetMap.get(itemKey);
+    const autoSpawnAnchor = targetCell === undefined
+      ? undefined
+      : placementStateRules?.autoSpawnAnchorOf?.(targetCell, wholeCellByKey);
+    if (
+      autoSpawnAnchor !== undefined &&
+      observedCellStatuses[cellKey(autoSpawnAnchor.x, autoSpawnAnchor.y, autoSpawnAnchor.z)] !== "matched"
+    ) {
+      autoSpawnedPartnerKeys.add(itemKey);
+      waitingOnBlueprint.push({
+        x: item.x,
+        y: item.y,
+        z: item.z,
+        expect: item.expect,
+        autoSpawnedBy: autoSpawnAnchor,
+        ...(item.buildWave === undefined ? {} : { buildWave: item.buildWave }),
+      });
+      continue;
+    }
     const supports = item.observedSupports ?? [];
     if (supports.length > 0) {
       const visibleSupport =
@@ -2695,7 +2858,9 @@ function reconcileBlueprint(
     }
   >();
   for (const target of disconnectedMissing) {
+    const allowedFaces = allowedFacesByKey.get(cellKey(target.x, target.y, target.z));
     for (const dir of ORTHOGONAL_DIRECTIONS) {
+      if (allowedFaces !== undefined && !allowedFaces.has(dir.face)) continue;
       const cx = target.x - dir.dx;
       const cy = target.y - dir.dy;
       const cz = target.z - dir.dz;
@@ -2867,7 +3032,6 @@ function reconcileBlueprint(
     };
   }
 
-  const wholeCellByKey = new Map(wholeBlueprint.cells.map((cell) => [cellKey(cell.x, cell.y, cell.z), cell]));
   const buriedSubgradeKeys = new Set<string>();
   for (const target of wholeBlueprint.cells) {
     if (target.role !== "subgrade" || target.expect === "empty") continue;
@@ -2935,7 +3099,10 @@ function reconcileBlueprint(
       waitingOnBlueprint: waitingOnBlueprint.slice(0, maxItems),
       needsTemporarySupport: disconnectedMissing
         .slice(0, maxItems)
-        .map(({ x, y, z, expect }) => ({ x, y, z, expect })),
+        .map(({ x, y, z, expect, allowedFaces }) => ({
+          x, y, z, expect,
+          ...(allowedFaces === undefined ? {} : { allowedFaces }),
+        })),
       ...(temporarySupportCandidates.length === 0
         ? {}
         : { temporarySupportCandidates }),
@@ -2954,6 +3121,7 @@ function reconcileBlueprint(
     data, observedCellStatuses, observedInPlaceTransforms, overall, completion,
     geometry: {
       actorPosition, actorEyePosition, reachLimit, observedMap, observedSolidKeys,
+      allowedFacesByKey, autoSpawnedPartnerKeys,
       missing, misplaced, unobserved, readyNow, needsVantage,
     },
   };
@@ -3063,10 +3231,10 @@ function findCandidateVantages(
   cellByKey: ReadonlyMap<string, SpatialBlueprintCell>,
   excludeKeys?: ReadonlySet<string>,
 ) {
-  const { actorPosition, observedMap, observedSolidKeys, missing, misplaced, unobserved } = geometry;
+  const { actorPosition, observedMap, observedSolidKeys, allowedFacesByKey, autoSpawnedPartnerKeys, missing, misplaced, unobserved } = geometry;
   const keep = (cell: SpatialCellCoord) => excludeKeys === undefined || !excludeKeys.has(cellKey(cell.x, cell.y, cell.z));
   const remaining = [
-    ...missing.flatMap((cell) => cell.sealed || !keep(cell) ? [] : [{ ...cell, kind: "missing" as const }]),
+    ...missing.flatMap((cell) => cell.sealed || autoSpawnedPartnerKeys.has(cellKey(cell.x, cell.y, cell.z)) || !keep(cell) ? [] : [{ ...cell, kind: "missing" as const }]),
     ...misplaced.flatMap((cell) => keep(cell) ? [{ ...cell, kind: "misplaced" as const }] : []),
     ...unobserved.flatMap((cell) => keep(cell) ? [{ ...cell, kind: "unobserved" as const }] : []),
   ];
@@ -3181,7 +3349,13 @@ function findCandidateVantages(
       if (dx <= horizontal && dz <= horizontal && dy >= minY && dy <= maxY) eligible = true;
       else if (exactOffsets && (!fringe || dx > horizontal + 1 || dz > horizontal + 1 || dy < minY - 1 || dy > maxY + 1)) continue;
       if (target.kind === "missing"
-        ? findPlacementSupport(target, solidAt, eye, vantageReach) !== undefined
+        ? findPlacementSupport(
+            target,
+            solidAt,
+            eye,
+            vantageReach,
+            allowedFacesByKey.get(cellKey(target.x, target.y, target.z)),
+          ) !== undefined
         : canSeeClearFace(target, eye, solidAt, vantageReach)) reachableTargets++;
     }
     if (eligible && reachableTargets > 0) candidateVantages.push({
@@ -3988,10 +4162,12 @@ export function createBlueprintTools(
   };
   const toleratedEmptyLabels = readLabels("toleratedEmptyLabels");
   const fluidLabels = readLabels("fluidLabels");
+  const placementStateRules = options.placementStateRules;
   const apronOptions = { apronWidth: GRADING_APRON_WIDTH, nonSupportingLabels, fluidLabels, toleratedEmptyLabels };
-  const observationRules = {
+  const observationRules: BlueprintObservationRules = {
     nonSupportingLabels, inPlaceTransformations, toleratedEmptyLabels,
     equivalentMaterials, subgradeMaterials, equivalentPlaceWithByTarget, fluidLabels,
+    ...(placementStateRules === undefined ? {} : { placementStateRules }),
   };
   const actorHorizontalRadius = options.actorHorizontalRadius ?? 0.3;
   if (!Number.isFinite(actorHorizontalRadius) || actorHorizontalRadius < 0 || actorHorizontalRadius > 2) {
@@ -4370,7 +4546,7 @@ export function createBlueprintTools(
             { data: reconciled, geometry }: Pick<ReturnType<typeof reconcileBlueprint>, "data" | "geometry">,
             cellByKey: ReadonlyMap<string, SpatialBlueprintCell>,
           ) => {
-            const { actorPosition, actorEyePosition, observedSolidKeys, misplaced, readyNow, missing } = geometry;
+            const { actorPosition, actorEyePosition, observedSolidKeys, allowedFacesByKey, autoSpawnedPartnerKeys, misplaced, readyNow, missing } = geometry;
             const overlapsHorizontally = ({ x, z }: SpatialCellCoord) =>
               actorPosition !== undefined &&
               actorPosition.x - actorHorizontalRadius < x + 1 - 1e-6 &&
@@ -4415,7 +4591,9 @@ export function createBlueprintTools(
             const placementTarget = (key: string, expect: string) => {
               const base = emptyPlacementByTarget.get(expect);
               const cell = cellByKey.get(key);
-              const properties = cell?.properties;
+              const properties = cell === undefined
+                ? undefined
+                : filterControlledCellProperties(cell.expect, cell.properties, placementStateRules);
               const target = base === undefined
                 ? { expect, ...(properties === undefined ? {} : { properties }) }
                 : { expect: base, targetExpect: expect };
@@ -4456,13 +4634,18 @@ export function createBlueprintTools(
               const pendingRemovalKeys = new Set(removals.map(({ x, y, z }) => cellKey(x, y, z)));
               const handledRemovalKeys = new Set<string>();
               const makeRemovalEntry = (item: (typeof removals)[number]) => {
-                const { x, y, z, expect, actual, distance, withinReach } = item;
+                const { x, y, z, expect, actual, reason, expectedProperties, actualProperties, distance, withinReach } = item;
                 const key = cellKey(x, y, z);
                 const target = expect === "empty"
                   ? { expect: "empty" as const }
                   : placementTarget(key, expect);
                 return {
                   x, y, z, ...target, actual, action: "clear" as const,
+                  ...(reason === "wrong_state" ? {
+                    reason,
+                    ...(expectedProperties === undefined ? {} : { expectedProperties }),
+                    ...(actualProperties === undefined ? {} : { actualProperties }),
+                  } : {}),
                   ...(distance === undefined ? {} : { distance }),
                   ...(withinReach === undefined ? {} : { withinReach }),
                 };
@@ -4724,6 +4907,9 @@ export function createBlueprintTools(
                 const target = cellByKey.get(key);
                 if (target === undefined || target.expect === "empty" || nonSupportingLabels.has(target.expect)) continue;
                 if ("sealed" in item && item.sealed) continue;
+                if (autoSpawnedPartnerKeys.has(key)) continue;
+                const allowedFaces = allowedFacesByKey.get(key);
+                if (allowedFaces !== undefined && allowedFaces.size === 1 && allowedFaces.has("down")) continue;
                 if (isCellSealed(item, observedSolidKeys)) continue;
                 if (overlapsActor(item)) continue;
                 unfinishedObservedLowerSolids.push({ key, x: item.x, y: item.y, z: item.z });
@@ -4768,11 +4954,13 @@ export function createBlueprintTools(
             for (const item of placements) {
               const { x, y, z, expect, distance, support, face } = item;
               const key = cellKey(x, y, z);
+              const allowedFaces = allowedFacesByKey.get(key);
               const originalVisible = simulatedSolidKeys.has(cellKey(support.x, support.y, support.z)) &&
+                (allowedFaces === undefined || allowedFaces.has(face)) &&
                 (actorEyePosition === undefined ||
                   evaluateSupportFaceVisibility(actorEyePosition, support, face, item, solidAt).visible);
               const placement = originalVisible ? { support, face }
-                : findPlacementSupport(item, solidAt, actorEyePosition);
+                : findPlacementSupport(item, solidAt, actorEyePosition, undefined, allowedFaces);
               if (placement === undefined || !canClearForPlacement(item, item.action)) {
                 deferredPlacements.push({ x, y, z, expect, distance, reason: "occluded" });
                 continue;
@@ -4784,10 +4972,11 @@ export function createBlueprintTools(
             // Recheck adjacent cells each wave. Earlier placements change the
             // sightlines and solid supports available to steps that follow.
             const sealedMissing = missing.filter((item) => item.sealed);
-            const chainCandidates = missing.filter((item) =>
-              !item.sealed && item.withinReach !== false && !overlapsActor(item) &&
-              !plannedPlacementKeys.has(cellKey(item.x, item.y, item.z))
-            ).sort(comparePlacementOrder);
+            const chainCandidates = missing.filter((item) => {
+              const key = cellKey(item.x, item.y, item.z);
+              return !item.sealed && !autoSpawnedPartnerKeys.has(key) && item.withinReach !== false && !overlapsActor(item) &&
+                !plannedPlacementKeys.has(key);
+            }).sort(comparePlacementOrder);
             let chainedWithoutObservedSupport = 0;
             const deferredLayerBarrierChain: typeof chainCandidates = [];
             const runChaining = (candidates: typeof chainCandidates, enforceLowerLayerBarrier: boolean) => {
@@ -4806,11 +4995,13 @@ export function createBlueprintTools(
                     }
                     continue;
                   }
-                  const touchesPlaced = ORTHOGONAL_DIRECTIONS.some(({ dx, dy, dz }) =>
+                  const allowedFaces = allowedFacesByKey.get(key);
+                  const touchesPlaced = ORTHOGONAL_DIRECTIONS.some(({ dx, dy, dz, face }) =>
+                    (allowedFaces === undefined || allowedFaces.has(face)) &&
                     waveSupports.has(cellKey(x - dx, y - dy, z - dz))
                   );
                   if (!touchesPlaced) continue;
-                  const placement = findPlacementSupport(item, solidAt, actorEyePosition);
+                  const placement = findPlacementSupport(item, solidAt, actorEyePosition, undefined, allowedFaces);
                   if (placement === undefined) continue;
                   const edit = placementEdit(key);
                   if (!canClearForPlacement(item, edit.action)) continue;
@@ -4844,11 +5035,13 @@ export function createBlueprintTools(
                 if (batch.length >= maxCells) break;
                 const { x, y, z, expect, distance, support, face } = item;
                 const key = cellKey(x, y, z);
+                const allowedFaces = allowedFacesByKey.get(key);
                 const originalVisible = simulatedSolidKeys.has(cellKey(support.x, support.y, support.z)) &&
+                  (allowedFaces === undefined || allowedFaces.has(face)) &&
                   (actorEyePosition === undefined ||
                     evaluateSupportFaceVisibility(actorEyePosition, support, face, item, solidAt).visible);
                 const placement = originalVisible ? { support, face }
-                  : findPlacementSupport(item, solidAt, actorEyePosition);
+                  : findPlacementSupport(item, solidAt, actorEyePosition, undefined, allowedFaces);
                 if (placement === undefined || !canClearForPlacement(item, String(item.action))) {
                   deferredPlacements.push({ x, y, z, expect, distance, reason: "occluded" });
                   failedBarrierReadyKeys.add(key);
@@ -4889,11 +5082,13 @@ export function createBlueprintTools(
               for (const item of releasedReady) {
                 const { x, y, z, expect, distance, support, face } = item;
                 const key = cellKey(x, y, z);
+                const allowedFaces = allowedFacesByKey.get(key);
                 const originalVisible = simulatedSolidKeys.has(cellKey(support.x, support.y, support.z)) &&
+                  (allowedFaces === undefined || allowedFaces.has(face)) &&
                   (actorEyePosition === undefined ||
                     evaluateSupportFaceVisibility(actorEyePosition, support, face, item, solidAt).visible);
                 const placement = originalVisible ? { support, face }
-                  : findPlacementSupport(item, solidAt, actorEyePosition);
+                  : findPlacementSupport(item, solidAt, actorEyePosition, undefined, allowedFaces);
                 if (placement === undefined || !canClearForPlacement(item, String(item.action))) {
                   deferredPlacements.push({ x, y, z, expect, distance, reason: "occluded" });
                   continue;

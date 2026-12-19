@@ -1779,6 +1779,9 @@ export async function createCognitionLayer(
       ...(domainSpec?.toleratedEmptyLabels === undefined
         ? {}
         : { toleratedEmptyLabels: domainSpec.toleratedEmptyLabels }),
+      ...(domainSpec?.placementStateRules === undefined
+        ? {}
+        : { placementStateRules: domainSpec.placementStateRules }),
     }),
     ...(designSubagent === undefined ? [] : [designSubagent.tool]),
   ];

@@ -7087,4 +7087,400 @@ describe("blueprint__plan", () => {
     assert.equal(finalRecord?.progress?.status, "abandoned");
     assert.equal(finalRecord?.progress?.updatedAt, 300);
   });
+
+  it("reconciles controlled placement properties, constrains support faces and vantages, and skips auto-spawned partners", async (t) => {
+    const makeRecord = (input: {
+      readonly blueprintId: string;
+      readonly cells: SpatialBlueprintRecord["cells"];
+      readonly status?: "planned" | "in_progress" | "completed";
+    }) =>
+      parseSpatialBlueprintRecord({
+        blueprintId: input.blueprintId,
+        revision: 1,
+        title: input.blueprintId,
+        status: input.status ?? "in_progress",
+        updatedAt: 100,
+        cells: input.cells,
+      });
+    const placementStateRules = {
+      filterPlacementProperties: (
+        expect: string,
+        properties?: Readonly<Record<string, string | number | boolean>>,
+      ) => {
+        if (properties === undefined) return undefined;
+        const allowedKeys =
+          expect === "oak_stairs"
+            ? ["facing", "half"]
+            : expect === "oak_log"
+              ? ["axis"]
+              : expect === "oak_slab"
+                ? ["type"]
+                : expect === "oak_door"
+                  ? ["facing", "half"]
+                  : expect === "lantern"
+                    ? ["hanging"]
+                    : [];
+        const out: Record<string, string | number | boolean> = {};
+        for (const key of allowedKeys) {
+          if (properties[key] !== undefined) out[key] = properties[key]!;
+        }
+        return Object.keys(out).length === 0 ? undefined : out;
+      },
+      allowedSupportFaces: (cell: {
+        readonly expect: string;
+        readonly properties?: Readonly<Record<string, string | number | boolean>>;
+      }) => {
+        if (cell.expect === "oak_log" && cell.properties?.axis === "x") {
+          return ["east", "west"] as const;
+        }
+        if (cell.expect === "oak_slab" && cell.properties?.type === "top") {
+          return ["north", "south", "east", "west", "down"] as const;
+        }
+        if (cell.expect === "lantern" && cell.properties?.hanging === true) {
+          return ["down"] as const;
+        }
+        return undefined;
+      },
+      autoSpawnAnchorOf: (
+        cell: {
+          readonly x: number;
+          readonly y: number;
+          readonly z: number;
+          readonly expect: string;
+          readonly properties?: Readonly<Record<string, string | number | boolean>>;
+        },
+        plannedByKey: ReadonlyMap<
+          string,
+          { readonly x: number; readonly y: number; readonly z: number; readonly expect: string; readonly properties?: Readonly<Record<string, string | number | boolean>> }
+        >,
+      ) => {
+        if (cell.expect === "oak_door" && cell.properties?.half === "upper") {
+          const lower = plannedByKey.get(`${cell.x},${cell.y - 1},${cell.z}`);
+          if (lower !== undefined && lower.expect === "oak_door" && lower.properties?.half !== "upper") {
+            return { x: cell.x, y: cell.y - 1, z: cell.z };
+          }
+        }
+        return undefined;
+      },
+    };
+
+    await t.test("reconcile detects wrong_state, ignores derived/runtime properties, and tolerates propertyless history", async () => {
+      const cases = [
+        {
+          label: "matching controlled props with differing derived shape/waterlogged matches",
+          observedProps: { facing: "east", half: "bottom", shape: "outer_left", waterlogged: true } as Record<string, string | number | boolean> | undefined,
+          expectedMatched: 1,
+          expectedMisplaced: 0,
+          expectedReason: undefined,
+        },
+        {
+          label: "mismatched facing is misplaced with reason=wrong_state",
+          observedProps: { facing: "west", half: "bottom", shape: "straight" },
+          expectedMatched: 0,
+          expectedMisplaced: 1,
+          expectedReason: "wrong_state",
+        },
+        {
+          label: "mismatched half is misplaced with reason=wrong_state",
+          observedProps: { facing: "east", half: "top" },
+          expectedMatched: 0,
+          expectedMisplaced: 1,
+          expectedReason: "wrong_state",
+        },
+        {
+          label: "propertyless historical memory cell does not trigger false wrong_state",
+          observedProps: undefined,
+          expectedMatched: 1,
+          expectedMisplaced: 0,
+          expectedReason: undefined,
+        },
+      ] as const;
+
+      const record = makeRecord({
+        blueprintId: "stair_state_check",
+        cells: [
+          {
+            x: 1,
+            y: 1,
+            z: 0,
+            expect: "oak_stairs",
+            properties: { facing: "east", half: "bottom", shape: "straight", waterlogged: false },
+          },
+        ],
+      });
+
+      for (const row of cases) {
+        const obs = [
+          { x: 1, y: 0, z: 0, status: "observed" as const, actual: "stone", empty: false },
+          {
+            x: 1,
+            y: 1,
+            z: 0,
+            status: "observed" as const,
+            actual: "oak_stairs",
+            empty: false,
+            ...(row.observedProps === undefined ? {} : { properties: row.observedProps }),
+          },
+        ];
+        const rec = reconcileBlueprintData(
+          record,
+          {},
+          obs,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          placementStateRules,
+        );
+        assert.equal(rec.counts.matched, row.expectedMatched, row.label);
+        assert.equal(rec.counts.misplaced, row.expectedMisplaced, row.label);
+        if (row.expectedReason !== undefined) {
+          assert.equal(rec.misplaced[0]?.reason, row.expectedReason, row.label);
+          assert.deepEqual(rec.misplaced[0]?.expectedProperties, { facing: "east", half: "bottom" }, row.label);
+        }
+      }
+
+      // Stage 1 next_batch schedules clear with wrong_state details, and auditBlueprintIntegrity ignores state-only change.
+      const store = createInMemorySpatialBlueprintStore();
+      await store.save(record);
+      const [tool] = createBlueprintTools({ store, placementStateRules, clock: () => 500 });
+      const wrongObs = [
+        { x: 1, y: 0, z: 0, status: "observed" as const, actual: "stone", empty: false },
+        { x: 1, y: 1, z: 0, status: "observed" as const, actual: "oak_stairs", empty: false, properties: { facing: "west", half: "bottom" } },
+      ];
+      const batch = parseBody<{
+        batchMode: string;
+        batch: Array<{ action: string; reason?: string; expectedProperties?: Record<string, unknown>; actualProperties?: Record<string, unknown> }>;
+      }>(
+        await tool!.handler(
+          {
+            operation: "next_batch",
+            blueprintId: "stair_state_check",
+            observed: wrongObs,
+            actorPosition: { x: 2.5, y: 1, z: 2.5 },
+            actorEyePosition: { x: 2.5, y: 2.62, z: 2.5 },
+          },
+          CTX,
+        ),
+      );
+      assert.equal(batch.batchMode, "clear");
+      assert.equal(batch.batch[0]?.action, "clear");
+      assert.equal(batch.batch[0]?.reason, "wrong_state");
+      assert.deepEqual(batch.batch[0]?.expectedProperties, { facing: "east", half: "bottom" });
+      assert.deepEqual(batch.batch[0]?.actualProperties, { facing: "west", half: "bottom" });
+
+      const integrity = auditBlueprintIntegrity(
+        makeRecord({ ...record, status: "completed" }),
+        wrongObs,
+        { placementStateRules, clock: () => 600 },
+      );
+      assert.equal(integrity.degraded, false);
+
+      // Boolean/string scalar normalization matches hanging: true against "true" and rejects "false".
+      const lanternRecord = makeRecord({
+        blueprintId: "lantern_bool_norm",
+        cells: [{ x: 0, y: 2, z: 0, expect: "lantern", properties: { hanging: true } }],
+      });
+      assert.equal(
+        reconcileBlueprintData(
+          lanternRecord,
+          {},
+          [{ x: 0, y: 2, z: 0, status: "observed", actual: "lantern", empty: false, properties: { hanging: "true" } }],
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          placementStateRules,
+        ).counts.matched,
+        1,
+      );
+      assert.equal(
+        reconcileBlueprintData(
+          lanternRecord,
+          {},
+          [{ x: 0, y: 2, z: 0, status: "observed", actual: "lantern", empty: false, properties: { hanging: "false" } }],
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          placementStateRules,
+        ).misplaced[0]?.reason,
+        "wrong_state",
+      );
+    });
+
+    await t.test("chains axis=x logs along east face instead of forbidden floor up face, and suggests east/west temporary support when isolated", async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      const beamRecord = makeRecord({
+        blueprintId: "beam_row",
+        cells: [
+          { x: 1, y: 2, z: 0, expect: "oak_log", properties: { axis: "x" } },
+          { x: 2, y: 2, z: 0, expect: "oak_log", properties: { axis: "x" } },
+          { x: 3, y: 2, z: 0, expect: "oak_log", properties: { axis: "x" } },
+        ],
+      });
+      await store.save(beamRecord);
+      const [tool] = createBlueprintTools({ store, placementStateRules, clock: () => 500 });
+      // Floor exists below all 3 cells (face "up" — forbidden for axis=x), plus a pillar at (0,2,0) providing east face for (1,2,0).
+      const observed = [
+        { x: 0, y: 1, z: 0, status: "observed" as const, actual: "stone", empty: false },
+        { x: 0, y: 2, z: 0, status: "observed" as const, actual: "stone", empty: false },
+        { x: 1, y: 1, z: 0, status: "observed" as const, actual: "stone", empty: false },
+        { x: 2, y: 1, z: 0, status: "observed" as const, actual: "stone", empty: false },
+        { x: 3, y: 1, z: 0, status: "observed" as const, actual: "stone", empty: false },
+        { x: 1, y: 2, z: 0, status: "observed" as const, actual: "empty", empty: true },
+        { x: 2, y: 2, z: 0, status: "observed" as const, actual: "empty", empty: true },
+        { x: 3, y: 2, z: 0, status: "observed" as const, actual: "empty", empty: true },
+      ];
+      const next = parseBody<{
+        batch: Array<{ x: number; y: number; z: number; face: string; support: { x: number; y: number; z: number }; properties?: Record<string, unknown> }>;
+      }>(
+        await tool!.handler(
+          {
+            operation: "next_batch",
+            blueprintId: "beam_row",
+            observed,
+            actorPosition: { x: 3.5, y: 1, z: 2.5 },
+            actorEyePosition: { x: 3.5, y: 2.62, z: 2.5 },
+          },
+          CTX,
+        ),
+      );
+      assert.deepEqual(
+        next.batch.map(({ x, face, support, properties }) => ({ x, face, supportX: support.x, properties })),
+        [
+          { x: 1, face: "east", supportX: 0, properties: { axis: "x" } },
+          { x: 2, face: "east", supportX: 1, properties: { axis: "x" } },
+          { x: 3, face: "east", supportX: 2, properties: { axis: "x" } },
+        ],
+      );
+
+      // Isolated axis=x log with ONLY a floor below reports needsTemporarySupport + allowedFaces + east/west bridge candidates.
+      const isolated = makeRecord({
+        blueprintId: "isolated_beam",
+        cells: [{ x: 1, y: 2, z: 0, expect: "oak_log", properties: { axis: "x" } }],
+      });
+      const recIsolated = reconcileBlueprintData(
+        isolated,
+        {},
+        [
+          { x: 0, y: 1, z: 0, status: "observed", actual: "stone", empty: false },
+          { x: 1, y: 1, z: 0, status: "observed", actual: "stone", empty: false },
+          { x: 2, y: 1, z: 0, status: "observed", actual: "stone", empty: false },
+          { x: 1, y: 2, z: 0, status: "observed", actual: "empty", empty: true },
+        ],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        placementStateRules,
+      );
+      assert.equal(recIsolated.constructionAnalysis.counts.readyNow, 0);
+      assert.equal(recIsolated.constructionAnalysis.counts.needsTemporarySupport, 1);
+      assert.deepEqual(recIsolated.missing[0]?.allowedFaces, ["east", "west"]);
+      assert.deepEqual(
+        recIsolated.constructionAnalysis.temporarySupportCandidates?.map(({ x, y, z }) => `${x},${y},${z}`).sort(),
+        ["0,2,0", "2,2,0"],
+      );
+    });
+
+    await t.test("filters candidate vantages by allowed faces, releases ceiling-only layer barrier, and skips auto-spawned door upper half", async () => {
+      const store = createInMemorySpatialBlueprintStore();
+      // Top slab at (0,2,0) has a floor at (0,1,0) [forbidden "up"] and a side wall at (-1,2,0) [allowed "east"].
+      const topSlabRecord = makeRecord({
+        blueprintId: "top_slab_vantage",
+        cells: [{ x: 0, y: 2, z: 0, expect: "oak_slab", properties: { type: "top", waterlogged: false } }],
+      });
+      await store.save(topSlabRecord);
+      const [tool] = createBlueprintTools({ store, placementStateRules, clock: () => 500 });
+      const slabObs = [
+        // Solid floor & west wall
+        { x: 0, y: 1, z: 0, status: "observed" as const, actual: "stone", empty: false },
+        { x: -1, y: 2, z: 0, status: "observed" as const, actual: "stone", empty: false },
+        { x: 0, y: 2, z: 0, status: "observed" as const, actual: "empty", empty: true },
+        // Candidate stance A at (-3,2,0): can see top of (0,1,0) if unoccluded, CANNOT see east face of (-1,2,0) (faces away!).
+        { x: -3, y: 1, z: 0, status: "observed" as const, actual: "stone", empty: false },
+        { x: -3, y: 2, z: 0, status: "observed" as const, actual: "empty", empty: true },
+        { x: -3, y: 3, z: 0, status: "observed" as const, actual: "empty", empty: true },
+        // Candidate stance B at (2,2,0): CAN see east face of (-1,2,0)!
+        { x: 2, y: 1, z: 0, status: "observed" as const, actual: "stone", empty: false },
+        { x: 2, y: 2, z: 0, status: "observed" as const, actual: "empty", empty: true },
+        { x: 2, y: 3, z: 0, status: "observed" as const, actual: "empty", empty: true },
+      ];
+      const vantageRes = parseBody<{
+        batch: unknown[];
+        candidateVantages?: Array<{ x: number; y: number; z: number }>;
+      }>(
+        await tool!.handler(
+          {
+            operation: "next_batch",
+            blueprintId: "top_slab_vantage",
+            observed: slabObs,
+            actorPosition: { x: -3.5, y: 2, z: 0.5 },
+            actorEyePosition: { x: -3.5, y: 3.62, z: 0.5 },
+          },
+          CTX,
+        ),
+      );
+      assert.equal(vantageRes.batch.length, 0);
+      assert.deepEqual(
+        vantageRes.candidateVantages?.map(({ x, y, z }) => `${x},${y},${z}`),
+        ["2,2,0"],
+      );
+
+      // Door with lower + upper half + ceiling-hanging lantern at y=2 beneath ceiling block at y=3:
+      const doorAndLantern = makeRecord({
+        blueprintId: "door_and_lantern",
+        cells: [
+          { x: 0, y: 1, z: 0, expect: "oak_door", properties: { facing: "north", half: "lower", open: false, hinge: "left" } },
+          { x: 0, y: 2, z: 0, expect: "oak_door", properties: { facing: "north", half: "upper", open: false, hinge: "left" } },
+          { x: 2, y: 2, z: 0, expect: "lantern", properties: { hanging: true, waterlogged: false } },
+          { x: 2, y: 3, z: 0, expect: "stone" },
+        ],
+      });
+      await store.save(doorAndLantern);
+      const batchDoor = parseBody<{
+        batch: Array<{ x: number; y: number; z: number; expect: string; properties?: Record<string, unknown> }>;
+      }>(
+        await tool!.handler(
+          {
+            operation: "next_batch",
+            blueprintId: "door_and_lantern",
+            observed: [
+              { x: 0, y: 0, z: 0, status: "observed", actual: "stone", empty: false },
+              { x: 1, y: 3, z: 0, status: "observed", actual: "stone", empty: false },
+              { x: 0, y: 1, z: 0, status: "observed", actual: "empty", empty: true },
+              { x: 0, y: 2, z: 0, status: "observed", actual: "empty", empty: true },
+              { x: 2, y: 2, z: 0, status: "observed", actual: "empty", empty: true },
+              { x: 2, y: 3, z: 0, status: "observed", actual: "empty", empty: true },
+            ],
+            actorPosition: { x: 2.5, y: 1, z: 2.5 },
+            actorEyePosition: { x: 2.5, y: 2.62, z: 2.5 },
+          },
+          CTX,
+        ),
+      );
+      // Lower door emits clean filtered properties (no open/hinge), upper door is NOT emitted, and ceiling stone at y=3 is NOT blocked by hanging lantern at y=2!
+      assert.deepEqual(
+        batchDoor.batch.map(({ x, y, z, expect, properties }) => ({ coord: `${x},${y},${z}`, expect, properties })),
+        [
+          { coord: "0,1,0", expect: "oak_door", properties: { facing: "north", half: "lower" } },
+          { coord: "2,3,0", expect: "stone", properties: undefined },
+          { coord: "2,2,0", expect: "lantern", properties: { hanging: true } },
+        ],
+      );
+    });
+  });
 });
