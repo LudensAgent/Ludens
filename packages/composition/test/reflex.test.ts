@@ -22,6 +22,7 @@ import {
   matchesOrder,
   resolveOrderInputs,
   signalToIrInputs,
+  standingOrderRemainingMs,
   standingOrderSkillLabel,
   validateConditions,
   validateOrderInputs,
@@ -1599,5 +1600,169 @@ describe("reflex tools and engine", () => {
         )
       );
     }
+  });
+
+  it("measures standing-order TTL in online elapsed time across offline and paused gaps", async () => {
+    const HOUR = 3_600_000;
+    const MIN = 60_000;
+    const base = order({
+      id: "ord-overnight",
+      createdAt: 10_000,
+      expiresAt: 10_000 + HOUR,
+      maxTriggers: 3,
+      triggerCount: 0,
+      cooldownSeconds: 5,
+    });
+    const cases = [
+      {
+        label: "no unobserved intervals expires at wall-clock expiresAt",
+        target: base,
+        now: 10_000 + HOUR,
+        intervals: undefined,
+        expectedRemainingMs: 0,
+        expectedActive: false,
+      },
+      {
+        label: "survives 10h offline gap after 30m online with 30m remaining",
+        target: base,
+        now: 10_000 + 30 * MIN + 10 * HOUR,
+        intervals: [{ from: 10_000 + 30 * MIN, to: 10_000 + 30 * MIN + 10 * HOUR }],
+        expectedRemainingMs: 30 * MIN,
+        expectedActive: true,
+      },
+      {
+        label: "merges overlapping offline and paused intervals without double-counting",
+        target: base,
+        now: 10_000 + 45 * MIN + 6 * HOUR,
+        intervals: [
+          { from: 10_000 + 20 * MIN, to: 10_000 + 20 * MIN + 4 * HOUR },
+          { from: 10_000 + 20 * MIN + 2 * HOUR, to: 10_000 + 20 * MIN + 6 * HOUR },
+        ],
+        expectedRemainingMs: 15 * MIN,
+        expectedActive: true,
+      },
+      {
+        label: "expires once cumulative online time reaches TTL after offline gap",
+        target: base,
+        now: 10_000 + HOUR + 10 * HOUR,
+        intervals: [{ from: 10_000 + 30 * MIN, to: 10_000 + 30 * MIN + 10 * HOUR }],
+        expectedRemainingMs: 0,
+        expectedActive: false,
+      },
+      {
+        label: "open offline interval freezes online elapsed time",
+        target: base,
+        now: 10_000 + 24 * HOUR,
+        intervals: [{ from: 10_000 + 15 * MIN }],
+        expectedRemainingMs: 45 * MIN,
+        expectedActive: true,
+      },
+      {
+        label: "exhausted maxTriggers stays inactive even with offline gap",
+        target: { ...base, triggerCount: 3 },
+        now: 10_000 + 30 * MIN + 10 * HOUR,
+        intervals: [{ from: 10_000 + 30 * MIN, to: 10_000 + 30 * MIN + 10 * HOUR }],
+        expectedRemainingMs: 30 * MIN,
+        expectedActive: false,
+      },
+      {
+        label: "order without createdAt falls back to wall-clock expiresAt",
+        target: { expiresAt: 10_000 + HOUR, triggerCount: 0, maxTriggers: 3 },
+        now: 10_000 + HOUR + 1,
+        intervals: [{ from: 10_000 + 30 * MIN, to: 10_000 + 30 * MIN + 10 * HOUR }],
+        expectedRemainingMs: 0,
+        expectedActive: false,
+      },
+    ];
+    for (const entry of cases) {
+      assert.equal(
+        standingOrderRemainingMs(entry.target, entry.now, entry.intervals),
+        entry.expectedRemainingMs,
+        `${entry.label}: remainingMs`
+      );
+      assert.equal(
+        isStandingOrderActive(entry.target, entry.now, entry.intervals),
+        entry.expectedActive,
+        `${entry.label}: active`
+      );
+    }
+
+    const overnightIntervals = [
+      { from: 10_000 + 30 * MIN, to: 10_000 + 30 * MIN + 10 * HOUR },
+    ];
+    const afterWake = 10_000 + 35 * MIN + 10 * HOUR;
+    assert.equal(matchesOrder(base, signal(), afterWake, overnightIntervals), true);
+    assert.equal(matchesOrder(base, signal(), afterWake), false);
+
+    await withDir(async (dataDir) => {
+      let now = afterWake;
+      const store = createReflexStore({
+        dataDir,
+        clock: () => now,
+        maxRetainedExpiredOrders: 0,
+        readUnobservedIntervals: () => overnightIntervals,
+      });
+      await store.create("s1", base, "agent_tool");
+
+      // Store must NOT treat the surviving order as expired during markExpired or pruning.
+      assert.equal(await store.markExpired("s1", base.id, now, overnightIntervals), null);
+      await store.create(
+        "s1",
+        order({ id: "ord-second", eventType: "other_event", createdAt: now, expiresAt: now + HOUR }),
+        "agent_tool"
+      );
+      assert.deepEqual(
+        (await store.list("s1")).map((entry) => entry.id),
+        ["ord-overnight", "ord-second"]
+      );
+
+      // Tools report the overnight order as active with online remaining seconds.
+      const [clear, list] = createReflexTools({
+        store,
+        sessionKey: "s1",
+        clock: () => now,
+        readUnobservedIntervals: () => overnightIntervals,
+      });
+      const listed = JSON.parse(
+        (await list.handler({}, { signal: new AbortController().signal } as never)).content
+      ) as { activeCount: number; orders: Array<{ id: string; status: string; remainingOnlineSeconds?: number }> };
+      assert.equal(listed.activeCount, 2);
+      const overnightSummary = listed.orders.find((entry) => entry.id === "ord-overnight");
+      assert.equal(overnightSummary?.status, "active");
+      assert.equal(overnightSummary?.remainingOnlineSeconds, 25 * 60);
+
+      // Engine triggers the surviving order instead of emitting an expiry notice.
+      const notices: StandingOrderTriggerNotice[] = [];
+      let executed = 0;
+      const engine = createReflexEngine({
+        sessionKey: "s1",
+        store,
+        clock: () => now,
+        readUnobservedIntervals: () => overnightIntervals,
+        execute: async () => {
+          executed += 1;
+          return { kind: "accepted", executionId: "exec-wake", status: "completed" };
+        },
+        onNotice: (notice) => notices.push(notice),
+      });
+      await engine.handleSignal(signal({ id: "ev-wake-1" }));
+      assert.equal(executed, 1);
+      assert.equal(notices.some((notice) => notice.outcome === "expired"), false);
+
+      // Once cumulative online time crosses 60m, engine expires the overnight order.
+      now = 10_000 + HOUR + 10 * HOUR;
+      await engine.handleSignal(signal({ id: "ev-wake-2" }));
+      assert.equal(executed, 1);
+      assert.equal(
+        notices.some((notice) => notice.id === "reflex:ord-overnight:expired" && notice.outcome === "expired"),
+        true
+      );
+
+      // clearActive removes only still-active orders (ord-second).
+      const cleared = JSON.parse(
+        (await clear.handler({ all: true }, { signal: new AbortController().signal } as never)).content
+      ) as { removedIds: string[] };
+      assert.deepEqual(cleared.removedIds, ["ord-second"]);
+    });
   });
 });

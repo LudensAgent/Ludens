@@ -1984,4 +1984,100 @@ describe("reflex__design IR compiler subagent", () => {
       });
     }
   });
+
+  it("excludes offline intervals when listing existing active orders and persisting replacements", async () => {
+    await withTempDir(async (dataDir) => {
+      const HOUR = 3_600_000;
+      const MIN = 60_000;
+      const createdAt = 10_000;
+      const offline = [{ from: createdAt + 20 * MIN, to: createdAt + 20 * MIN + 10 * HOUR }];
+      const now = createdAt + 25 * MIN + 10 * HOUR;
+      const store = createReflexStore({
+        dataDir,
+        clock: () => now,
+        maxRetainedExpiredOrders: 0,
+      });
+      await store.create(
+        "sess-offline-design",
+        {
+          id: "ord_kept_overnight",
+          eventType: "entity.approached",
+          conditions: [{ field: "payload.entityType", op: "eq", value: "hostile" }],
+          skill: TEST_SKILLS[0]!.ref,
+          inputs: { durationMs: 800 },
+          createdAt,
+          expiresAt: createdAt + HOUR,
+          maxTriggers: 5,
+          cooldownSeconds: 5,
+          triggerCount: 0,
+          note: "Survives overnight offline gap",
+        },
+        "agent_tool",
+        offline,
+      );
+
+      const captured: ModelRequest[] = [];
+      const completed: ReflexDesignJobRecord[] = [];
+      const subagent = createReflexDesignSubagent({
+        store,
+        sessionKey: "sess-offline-design",
+        clock: () => now,
+        readUnobservedIntervals: () => offline,
+        model: {
+          id: "fake",
+          async generate(request: ModelRequest) {
+            captured.push(request);
+            return {
+              finishReason: "stop",
+              content: JSON.stringify({
+                status: "ok",
+                summary: "Add second standing guard",
+                replacesOrderIds: [],
+                orders: [
+                  {
+                    eventType: "world.hazard_exposed",
+                    conditions: [{ field: "payload.blockName", op: "eq", value: "lava" }],
+                    program: {
+                      type: "call",
+                      id: "seal",
+                      skill: "hazard.plug",
+                      inputs: { x: 1, y: 2, z: 3 },
+                    },
+                  },
+                ],
+              }),
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+        modelName: "test-model",
+        domain: TEST_DOMAIN,
+        listSkillContracts: () => TEST_SKILLS,
+        onJobCompleted: (job) => completed.push(job),
+      });
+      try {
+        const res = await subagent.tool.handler(
+          { intent: "Seal lava hazards when detected" },
+          toolContext("sess-offline-design"),
+        );
+        assert.equal(res.status, "completed");
+        const job = await waitForCompletion(completed, 1);
+        assert.equal(job.status, "completed", job.errorMessage ?? "");
+        const userBrief = String(captured[0]?.messages.find((m) => m.role === "user")?.content ?? "");
+        assert.match(
+          userBrief,
+          /Currently Active Standing Orders:[\s\S]*ord_kept_overnight/,
+          "overnight order must appear as active, not expired, in compiler brief"
+        );
+        const persisted = await store.list("sess-offline-design");
+        assert.equal(
+          persisted.some((entry) => entry.id === "ord_kept_overnight"),
+          true,
+          "replaceOrders must preserve the overnight active order when maxRetainedExpiredOrders=0"
+        );
+      } finally {
+        await subagent.dispose();
+      }
+    });
+  });
 });

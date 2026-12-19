@@ -4309,4 +4309,51 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
     assert.equal(tracker.readApproachLedger(16 * MIN)?.idleWaitMs, undefined);
     assert.equal(tracker.readApproachLedger(16 * MIN)?.projectSinceLastMilestone, undefined);
   });
+
+  it("synchronizes out-of-band archived stage closures into approachLedger, evaluates retrospective, and persists", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "sync-archived-stages" });
+    const MIN = 60_000;
+    const project = workspace({
+      workspaceId: "ws_proj",
+      horizon: "project",
+      approach: { id: "app_1", summary: "Gather supplies", targetMilestoneId: "m1", expectedStages: 2, declaredAt: 1 },
+      milestones: [{ id: "m1", title: "Finish", status: "active", updatedAt: 1 }],
+    });
+    const s1 = workspace({ workspaceId: "ws_s1", horizon: "stage", parentWorkspaceId: "ws_proj", goalKind: "exploration" });
+    const s2 = workspace({ workspaceId: "ws_s2", horizon: "stage", parentWorkspaceId: "ws_proj", goalKind: "exploration" });
+    const s3 = workspace({ workspaceId: "ws_s3", horizon: "stage", parentWorkspaceId: "ws_proj", goalKind: "exploration" });
+
+    // No active approach yet -> safe no-op returning 0.
+    assert.equal(tracker.markStagesClosed(["ws_s1"], { at: 0 }), 0);
+
+    // Open and suspend three stages without closing them (simulating suspended stages auto-archived later).
+    tracker.observeWorld({ workspace: s1, parentProject: project, at: 0 });
+    tracker.observeWorld({ workspace: s2, parentProject: project, at: 2 * MIN });
+    tracker.observeWorld({ workspace: s3, parentProject: project, at: 4 * MIN });
+    assert.equal(tracker.readApproachLedger(6 * MIN)?.closedStagesWithoutMilestone, 0);
+
+    // Closing unknown IDs does nothing; closing s1+s2+s3 settles active visit s3 and fires expected_stages_exceeded.
+    assert.equal(tracker.markStagesClosed(["ws_unknown"], { at: 6 * MIN }), 0);
+    assert.equal(tracker.markStagesClosed(["ws_s1", "ws_s2", "ws_s3"], { at: 6 * MIN }), 3);
+    assert.equal(tracker.markStagesClosed(["ws_s1", "ws_s2", "ws_s3"], { at: 6 * MIN }), 0, "idempotent on already-closed stages");
+
+    const ledger = tracker.readApproachLedger(6 * MIN)!;
+    assert.equal(ledger.closedStagesWithoutMilestone, 3);
+    assert.equal(ledger.totalOnlineMs, 6 * MIN);
+    assert.deepEqual(tracker.peekMacroRetrospective(6 * MIN)?.triggerReasons, ["expected_stages_exceeded"]);
+
+    // Persists closed=true flags and pending macro retrospective across reload.
+    assert.equal(tracker.consumeVisitedDirty({ force: true, now: 6 * MIN }), true);
+    const exported = tracker.exportExplorationLedger(6 * MIN);
+    assert.deepEqual(
+      exported.approachLedger?.stages.map((stage) => [stage.workspaceId, stage.closed]),
+      [["ws_s1", true], ["ws_s2", true], ["ws_s3", true]]
+    );
+    const reloaded = createGoalProgressTracker({
+      sessionKey: "sync-archived-stages-reloaded",
+      ...parseExplorationLedgerFile(JSON.parse(JSON.stringify(exported))),
+    });
+    assert.equal(reloaded.readApproachLedger()?.closedStagesWithoutMilestone, 3);
+    assert.deepEqual(reloaded.peekMacroRetrospective()?.triggerReasons, ["expected_stages_exceeded"]);
+  });
 });

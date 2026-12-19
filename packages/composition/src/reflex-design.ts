@@ -55,11 +55,13 @@ import type {
   ReflexDesignDomainSpec,
   ReflexEventSchemaDeclaration,
 } from "@ludensagent/composition/adapter-module";
+import type { OfflineTimeInterval } from "@ludensagent/composition/goal-progress";
 import { readJsonFile, writeJsonAtomic } from "@ludensagent/composition/json-store";
 import { createSerialQueue } from "@ludensagent/composition/packages/serialize";
 import { assertSafePathSegment } from "@ludensagent/composition/path-segments";
 import {
   REFLEX_TOOL_NAMES,
+  isStandingOrderActive,
   standingOrderSkillLabel,
   validateConditions,
   type ReflexCondition,
@@ -191,6 +193,8 @@ export interface ReflexDesignSubagentOptions {
   readonly maxDurationMs?: number;
   readonly maxOutputTokens?: number;
   readonly clock?: () => number;
+  /** Offline and paused intervals excluded from standing-order TTL calculations. */
+  readonly readUnobservedIntervals?: () => readonly OfflineTimeInterval[] | undefined;
   readonly generateId?: () => string;
   readonly onJobCompleted?: (record: ReflexDesignJobRecord) => void;
   readonly onOrdersMounted?: () => void | Promise<void>;
@@ -1604,9 +1608,10 @@ export function createReflexDesignSubagent(
         domain.eventSchemas.map((entry) => [entry.eventType, entry]),
       );
       const now0 = clock();
+      const unobserved0 = options.readUnobservedIntervals?.();
       const allStoredOrders = await options.store.list(options.sessionKey);
-      const existingOrders = allStoredOrders.filter(
-        (order) => now0 < order.expiresAt && order.triggerCount < order.maxTriggers,
+      const existingOrders = allStoredOrders.filter((order) =>
+        isStandingOrderActive(order, now0, unobserved0),
       );
       const activeOrderIds = new Set(existingOrders.map((order) => order.id));
       const reusableOrders = selectReusableOrders(allStoredOrders, activeOrderIds);
@@ -1753,6 +1758,7 @@ export function createReflexDesignSubagent(
           createOrders: compiled.orders,
         },
         "agent_tool",
+        options.readUnobservedIntervals?.(),
       );
       await options.onOrdersMounted?.();
       const finishedAt = clock();

@@ -40,7 +40,11 @@ import {
   stampedSourcesForSession,
 } from "@ludensagent/composition/events";
 import { startObservationFeed } from "@ludensagent/composition/observations";
-import { isMovementAction, normalizeResourceKey } from "@ludensagent/composition/goal-progress";
+import {
+  isMovementAction,
+  normalizeResourceKey,
+  type OfflineTimeInterval,
+} from "@ludensagent/composition/goal-progress";
 import { STAGE_LEDGER_GUIDE } from "@ludensagent/composition/prompts";
 import {
   createSkillLayer,
@@ -169,6 +173,7 @@ import {
 import {
   REFLEX_TOOL_NAMES,
   isStandingOrderActive,
+  standingOrderRemainingMs,
   type ReflexObjectSchema,
 } from "@ludensagent/composition/reflex";
 import {
@@ -532,6 +537,8 @@ export interface CreateSessionRuntimeInput {
   readonly toolPackages?: MindRuntimeToolPackageOptions;
   readonly readAffectState?: () => AffectCognitionState | undefined;
   readonly readObservedExpenditureBaseline?: () => ObservedExpenditureBaseline | undefined;
+  /** Offline and paused intervals excluded from standing-order TTL calculations. */
+  readonly readUnobservedIntervals?: () => readonly OfflineTimeInterval[] | undefined;
   /** Called with scheduled idle-wait delta in ms (positive on schedule, negative on early-replace clamp). */
   readonly onIdleWaitRecorded?: (deltaMs: number, at: number) => void;
   readonly onExecutionOutcome?: (outcome: {
@@ -4105,6 +4112,7 @@ export async function createSessionRuntime(
     readonly eventType: string;
     readonly skillId: string;
     readonly note?: string;
+    readonly createdAt?: number;
     readonly expiresAt: number;
     readonly maxTriggers: number;
     readonly triggerCount: number;
@@ -4150,6 +4158,7 @@ export async function createSessionRuntime(
             eventType: record.eventType,
             skillId,
             ...(note === undefined ? {} : { note }),
+            ...(typeof record.createdAt === "number" ? { createdAt: record.createdAt } : {}),
             expiresAt: record.expiresAt,
             maxTriggers: record.maxTriggers,
             triggerCount: record.triggerCount,
@@ -4668,8 +4677,9 @@ export async function createSessionRuntime(
         if (dwell !== undefined) out.push(dwell.signal);
         if (reflexListTool !== undefined && cachedReflexOrders !== undefined) {
           const now = clock();
+          const unobserved = input.readUnobservedIntervals?.();
           const activeOrders = cachedReflexOrders.filter((order) =>
-            isStandingOrderActive(order, now)
+            isStandingOrderActive(order, now, unobserved)
           );
           const summary =
             activeOrders.length === 0
@@ -4677,7 +4687,9 @@ export async function createSessionRuntime(
               : `Standing reflexes (${activeOrders.length} active): ${activeOrders
                   .slice(0, 4)
                   .map((order) => {
-                    const remainingSec = Math.ceil((order.expiresAt - now) / 1_000);
+                    const remainingSec = Math.ceil(
+                      standingOrderRemainingMs(order, now, unobserved) / 1_000
+                    );
                     const mins = Math.round(remainingSec / 60);
                     const ttl =
                       remainingSec < 60

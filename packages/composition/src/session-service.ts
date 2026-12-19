@@ -169,6 +169,7 @@ import {
   createReflexEngine,
   createReflexStore,
   createReflexTools,
+  isStandingOrderActive,
   standingOrderSkillLabel,
   type ReflexEngine,
   type ReflexStore,
@@ -2928,10 +2929,21 @@ export function createSessionService(
       const secret = (await options.profiles.getSecret(record.profileId)) ?? {};
       const baseModel = await options.modelFor(profile, secret.apiKey);
       const agendaStore = agendaStoreFor({ dataDir: options.dataDir, sessionKey: record.sessionKey });
+      const hasOpenRecordOffline = record.offlineIntervals.some(
+        (interval) => interval.to === undefined
+      );
+      const startupOfflineIntervals =
+        startupOfflineFrom !== undefined && !hasOpenRecordOffline
+          ? [...record.offlineIntervals, { from: startupOfflineFrom }]
+          : record.offlineIntervals;
       const offlineIntervalsRef: LiveSession["offlineIntervals"] = {
-        current: record.offlineIntervals,
+        current: startupOfflineIntervals,
       };
       const pausedIntervalsRef = { current: record.pausedIntervals };
+      const readUnobservedIntervals = (): readonly OfflineTimeInterval[] => [
+        ...offlineIntervalsRef.current,
+        ...pausedIntervalsRef.current,
+      ];
       const affectEnabled = spec.affect?.enabled === true;
       const affectController = affectEnabled ? new AffectSessionController({
         sessionDir: join(options.dataDir, "sessions", record.sessionKey), sessionKey: record.sessionKey,
@@ -3003,7 +3015,11 @@ export function createSessionService(
       const reflexEnabled = spec.driver.reflexEnabled !== false;
       const skillDerivationEnabled = spec.driver.skillDerivationEnabled === true;
       const reflexStore = reflexEnabled
-        ? createReflexStore({ dataDir: options.dataDir, clock })
+        ? createReflexStore({
+            dataDir: options.dataDir,
+            clock,
+            readUnobservedIntervals,
+          })
         : undefined;
       const reflexPackage: ToolPackageInput | undefined = reflexEnabled
         ? {
@@ -3395,6 +3411,7 @@ export function createSessionService(
                 reflexDesignEventSource?.emitResult(job);
               },
               clock,
+              readUnobservedIntervals,
               ...(options.generateId === undefined
                 ? {}
                 : { generateId: () => options.generateId!("rd") }),
@@ -3410,6 +3427,7 @@ export function createSessionService(
                 store: reflexStore,
                 sessionKey: record.sessionKey,
                 clock,
+                readUnobservedIntervals,
               }),
             ]
           : [];
@@ -3551,6 +3569,7 @@ export function createSessionService(
         ...(affectController && {
           readAffectState: () => affectController.readCognitionState(clock(), offlineIntervalsRef.current, pausedIntervalsRef.current),
         }),
+        readUnobservedIntervals,
         readObservedExpenditureBaseline() {
           const ledger = goalProgress.readApproachLedger(clock(), offlineIntervalsRef.current, pausedIntervalsRef.current);
           if (!ledger) return undefined;
@@ -3890,25 +3909,67 @@ export function createSessionService(
         workspaceStore.carryOverSession !== undefined
           ? previousCoreSessionId
           : undefined;
+      let startupArchivedIds: readonly string[] = [];
       if (record.phase === "starting") {
         // Check the source workspaces before carry-over refreshes their timestamps.
         const sessionId = carryOverFrom ?? handle.sessionId;
-        await workspaceStore.getActive(sessionId).then(active =>
+        startupArchivedIds = await workspaceStore.getActive(sessionId).then(active =>
           archiveStaleSuspendedStages({
             store: workspaceStore,
             sessionId,
             now: clock(),
             // A stopped Session can have a gap without an open offline interval.
-            offlineIntervals: startupOfflineFrom === undefined
-              ? record.offlineIntervals
-              : [...record.offlineIntervals, { from: startupOfflineFrom }],
+            offlineIntervals: startupOfflineIntervals,
             pausedIntervals: record.pausedIntervals,
             activeWorkspaceId: active?.workspaceId,
           })
-        ).catch(() => undefined);
+        ).catch(() => []);
       }
       if (carryOverFrom !== undefined) {
         await workspaceStore.carryOverSession?.(carryOverFrom, handle.sessionId);
+      }
+      const startupClosedIds = new Set(startupArchivedIds);
+      const openLedgerStages = (
+        initialExplorationLedger?.initialApproachLedger?.stages ?? []
+      ).filter(
+        (stage) => !stage.closed && !startupClosedIds.has(stage.workspaceId)
+      );
+      if (openLedgerStages.length > 0) {
+        const currentWorkspaces = await workspaceStore
+          .list(handle.sessionId, { limit: 1 })
+          .catch(() => undefined);
+        const hasCurrentWorkspaces =
+          currentWorkspaces !== undefined && currentWorkspaces.length > 0;
+        for (const stage of openLedgerStages) {
+          const persistedStage = await workspaceStore
+            .get(handle.sessionId, stage.workspaceId)
+            .catch(() => undefined);
+          if (persistedStage === undefined) continue;
+          if (persistedStage?.lifecycle === "closed") {
+            startupClosedIds.add(stage.workspaceId);
+            continue;
+          }
+          if (persistedStage !== null) continue;
+          const priorStage =
+            carryOverFrom === undefined
+              ? null
+              : await workspaceStore
+                  .get(carryOverFrom, stage.workspaceId)
+                  .catch(() => undefined);
+          if (priorStage?.lifecycle === "closed" || hasCurrentWorkspaces) {
+            startupClosedIds.add(stage.workspaceId);
+          }
+        }
+      }
+      if (
+        startupClosedIds.size > 0 &&
+        goalProgress.markStagesClosed([...startupClosedIds], {
+          at: clock(),
+          offlineIntervals: startupOfflineIntervals,
+          pausedIntervals: record.pausedIntervals,
+        }) > 0
+      ) {
+        await flushVisitedSectors({ force: true });
       }
       if (persistedGoal !== undefined) {
         const existing = await workspaceStore.getActive(handle.sessionId);
@@ -3940,6 +4001,7 @@ export function createSessionService(
           sessionKey: record.sessionKey,
           store: reflexStore,
           clock,
+          readUnobservedIntervals,
           isExecutionInFlight: standingInFlight,
           ...(observableEventTypes === undefined
             ? {}
@@ -4623,13 +4685,15 @@ export function createSessionService(
     }
   };
 
-  const reconcileOfflineIntervals = (
+  const reconcileOfflineIntervals = async (
     session: LiveSession,
     intervals: readonly OfflineTimeInterval[]
   ) => {
     session.offlineIntervals.current = intervals;
     session.offlineIntervals.reconnectedObservationAt = undefined;
-    return session.worldLedger.refresh(latestOfflineBoundary(intervals));
+    const refreshed = await session.worldLedger.refresh(latestOfflineBoundary(intervals));
+    await session.handle.refreshReflexCache?.();
+    return refreshed;
   };
 
   const closeAssembledOffline = async (
@@ -5024,6 +5088,8 @@ export function createSessionService(
       const previousCoreSessionId = restarting
         ? (record.coreSessionId ?? record.carryOverFromCoreSessionId)
         : undefined;
+      const hasPriorOnlineSession =
+        previousCoreSessionId !== undefined || record.lastObservedAt !== undefined;
       const starting = await save(record, {
         phase: "starting",
         lastError: undefined,
@@ -5043,7 +5109,9 @@ export function createSessionService(
           persisted,
           restarting,
           previousCoreSessionId,
-          restarting ? (record.lastObservedAt ?? record.updatedAt) : undefined
+          restarting && hasPriorOnlineSession
+            ? (record.lastObservedAt ?? record.updatedAt)
+            : undefined
         );
       } catch (error) {
         await recordFailure(starting, error);
@@ -5054,8 +5122,10 @@ export function createSessionService(
       const hasOpenOffline = starting.offlineIntervals.some(
         (interval) => interval.to === undefined
       );
+      const shouldCloseOffline =
+        hasOpenOffline || (restarting && hasPriorOnlineSession);
       let offlineIntervals = starting.offlineIntervals;
-      if (hasOpenOffline) {
+      if (shouldCloseOffline) {
         const closedResult = await closeAssembledOffline(session, record);
         offlineIntervals = closedResult.intervals;
         session.signals.push(
@@ -5081,7 +5151,7 @@ export function createSessionService(
         phase: "running",
         coreSessionId: session.handle.sessionId,
         carryOverFromCoreSessionId: undefined,
-        ...(hasOpenOffline ? { offlineIntervals } : {}),
+        ...(shouldCloseOffline ? { offlineIntervals } : {}),
         ...(hasOpenPaused ? { pausedIntervals } : {}),
         lastError: undefined,
       });
@@ -5221,9 +5291,15 @@ export function createSessionService(
       if (initial.phase === "stopped" && !live.has(sessionKey)) {
         return initial;
       }
+      const wasEverOnline =
+        initial.coreSessionId !== undefined ||
+        initial.lastObservedAt !== undefined ||
+        live.has(sessionKey);
       await withStateLock(sessionKey, async () => {
         const current = await recordFor(sessionKey);
-        return save(current, { phase: "stopping" });
+        return wasEverOnline
+          ? save(current, { phase: "stopping" })
+          : saveChange(current, { phase: "stopping" });
       });
       const session = live.get(sessionKey);
       let stopIssue: string | undefined;
@@ -5272,6 +5348,40 @@ export function createSessionService(
             "operator_stop",
             stopTimeoutMs
           );
+          const sid = session.handle.sessionId;
+          const stopSyncAt = clock();
+          const activeWorkspace = await session.workspaceStore
+            .getActive(sid)
+            .catch(() => undefined);
+          const stopOffline = session.offlineIntervals.current;
+          const stopPaused = session.pausedIntervals.current;
+          const stopUnobserved = [...stopOffline, ...stopPaused];
+          const previousId =
+            session.goalProgress.snapshot(stopSyncAt, stopUnobserved)?.workspaceId ??
+            session.goalProgress.runtimeFacts(stopSyncAt, stopOffline, stopPaused)
+              ?.stageWorkspaceId;
+          const previousWorkspace =
+            previousId && previousId !== activeWorkspace?.workspaceId
+              ? await session.workspaceStore.get(sid, previousId).catch(() => null)
+              : null;
+          if (
+            (activeWorkspace !== undefined && activeWorkspace !== null) ||
+            (previousWorkspace !== null && previousWorkspace.lifecycle !== "open")
+          ) {
+            const parentProject = await readProgressProject(
+              session.workspaceStore,
+              sid,
+              activeWorkspace ?? previousWorkspace
+            ).catch(() => null);
+            session.goalProgress.observeWorld({
+              at: stopSyncAt,
+              workspace: activeWorkspace ?? null,
+              previousWorkspace,
+              parentProject,
+              offlineIntervals: stopOffline,
+              pausedIntervals: stopPaused,
+            });
+          }
           try {
             await runtimeOf(session).closeSession(session.handle.sessionId);
           } catch (error) {
@@ -5302,26 +5412,27 @@ export function createSessionService(
       }
       return withStateLock(sessionKey, async () => {
         const latest = await recordFor(sessionKey);
+        const stopAt = clock();
         const hasOpenPaused = latest.pausedIntervals.some(
           (interval) => interval.to === undefined
         );
         const pausedIntervals = hasOpenPaused
-          ? intervalEnd(latest.pausedIntervals, clock())
+          ? intervalEnd(latest.pausedIntervals, stopAt)
           : latest.pausedIntervals;
-        return save(
-          latest,
-          stopIssue === undefined
-            ? {
-                phase: "stopped",
-                ...(hasOpenPaused ? { pausedIntervals } : {}),
-                lastError: undefined,
-              }
-            : {
-                phase: "stopped",
-                ...(hasOpenPaused ? { pausedIntervals } : {}),
-                lastError: stopIssue,
-              }
+        const hasOpenOffline = latest.offlineIntervals.some(
+          (interval) => interval.to === undefined
         );
+        const shouldOpenOffline = wasEverOnline && !hasOpenOffline;
+        const offlineIntervals = shouldOpenOffline
+          ? [...latest.offlineIntervals, { from: stopAt }]
+          : latest.offlineIntervals;
+        const patch: Partial<SessionStateRecord> = {
+          phase: "stopped",
+          ...(hasOpenPaused ? { pausedIntervals } : {}),
+          ...(shouldOpenOffline ? { offlineIntervals } : {}),
+          lastError: stopIssue,
+        };
+        return wasEverOnline ? save(latest, patch) : saveChange(latest, patch);
       });
     },
 
@@ -5808,11 +5919,15 @@ export function createSessionService(
           severity: opp.severity,
           occurrences: opp.occurrences,
         }));
+      const unobservedForRetro = [
+        ...session.offlineIntervals.current,
+        ...session.pausedIntervals.current,
+      ];
       const activeReflexCount =
         orders === undefined
           ? undefined
-          : orders.filter(
-              (order) => order.expiresAt > at && order.triggerCount < order.maxTriggers
+          : orders.filter((order) =>
+              isStandingOrderActive(order, at, unobservedForRetro)
             ).length;
       const runtimeFacts = session.goalProgress.runtimeFacts(
         at,
@@ -6089,10 +6204,13 @@ export function createSessionService(
           };
         }
         const now = clock();
+        const unobserved = [
+          ...session.offlineIntervals.current,
+          ...session.pausedIntervals.current,
+        ];
         if (
           request.triggerIndex !== order.triggerCount + 1 ||
-          order.triggerCount >= order.maxTriggers ||
-          now >= order.expiresAt ||
+          !isStandingOrderActive(order, now, unobserved) ||
           (order.lastTriggeredAt !== undefined &&
             now <
               order.lastTriggeredAt + order.cooldownSeconds * 1_000)
@@ -6246,7 +6364,7 @@ export function createSessionService(
           session.goalProgress.recordRun(run);
           await session.flushVisitedSectors();
           if (activeWorkspace !== undefined) {
-            await archiveStaleSuspendedStages({
+            const archivedIds = await archiveStaleSuspendedStages({
               store: session.workspaceStore,
               sessionId: sid,
               now,
@@ -6254,6 +6372,17 @@ export function createSessionService(
               pausedIntervals,
               activeWorkspaceId: activeWorkspace?.workspaceId,
             }).catch(() => undefined);
+            if (
+              archivedIds !== undefined &&
+              archivedIds.length > 0 &&
+              session.goalProgress.markStagesClosed(archivedIds, {
+                at: now,
+                offlineIntervals,
+                pausedIntervals,
+              }) > 0
+            ) {
+              await session.flushVisitedSectors({ force: true });
+            }
           }
           if (session.affectController) {
             // Preserve escalation until a non-fast turn actually drains the stage_review signal.

@@ -22,6 +22,7 @@ import { createDeploymentStores } from "@ludensagent/composition/stores";
 import { createFileLearningOpportunityStore } from "@ludensagent/composition/learning-signals";
 import { createWakeupStore } from "@ludensagent/composition/wakeups";
 import { createGoalProgressTracker } from "@ludensagent/composition/goal-progress";
+import { createReflexStore } from "@ludensagent/composition/reflex";
 import {
   createProfileStore,
   createSessionSpecStore,
@@ -10648,6 +10649,208 @@ describe("Unified non-urgent completion escalation", () => {
         assert.match(error.message, /is installed \(expected enabled\)/);
         return true;
       }
+    );
+  });
+
+  it("records offline intervals across clean stop/start, heals legacy stopped sessions, preserves standing reflexes over offline gaps, and syncs archived suspended stages", async (t) => {
+    const HOUR = 3_600_000;
+    const ONLINE_STEP_MS = 5_000;
+    const REFLEX_TTL_MS = 20_000;
+    const tails: string[] = [];
+    const fx = await fixture({
+      modelFor: () => ({
+        id: "probe",
+        async generate(request) {
+          tails.push(
+            request.messages
+              .filter((message) => message.role === "user")
+              .map((message) => message.content ?? "")
+              .join("\n")
+          );
+          return stopResponse();
+        },
+      }),
+    });
+    t.after(() => fx.cleanup());
+    const key = "session-1";
+    const started = await createAndStart(fx);
+    const sessionId1 = started.coreSessionId!;
+    const workspaceStore = createWorkingContextStore({
+      clock: () => fx.now.value,
+      persistence: createFileWorkingContextPersistence({
+        dataDir: join(fx.dataDir, "sessions", key, "workspace"),
+      }),
+    });
+
+    // 1. Open a project + stage, mount a 60m standing reflex, run for 20m online, then cleanly stop.
+    const project = await workspaceStore.create({
+      sessionId: sessionId1,
+      horizon: "project",
+      goal: "Build reserve",
+      milestones: ["M1"],
+      approach: { summary: "A1", targetMilestoneId: "ms_1", expectedStages: 2 },
+    });
+    const stage1 = await workspaceStore.create({
+      sessionId: sessionId1,
+      parentWorkspaceId: project.workspaceId,
+      horizon: "stage",
+      goalKind: "exploration",
+      summary: "Scout ridge",
+    });
+    await fx.service.recordRunFinished(key);
+
+    const reflexStore = createReflexStore({ dataDir: fx.dataDir, clock: () => fx.now.value });
+    const skillRef = {
+      namespace: "gridworld",
+      skillId: "grid.move_step",
+      version: "1.0.0",
+      contentHash: "sha256:abc",
+    };
+    const standingOrder = {
+      id: "ord_overnight",
+      eventType: "entity_entered",
+      conditions: [{ field: "urgency" as const, op: "eq" as const, value: "high" }],
+      skill: skillRef,
+      inputs: { direction: "north" },
+      createdAt: fx.now.value,
+      expiresAt: fx.now.value + REFLEX_TTL_MS,
+      maxTriggers: 4,
+      cooldownSeconds: 0,
+      triggerCount: 0,
+      note: "Survive overnight stop",
+    };
+    await reflexStore.create(key, standingOrder, "agent_tool");
+
+    fx.now.value += ONLINE_STEP_MS;
+    // Close stage1 right before stop() without calling recordRunFinished to verify stop() flushes closure!
+    await workspaceStore.setLifecycle({
+      sessionId: sessionId1,
+      workspaceId: stage1.workspaceId,
+      expectedRevision: stage1.revision,
+      operationId: "close-before-stop",
+      lifecycle: "closed",
+    });
+    const stopAt = fx.now.value;
+    const stopped = await fx.service.stop(key);
+    assert.equal(stopped.phase, "stopped");
+    assert.deepEqual(stopped.offlineIntervals, [{ from: stopAt }], "clean stop must open an offline interval");
+
+    const visitedPath = join(fx.dataDir, "sessions", key, "visited-sectors.json");
+    const ledgerAfterStop = JSON.parse(await readFile(visitedPath, "utf8")) as {
+      approachLedger?: { stages: Array<{ workspaceId: string; closed: boolean; onlineMs: number }> };
+    };
+    const closedStage1 = ledgerAfterStop.approachLedger?.stages.find((s) => s.workspaceId === stage1.workspaceId);
+    assert.equal(closedStage1?.closed, true, "stop() must sync and flush a stage closed before shutdown");
+    assert.equal(closedStage1?.onlineMs, ONLINE_STEP_MS, "stage1 onlineMs must reflect only online time before stop");
+
+    // 2. Advance wall clock by 10 hours (far past wall-clock expiresAt) and restart.
+    fx.now.value += 10 * HOUR;
+    const restartAt = fx.now.value;
+    const restarted = await fx.service.start(key);
+    assert.equal(restarted.phase, "running");
+    assert.deepEqual(restarted.offlineIntervals, [{ from: stopAt, to: restartAt }]);
+    const offlineSignal = fx.service.drainSignals(key).find((sig) => sig.source === "session_offline");
+    assert.ok(offlineSignal, "restart after clean stop must emit session_not_observing signal");
+
+    // 3. Standing reflex must remain active in retrospectiveContext, prompt tail, and standingOrderExecutor!
+    const retro = await fx.service.retrospectiveContext?.(key, fx.now.value);
+    assert.equal(retro?.activeReflexCount, 1, "retrospectiveContext must count overnight reflex as active");
+    const port = await fx.service.driverPort(key);
+    assert.ok(port);
+    tails.length = 0;
+    await port.runtime.run({ trigger: { type: "user_input", content: "Check reflex tail." } });
+    assert.match(tails.at(-1) ?? "", /Standing reflexes \(1 active\): ord_overnight:.*ttl=15s/);
+    const execOrder = fx.service.standingOrderExecutor(key);
+    assert.ok(execOrder);
+    const execRes = await execOrder({
+      orderId: standingOrder.id,
+      triggerIndex: 1,
+      skill: skillRef,
+      inputs: { direction: "north" },
+    });
+    assert.notEqual(execRes.code, "not_authorized", `overnight reflex must stay authorized, got: ${JSON.stringify(execRes)}`);
+
+    // 4. Open 3 stages leaving the first suspended -> post-run archiveStaleSuspendedStages must sync closed=true!
+    const sessionId2 = restarted.coreSessionId!;
+    const susp = await workspaceStore.create({
+      sessionId: sessionId2,
+      parentWorkspaceId: project.workspaceId,
+      horizon: "stage",
+      goalKind: "exploration",
+      summary: "Will be auto-archived",
+    });
+    await fx.service.recordRunFinished(key);
+    fx.now.value += 1_000;
+    await workspaceStore.setLifecycle({
+      sessionId: sessionId2,
+      workspaceId: susp.workspaceId,
+      expectedRevision: susp.revision,
+      operationId: "suspend-1",
+      lifecycle: "suspended",
+    });
+    await workspaceStore.create({
+      sessionId: sessionId2,
+      parentWorkspaceId: project.workspaceId,
+      horizon: "stage",
+      goalKind: "exploration",
+      summary: "Newer stage A",
+    });
+    await fx.service.recordRunFinished(key);
+    fx.now.value += 1_000;
+    await workspaceStore.create({
+      sessionId: sessionId2,
+      parentWorkspaceId: project.workspaceId,
+      horizon: "stage",
+      goalKind: "exploration",
+      summary: "Newer stage B",
+    });
+    await fx.service.recordRunFinished(key);
+
+    const archivedWs = await workspaceStore.get(sessionId2, susp.workspaceId);
+    assert.equal(archivedWs?.lifecycle, "closed", "stale suspended stage should be auto-archived");
+    const ledgerAfterArchive = JSON.parse(await readFile(visitedPath, "utf8")) as {
+      approachLedger?: { stages: Array<{ workspaceId: string; closed: boolean }> };
+    };
+    assert.equal(
+      ledgerAfterArchive.approachLedger?.stages.find((s) => s.workspaceId === susp.workspaceId)?.closed,
+      true,
+      "auto-archived suspended stage must immediately be marked closed in approachLedger"
+    );
+
+    // 5. Legacy stopped session on disk with empty offlineIntervals still closes its offline gap on start(),
+    // and startup self-heals any already-closed workspace still marked closed=false in visited-sectors.json.
+    await fx.service.stop(key);
+    const staleLedger = JSON.parse(await readFile(visitedPath, "utf8")) as {
+      approachLedger?: { stages: Array<{ workspaceId: string; closed: boolean }> };
+    };
+    for (const entry of staleLedger.approachLedger?.stages ?? []) {
+      if (entry.workspaceId === susp.workspaceId) entry.closed = false;
+    }
+    await writeFile(visitedPath, JSON.stringify(staleLedger), "utf8");
+    const savedState = await fx.states.get(key);
+    assert.ok(savedState);
+    const legacyStopAt = fx.now.value;
+    await fx.states.save({
+      ...savedState,
+      offlineIntervals: [],
+      lastObservedAt: legacyStopAt,
+      updatedAt: legacyStopAt,
+    });
+    fx.now.value += 3 * HOUR;
+    const legacyRestartAt = fx.now.value;
+    const legacyStarted = await fx.service.start(key);
+    assert.deepEqual(
+      legacyStarted.offlineIntervals,
+      [{ from: legacyStopAt, to: legacyRestartAt }],
+      "legacy stopped session without open offline interval must still record offline gap on start"
+    );
+    const healedLedger = JSON.parse(await readFile(visitedPath, "utf8")) as {
+      approachLedger?: { stages: Array<{ workspaceId: string; closed: boolean }> };
+    };
+    assert.equal(
+      healedLedger.approachLedger?.stages.find((s) => s.workspaceId === susp.workspaceId)?.closed,
+      true,
+      "startup must self-heal already-closed workspaces that still had closed=false in visited-sectors.json"
     );
   });
 });

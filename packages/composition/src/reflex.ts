@@ -26,6 +26,10 @@ import type { RegisteredTool } from "@ludensagent/core/tools";
 import { createSerialQueue } from "@ludensagent/composition/packages/serialize";
 import { assertSafePathSegment } from "@ludensagent/composition/path-segments";
 import { readJsonFile, writeJsonAtomic } from "@ludensagent/composition/json-store";
+import {
+  computeOnlineElapsedMs,
+  type OfflineTimeInterval,
+} from "@ludensagent/composition/goal-progress";
 
 export const REFLEX_TOOL_NAMES = {
   design: "reflex__design",
@@ -421,20 +425,46 @@ function matchesCondition(signal: GameSignal, condition: ReflexCondition): boole
   }
 }
 
-/** Returns true when a standing order has neither expired by time nor exhausted its trigger cap. */
-export function isStandingOrderActive(
-  order: Pick<StandingOrder, "expiresAt" | "triggerCount" | "maxTriggers">,
+/**
+ * Returns remaining TTL milliseconds for a standing order, counting only
+ * online time when unobserved (offline/paused) intervals are provided.
+ */
+export function standingOrderRemainingMs(
+  order: Pick<StandingOrder, "expiresAt"> & { readonly createdAt?: number },
   now: number,
+  unobservedIntervals?: readonly OfflineTimeInterval[],
+): number {
+  if (!unobservedIntervals?.length || order.createdAt === undefined) {
+    return Math.max(0, order.expiresAt - now);
+  }
+  const ttlMs = Math.max(0, order.expiresAt - order.createdAt);
+  return Math.max(
+    0,
+    ttlMs - computeOnlineElapsedMs(order.createdAt, now, unobservedIntervals),
+  );
+}
+
+/** Returns true when a standing order has neither expired by online time nor exhausted its trigger cap. */
+export function isStandingOrderActive(
+  order: Pick<StandingOrder, "expiresAt" | "triggerCount" | "maxTriggers"> & {
+    readonly createdAt?: number;
+  },
+  now: number,
+  unobservedIntervals?: readonly OfflineTimeInterval[],
 ): boolean {
-  return now < order.expiresAt && order.triggerCount < order.maxTriggers;
+  return (
+    standingOrderRemainingMs(order, now, unobservedIntervals) > 0 &&
+    order.triggerCount < order.maxTriggers
+  );
 }
 
 export function matchesOrder(
   order: StandingOrder,
   signal: GameSignal,
   now: number,
+  unobservedIntervals?: readonly OfflineTimeInterval[],
 ): boolean {
-  if (!isStandingOrderActive(order, now)) {
+  if (!isStandingOrderActive(order, now, unobservedIntervals)) {
     return false;
   }
   if (
@@ -454,6 +484,10 @@ export interface ReflexStoreOptions {
   readonly clock?: () => number;
   readonly maxActiveOrders?: number;
   readonly maxRetainedExpiredOrders?: number;
+  /** Optional provider of offline/paused intervals excluded from standing-order TTL. */
+  readonly readUnobservedIntervals?: (
+    sessionKey: string,
+  ) => readonly OfflineTimeInterval[] | undefined;
 }
 
 export interface ReplaceStandingOrdersInput {
@@ -478,12 +512,14 @@ export interface ReflexStore {
     sessionKey: string,
     order: StandingOrder,
     origin: "agent_tool",
+    unobservedIntervals?: readonly OfflineTimeInterval[],
   ): Promise<StandingOrder>;
   /** Atomically removes replaced order IDs and installs newly compiled orders. */
   replaceOrders(
     sessionKey: string,
     input: ReplaceStandingOrdersInput,
     origin: "agent_tool",
+    unobservedIntervals?: readonly OfflineTimeInterval[],
   ): Promise<ReplaceStandingOrdersResult>;
   update(sessionKey: string, order: StandingOrder): Promise<StandingOrder>;
   /** Records one dispatch attempt. Only accepted starts spend a trigger and start cooldown. */
@@ -498,6 +534,7 @@ export interface ReflexStore {
     sessionKey: string,
     orderId: string,
     at: number,
+    unobservedIntervals?: readonly OfflineTimeInterval[],
   ): Promise<StandingOrder | null>;
   remove(sessionKey: string, orderId: string): Promise<boolean>;
   /** Atomically removes multiple orders by ID and reports removed vs missing IDs. */
@@ -506,7 +543,11 @@ export interface ReflexStore {
     orderIds: readonly string[],
   ): Promise<RemoveStandingOrdersResult>;
   /** Atomically removes all currently active orders at `at` (default store clock), keeping expired history. */
-  clearActive(sessionKey: string, at?: number): Promise<readonly string[]>;
+  clearActive(
+    sessionKey: string,
+    at?: number,
+    unobservedIntervals?: readonly OfflineTimeInterval[],
+  ): Promise<readonly string[]>;
 }
 
 function parseSkillRefForStore(value: unknown): SkillRef {
@@ -683,6 +724,7 @@ function rankExpiredOrders(
   orders: readonly StandingOrder[],
   now: number,
   protectedIds?: ReadonlySet<string>,
+  unobservedIntervals?: readonly OfflineTimeInterval[],
 ): readonly StandingOrder[] {
   const expired: Array<{
     readonly order: StandingOrder;
@@ -691,7 +733,10 @@ function rankExpiredOrders(
   }> = [];
   for (let index = 0; index < orders.length; index += 1) {
     const order = orders[index]!;
-    if (!isStandingOrderActive(order, now) && protectedIds?.has(order.id) !== true) {
+    if (
+      !isStandingOrderActive(order, now, unobservedIntervals) &&
+      protectedIds?.has(order.id) !== true
+    ) {
       expired.push({
         order,
         index,
@@ -708,8 +753,9 @@ function pruneExpiredOrders(
   now: number,
   maxRetainedExpired: number,
   protectedIds?: ReadonlySet<string>,
+  unobservedIntervals?: readonly OfflineTimeInterval[],
 ): StandingOrder[] {
-  const expired = rankExpiredOrders(orders, now, protectedIds);
+  const expired = rankExpiredOrders(orders, now, protectedIds, unobservedIntervals);
   if (expired.length <= maxRetainedExpired) {
     return [...orders];
   }
@@ -718,7 +764,7 @@ function pruneExpiredOrders(
   );
   return orders.filter(
     (order) =>
-      isStandingOrderActive(order, now) ||
+      isStandingOrderActive(order, now, unobservedIntervals) ||
       protectedIds?.has(order.id) === true ||
       retainedExpiredIds.has(order.id),
   );
@@ -727,6 +773,7 @@ function pruneExpiredOrders(
 function summarizeStandingOrder(
   order: StandingOrder,
   active: boolean,
+  remainingOnlineSeconds: number,
 ): Record<string, unknown> {
   return {
     id: order.id,
@@ -739,6 +786,7 @@ function summarizeStandingOrder(
     ...(order.note === undefined ? {} : { note: order.note }),
     createdAt: order.createdAt,
     expiresAt: order.expiresAt,
+    remainingOnlineSeconds,
     maxTriggers: order.maxTriggers,
     remainingTriggers: Math.max(0, order.maxTriggers - order.triggerCount),
     cooldownSeconds: order.cooldownSeconds,
@@ -834,7 +882,7 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
     list(rawSessionKey) {
       return read(key(rawSessionKey));
     },
-    create(rawSessionKey, order, origin) {
+    create(rawSessionKey, order, origin, unobservedIntervals) {
       if (origin !== "agent_tool") {
         return Promise.reject(
           new ReflexError(
@@ -850,6 +898,8 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
           invalid(`standing order ${order.id} already exists`);
         }
         const created = parseOrder(order);
+        const unobserved =
+          unobservedIntervals ?? options.readUnobservedIntervals?.(sessionKey);
         await write(
           sessionKey,
           pruneExpiredOrders(
@@ -857,12 +907,13 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
             clock(),
             maxRetainedExpiredOrders,
             new Set([created.id]),
+            unobserved,
           ),
         );
         return created;
       });
     },
-    replaceOrders(rawSessionKey, input, origin) {
+    replaceOrders(rawSessionKey, input, origin, unobservedIntervals) {
       if (origin !== "agent_tool") {
         return Promise.reject(
           new ReflexError(
@@ -888,9 +939,11 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
           seenIds.add(created.id);
         }
         const now = clock();
+        const unobserved =
+          unobservedIntervals ?? options.readUnobservedIntervals?.(sessionKey);
         const combined = [...kept, ...parsedCreated];
         const activeCount = combined.filter((entry) =>
-          isStandingOrderActive(entry, now),
+          isStandingOrderActive(entry, now, unobserved),
         ).length;
         if (activeCount > maxActiveOrders) {
           throw new ReflexError(
@@ -905,6 +958,7 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
             now,
             maxRetainedExpiredOrders,
             new Set(parsedCreated.map((entry) => entry.id)),
+            unobserved,
           ),
         );
         return { removedIds, createdOrders: parsedCreated };
@@ -945,16 +999,18 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
           : { ...order, rejectedCount: (order.rejectedCount ?? 0) + 1 },
       );
     },
-    markExpired(rawSessionKey, orderId, at) {
+    markExpired(rawSessionKey, orderId, at, unobservedIntervals) {
       return queue.serialize(async () => {
         const sessionKey = key(rawSessionKey);
         const orders = await read(sessionKey);
         const index = orders.findIndex((order) => order.id === orderId);
         if (index < 0) return null;
         const current = orders[index]!;
+        const unobserved =
+          unobservedIntervals ?? options.readUnobservedIntervals?.(sessionKey);
         if (
           current.expiryNotifiedAt !== undefined ||
-          isStandingOrderActive(current, at)
+          isStandingOrderActive(current, at, unobserved)
         ) {
           return null;
         }
@@ -962,7 +1018,13 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
         orders[index] = updated;
         await write(
           sessionKey,
-          pruneExpiredOrders(orders, at, maxRetainedExpiredOrders),
+          pruneExpiredOrders(
+            orders,
+            at,
+            maxRetainedExpiredOrders,
+            undefined,
+            unobserved,
+          ),
         );
         return updated;
       });
@@ -997,13 +1059,15 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
         return { removedIds, missingIds };
       });
     },
-    clearActive(rawSessionKey, at) {
+    clearActive(rawSessionKey, at, unobservedIntervals) {
       return queue.serialize(async () => {
         const sessionKey = key(rawSessionKey);
         const orders = await read(sessionKey);
         const now = at ?? clock();
+        const unobserved =
+          unobservedIntervals ?? options.readUnobservedIntervals?.(sessionKey);
         const removedIds = orders
-          .filter((entry) => isStandingOrderActive(entry, now))
+          .filter((entry) => isStandingOrderActive(entry, now, unobserved))
           .map((entry) => entry.id);
         if (removedIds.length > 0) {
           const removeSet = new Set(removedIds);
@@ -1022,6 +1086,8 @@ export interface ReflexToolOptions {
   readonly store: ReflexStore;
   readonly sessionKey: string;
   readonly clock?: () => number;
+  /** Offline and paused intervals excluded from standing-order TTL calculations. */
+  readonly readUnobservedIntervals?: () => readonly OfflineTimeInterval[] | undefined;
 }
 
 /** Creates the Agent-facing standing-order inspection and removal tools (`reflex__clear`, `reflex__list`). */
@@ -1154,6 +1220,7 @@ export function createReflexTools(
       const removedIds = await options.store.clearActive(
         options.sessionKey,
         clock(),
+        options.readUnobservedIntervals?.(),
       );
       return {
         status: "completed",
@@ -1209,6 +1276,7 @@ export function createReflexTools(
         };
       }
       const now = clock();
+      const unobserved = options.readUnobservedIntervals?.();
       const orders = await options.store.list(options.sessionKey);
       if (typeof args.orderId === "string") {
         const found = orders.find((entry) => entry.id === args.orderId);
@@ -1224,7 +1292,12 @@ export function createReflexTools(
           content: JSON.stringify({
             order: {
               ...found,
-              status: isStandingOrderActive(found, now) ? "active" : "expired",
+              status: isStandingOrderActive(found, now, unobserved)
+                ? "active"
+                : "expired",
+              remainingOnlineSeconds: Math.ceil(
+                standingOrderRemainingMs(found, now, unobserved) / 1_000,
+              ),
               skillLabel: standingOrderSkillLabel(found),
               remainingTriggers: Math.max(0, found.maxTriggers - found.triggerCount),
               preemptedCount: found.preemptedCount ?? 0,
@@ -1234,18 +1307,32 @@ export function createReflexTools(
       }
       const includeExpired = args.includeExpired === true;
       const activeOrders = orders.filter((entry) =>
-        isStandingOrderActive(entry, now),
+        isStandingOrderActive(entry, now, unobserved),
       );
-      const expiredOrders = rankExpiredOrders(orders, now);
+      const expiredOrders = rankExpiredOrders(orders, now, undefined, unobserved);
       return {
         status: "completed",
         content: JSON.stringify({
           activeCount: activeOrders.length,
           expiredCount: expiredOrders.length,
           orders: [
-            ...activeOrders.map((entry) => summarizeStandingOrder(entry, true)),
+            ...activeOrders.map((entry) =>
+              summarizeStandingOrder(
+                entry,
+                true,
+                Math.ceil(standingOrderRemainingMs(entry, now, unobserved) / 1_000),
+              ),
+            ),
             ...(includeExpired
-              ? expiredOrders.map((entry) => summarizeStandingOrder(entry, false))
+              ? expiredOrders.map((entry) =>
+                  summarizeStandingOrder(
+                    entry,
+                    false,
+                    Math.ceil(
+                      standingOrderRemainingMs(entry, now, unobserved) / 1_000,
+                    ),
+                  ),
+                )
               : []),
           ],
         }),
@@ -1297,6 +1384,8 @@ export interface ReflexEngineOptions {
   /** Factual notice for the Agent (the Driver decides when to think). */
   readonly onNotice: (notice: StandingOrderTriggerNotice) => void;
   readonly clock?: () => number;
+  /** Offline and paused intervals excluded from standing-order TTL calculations. */
+  readonly readUnobservedIntervals?: () => readonly OfflineTimeInterval[] | undefined;
   /** True while a standing-order execution is still running. */
   readonly isExecutionInFlight?: () => boolean;
   /**
@@ -1332,9 +1421,10 @@ export function createReflexEngine(
     order: StandingOrder,
     at: number,
   ): Promise<boolean> => {
+    const unobserved = options.readUnobservedIntervals?.();
     if (
       order.expiryNotifiedAt !== undefined ||
-      (at < order.expiresAt && order.triggerCount < order.maxTriggers)
+      isStandingOrderActive(order, at, unobserved)
     ) {
       return false;
     }
@@ -1342,6 +1432,7 @@ export function createReflexEngine(
       options.sessionKey,
       order.id,
       at,
+      unobserved,
     );
     if (expired === null) return false;
     options.onNotice({
@@ -1375,11 +1466,12 @@ export function createReflexEngine(
         seen.delete(seen.values().next().value as string);
       }
       const now = clock();
+      const unobserved = options.readUnobservedIntervals?.();
       const orders = await options.store.list(options.sessionKey);
       let hasActiveOrderForEventType = false;
       let notifiedExpiryForSignalType = false;
       for (const order of orders) {
-        if (now >= order.expiresAt || order.triggerCount >= order.maxTriggers) {
+        if (!isStandingOrderActive(order, now, unobserved)) {
           const notified = await notifyExpiry(order, now);
           if (notified && order.eventType === signal.type) {
             notifiedExpiryForSignalType = true;
@@ -1392,7 +1484,7 @@ export function createReflexEngine(
         if (
           suppressDispatch ||
           inFlight.has(order.id) ||
-          !matchesOrder(order, signal, now)
+          !matchesOrder(order, signal, now, unobserved)
         ) {
           continue;
         }

@@ -1624,9 +1624,24 @@ export interface GoalProgressSnapshot extends ProjectMilestoneFacts {
   readonly unvisitedHorizontalSectors?: number;
 }
 
+export interface MarkStagesClosedOptions {
+  readonly at?: number;
+  readonly offlineIntervals?: readonly OfflineTimeInterval[];
+  readonly pausedIntervals?: readonly OfflineTimeInterval[];
+}
+
 export interface GoalProgressTracker {
   observeWorld(observation: GoalProgressWorldObservation): void;
   recordRun(observation: GoalProgressRunObservation): void;
+  /**
+   * Synchronizes out-of-band stage closures (e.g. auto-archived suspended stages
+   * or persisted closed workspaces on startup) into the approach expenditure
+   * ledger. Returns the number of newly closed ledger entries.
+   */
+  markStagesClosed(
+    workspaceIds: readonly string[],
+    options?: MarkStagesClosedOptions,
+  ): number;
   recordAction(action: string): void;
   recordExecution(event: {
     readonly actions: readonly string[];
@@ -3899,6 +3914,36 @@ export function createGoalProgressTracker(
         lastFlushAt = flushOptions.now;
       }
       return true;
+    },
+
+    markStagesClosed(workspaceIds, closeOptions) {
+      if (!approach || workspaceIds.length === 0) return 0;
+      if (closeOptions?.offlineIntervals !== undefined) {
+        observedOffline = closeOptions.offlineIntervals;
+      }
+      if (closeOptions?.pausedIntervals !== undefined) {
+        observedPauses = closeOptions.pausedIntervals;
+      }
+      const gaps = unobservedIntervals(observedOffline, observedPauses);
+      let closedCount = 0;
+      for (const workspaceId of workspaceIds) {
+        const stage = approach.stages.get(workspaceId);
+        if (!stage || stage.closed) continue;
+        if (approachVisit?.stage === stage) {
+          Object.assign(
+            stage,
+            visitDurations(approachVisit, closeOptions?.at, gaps),
+          );
+          approachVisit = undefined;
+        }
+        stage.closed = true;
+        stageStateDirty = true;
+        closedCount += 1;
+      }
+      if (closedCount > 0 && closeOptions?.at !== undefined) {
+        evaluateMacroRetrospective(closeOptions.at);
+      }
+      return closedCount;
     },
 
     reset() {
