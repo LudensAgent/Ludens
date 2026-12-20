@@ -1556,7 +1556,10 @@ export function SessionPage({
           error={workspaceRes.error}
           brief={detail.data?.spec?.brief}
           driver={detail.data?.driver ?? null}
-          reflexEnabled={detail.data?.spec?.driver.reflexEnabled !== false}
+          reflexEnabled={
+            (detail.data?.effectiveDriver?.reflexEnabled ??
+              detail.data?.spec?.driver.reflexEnabled) !== false
+          }
           counters={detail.data?.counters}
           heartbeats={live.heartbeats}
           reflexes={reflexes}

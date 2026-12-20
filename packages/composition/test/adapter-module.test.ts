@@ -719,6 +719,20 @@ const cases: readonly Case[] = [
     },
   },
   {
+    name: "rejects a non-function bindRetrospectiveHook",
+    code: "invalid_host",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        host: {
+          ...input.host,
+          bindRetrospectiveHook: "not-a-function",
+        } as unknown as GameAdapterHost,
+      };
+    },
+  },
+  {
     name: "rejects a missing lease",
     code: "invalid_input",
     build: () => {
@@ -823,6 +837,7 @@ const cases: readonly Case[] = [
             readWindow: async () => ({}) as never,
             validateRefs: async () => ({}) as never,
           },
+          bindRetrospectiveHook: () => () => undefined,
         },
       };
     },

@@ -10980,9 +10980,21 @@ describe("Unified non-urgent completion escalation", () => {
       items: { "adapter.deficit": true },
     });
 
-    // Starting binds the adapter retrospective hook; proposals flow through peek/consume/restore.
+    // Starting binds the adapter retrospective hook; proposals flow through peek/consume/restore,
+    // notify subscribeRetrospectiveTriggers, and persist immediately to visited-sectors.json.
     await fx.service.start(key);
     assert.ok(boundHandle, "bindRetrospectiveHook must be called on start");
+    assert.equal(
+      typeof fx.service.subscribeRetrospectiveTriggers?.("missing", () => {}),
+      "function"
+    );
+    const notifiedKeys: string[] = [];
+    const unsubscribeRetro = fx.service.subscribeRetrospectiveTriggers?.(
+      key,
+      (notified) => {
+        notifiedKeys.push(notified);
+      }
+    );
     assert.equal(
       boundHandle.trigger({
         itemId: "adapter.deficit",
@@ -10991,6 +11003,27 @@ describe("Unified non-urgent completion escalation", () => {
       }),
       true
     );
+    assert.deepEqual(notifiedKeys, [key]);
+    unsubscribeRetro?.();
+    const visitedPath = join(fx.dataDir, "sessions", key, "visited-sectors.json");
+    const persistDeadline = Date.now() + 2_000;
+    let persistedRetro: { pendingProposals?: ReadonlyArray<{ itemId?: string; reason?: string }> } | undefined;
+    while (Date.now() < persistDeadline) {
+      try {
+        const raw = JSON.parse(await readFile(visitedPath, "utf8")) as {
+          retrospectiveState?: { pendingProposals?: ReadonlyArray<{ itemId?: string; reason?: string }> };
+        };
+        if ((raw.retrospectiveState?.pendingProposals?.length ?? 0) > 0) {
+          persistedRetro = raw.retrospectiveState;
+          break;
+        }
+      } catch {
+        // File write still in progress.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(persistedRetro?.pendingProposals?.[0]?.itemId, "adapter.deficit");
+    assert.equal(persistedRetro?.pendingProposals?.[0]?.reason, "deficit");
     const peeked = fx.service.peekMacroRetrospective?.(key);
     assert.deepEqual(peeked?.triggerReasons, ["deficit"]);
     assert.equal(peeked?.preferredMode, "deliberate");

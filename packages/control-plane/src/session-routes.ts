@@ -493,6 +493,8 @@ export function createSessionRoutes(
         const sessionKey = context.params["sessionKey"]!;
         const state = await requireSession(sessionKey);
         const spec = await service.spec(sessionKey);
+        const effectiveDriver =
+          (await service.effectiveDriver?.(sessionKey)) ?? null;
         const port = await service.driverPort(sessionKey);
         const runtimeStatus =
           port === null
@@ -543,6 +545,7 @@ export function createSessionRoutes(
           body: {
             state: publicState(state),
             spec,
+            ...(effectiveDriver === null ? {} : { effectiveDriver }),
             driver:
               driverStatus === null
                 ? null

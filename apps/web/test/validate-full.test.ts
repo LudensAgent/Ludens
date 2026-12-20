@@ -971,5 +971,50 @@ describe("validator full paths", () => {
         limits: null,
       })
     ).not.toThrow();
+
+    const baseDetail = {
+      state: {
+        sessionKey: "s",
+        phase: "created",
+        profileId: "p",
+        profileRevision: 1,
+        packageId: "pkg",
+        worldKey: "w",
+        memoryPartition: { kind: "world", profileId: "p", worldKey: "w" },
+        world: { worldKey: "w", worldId: "w", generation: "g" },
+        createdAt: 1,
+        updatedAt: 1,
+        pausedIntervals: [],
+        offlineIntervals: [],
+        briefDelivered: false,
+      },
+      spec: null,
+      driver: null,
+      mode: null,
+      counters: { runsThisWindow: 0, activeRun: null, openExecutions: 0 },
+      limits: null,
+    };
+    const parsedWithEffective = parseSessionDetail({
+      ...baseDetail,
+      effectiveDriver: {
+        idleHeartbeatSeconds: 10,
+        reflexEnabled: false,
+        sequenceDefaultOnError: "continue",
+      },
+    });
+    expect(parsedWithEffective.effectiveDriver).toEqual({
+      idleHeartbeatSeconds: 10,
+      reflexEnabled: false,
+      sequenceDefaultOnError: "continue",
+    });
+    expect(
+      parseSessionDetail({ ...baseDetail, effectiveDriver: null }).effectiveDriver
+    ).toBeNull();
+    expect(() =>
+      parseSessionDetail({
+        ...baseDetail,
+        effectiveDriver: { sequenceDefaultOnError: "invalid" },
+      })
+    ).toThrow();
   });
 });

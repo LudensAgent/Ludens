@@ -76,6 +76,7 @@ function build(options: {
   readonly transcript?: readonly unknown[];
   readonly mode?: string;
   readonly driverStatus?: Record<string, unknown> | null;
+  readonly effectiveDriver?: Record<string, unknown> | null;
   readonly workspaceValue?: unknown;
   readonly skillAuthorJobs?: readonly Record<string, unknown>[];
   readonly reflexDesignJobs?: readonly Record<string, unknown>[];
@@ -196,6 +197,13 @@ function build(options: {
             revision: options.specRevision ?? 1,
           };
     },
+    ...(options.effectiveDriver === undefined
+      ? {}
+      : {
+          async effectiveDriver() {
+            return options.effectiveDriver ?? null;
+          },
+        }),
     async driverPort() {
       return port;
     },
@@ -758,6 +766,31 @@ describe("session route edge cases", () => {
     const body = result.body as Record<string, unknown>;
     assert.equal(body.limits, null);
     assert.equal(body.mode, null);
+    assert.equal("effectiveDriver" in body, false);
+  });
+
+  it("includes effectiveDriver on Session detail when available and omits it when null", async () => {
+    const expected = {
+      idleHeartbeatSeconds: 10,
+      reflexEnabled: false,
+      sequenceDefaultOnError: "continue",
+    };
+    const withEffective = build({ effectiveDriver: expected });
+    const routeWith = withEffective.handler("GET", "/api/v1/sessions/:sessionKey");
+    const resWith = await routeWith.handler(
+      context(routeWith.params, undefined, "GET")
+    );
+    assert.deepEqual(
+      (resWith.body as Record<string, unknown>).effectiveDriver,
+      expected
+    );
+
+    const withNull = build({ effectiveDriver: null });
+    const routeNull = withNull.handler("GET", "/api/v1/sessions/:sessionKey");
+    const resNull = await routeNull.handler(
+      context(routeNull.params, undefined, "GET")
+    );
+    assert.equal("effectiveDriver" in (resNull.body as Record<string, unknown>), false);
   });
 
   it("correlates transcript entries by turn id", async () => {

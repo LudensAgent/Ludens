@@ -831,6 +831,7 @@ export interface SessionStehTelemetryView {
 export interface SessionDetailView {
   readonly state: SessionStateView;
   readonly spec: SessionSpecView | null;
+  readonly effectiveDriver?: DriverConfigView | null;
   readonly driver: DriverStatusView | null;
   readonly mode: "fast" | "deliberate" | null;
   readonly counters: {

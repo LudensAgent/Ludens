@@ -566,6 +566,11 @@ export interface SessionService {
     sessionKey: string,
     listener: (sessionKey: string) => void
   ): () => void;
+  /** Notifies the Driver when an async adapter retrospective proposal is queued. */
+  subscribeRetrospectiveTriggers?(
+    sessionKey: string,
+    listener: (sessionKey: string) => void
+  ): () => void;
   /** Claims a peer-chat wakeup and provides a rollback if no Run starts. */
   consumePeerChatWakeup(sessionKey: string): {
     readonly eligible: boolean;
@@ -1032,6 +1037,7 @@ interface LiveSession {
   readonly pausedIntervals: { current: readonly OfflineTimeInterval[] };
   readonly goalProgress: GoalProgressTracker;
   readonly retrospective: RetrospectiveCoordinator;
+  readonly retrospectiveTriggerListeners: Set<(sessionKey: string) => void>;
   readonly unbindRetrospectiveHook?: () => void;
   readonly hazardTracker: SessionHazardTracker;
   readonly flushVisitedSectors: (options?: { readonly force?: boolean }) => Promise<void>;
@@ -2939,6 +2945,9 @@ export function createSessionService(
     let externalSignals: ExternalSignalSampler | undefined;
     let reflexDesignSubagent: ReflexDesignSubagentHandle | undefined;
     const peerChatTriggerListeners = new Set<(sessionKey: string) => void>();
+    const retrospectiveTriggerListeners = new Set<
+      (sessionKey: string) => void
+    >();
     const peerChat = createPeerChatCoordinator({
       sessionKey: record.sessionKey,
       clock,
@@ -3396,6 +3405,15 @@ export function createSessionService(
         },
         onDirty: () => {
           retrospectiveDirty = true;
+        },
+        onProposalEnqueued: (proposal) => {
+          if (proposal.checkpointScoped === true) {
+            return;
+          }
+          void flushVisitedSectors();
+          for (const listener of retrospectiveTriggerListeners) {
+            listener(record.sessionKey);
+          }
         },
       });
       let lastExecFrontier:
@@ -4831,6 +4849,7 @@ export function createSessionService(
         learning,
         goalProgress,
         retrospective,
+        retrospectiveTriggerListeners,
         ...(unbindRetrospectiveHook === undefined
           ? {}
           : { unbindRetrospectiveHook }),
@@ -4993,6 +5012,7 @@ export function createSessionService(
       } catch {
         // Ignore adapter hook unbind failures during close.
       }
+      session.retrospectiveTriggerListeners.clear();
       session.peerChat.close();
       await session.reflexDesignSubagent?.dispose().catch(() => undefined);
       await session.externalSignals?.close().catch(() => undefined);
@@ -6235,6 +6255,17 @@ export function createSessionService(
       session.peerChatTriggerListeners.add(listener);
       return () => {
         session.peerChatTriggerListeners.delete(listener);
+      };
+    },
+
+    subscribeRetrospectiveTriggers(sessionKey, listener) {
+      const session = live.get(sessionKey);
+      if (session === undefined) {
+        return () => undefined;
+      }
+      session.retrospectiveTriggerListeners.add(listener);
+      return () => {
+        session.retrospectiveTriggerListeners.delete(listener);
       };
     },
 

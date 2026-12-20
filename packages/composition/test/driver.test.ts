@@ -4968,4 +4968,194 @@ describe("Session Driver", () => {
       await driver.stop("s-custom-driver");
     }
   });
+
+  it("reschedules an idle/backed-off Driver immediately when subscribeRetrospectiveTriggers fires and unsubscribes on stop", async () => {
+    const scheduled: Array<{
+      readonly delayMs: number;
+      readonly fire: () => void;
+      cancelled: boolean;
+    }> = [];
+    const deliveredSignals: unknown[] = [];
+    let retroListener: ((sessionKey: string) => void) | undefined;
+    let unsubscribedCount = 0;
+    let now = 10_000;
+    let pendingRetro:
+      | {
+          readonly triggerReasons: readonly string[];
+          readonly triggerProposals: ReadonlyArray<{
+            readonly itemId: string;
+            readonly reason: string;
+            readonly proposedAt: number;
+          }>;
+          readonly preferredMode?: "retrospective" | "deliberate";
+        }
+      | undefined;
+
+    const service = {
+      async get(sessionKey: string) {
+        return { sessionKey, phase: "running", briefDelivered: true };
+      },
+      async spec() {
+        return {
+          limits: { maxRunsPerHour: 100, maxConsecutiveFailedRuns: 5 },
+          driver: {},
+        };
+      },
+      async effectiveDriver() {
+        return {
+          idleHeartbeatSeconds: 60,
+          maxIdleHeartbeatSeconds: 300,
+          activeWorkspaceFollowupSeconds: 0,
+          activeWorkspaceMaxIdleSeconds: 90,
+          maxScheduleWakeupSeconds: 120,
+          shortActionWaitMs: 6_000,
+          prePlanDelayMs: 0,
+          modeDefaults: {
+            scheduled: "deliberate" as const,
+            user_input: "deliberate" as const,
+            game_event: "fast" as const,
+            execution_completed: "fast" as const,
+            execution_failed: "deliberate" as const,
+          },
+          reflexEnabled: false,
+          reflexCooldownSeconds: 5,
+          skillDerivationEnabled: false,
+          idleWakeupEscalateConsecutive: 0,
+          idleWakeupEscalateWindowSeconds: 0,
+          emergencyFastRouting: false,
+          hazardQuietMs: 0,
+          hazardRecoveryFallbackMs: 0,
+          sequenceDefaultOnError: "continue" as const,
+        };
+      },
+      async driverPort() {
+        return {
+          sessionId: "ses-async-retro",
+          observer: { subscribe: () => () => undefined },
+          drainSignals: () => [],
+          hasOpenWorkspace: async () => true,
+          runtime: {
+            async getSessionStatus() {
+              return { activeRun: undefined, openExecutionIds: [] };
+            },
+            async getPendingEventCount() {
+              return 0;
+            },
+            async run(input: { signals?: readonly unknown[] }) {
+              deliveredSignals.push(...(input.signals ?? []));
+              return { runId: "run-async-retro", status: "completed", endReason: "final_response" };
+            },
+          },
+        };
+      },
+      async openingRunInput() {
+        return null;
+      },
+      async markOpeningDelivered() {},
+      async recordRunFinished() {},
+      subscribeReflexTriggers() {
+        return () => undefined;
+      },
+      subscribeRetrospectiveTriggers(
+        _sessionKey: string,
+        listener: (sessionKey: string) => void
+      ) {
+        retroListener = listener;
+        return () => {
+          unsubscribedCount += 1;
+          retroListener = undefined;
+        };
+      },
+      adapterHealth() {
+        return null;
+      },
+      peekMacroRetrospective() {
+        return pendingRetro;
+      },
+      consumeMacroRetrospective() {
+        if (!pendingRetro) return undefined;
+        const current = pendingRetro;
+        pendingRetro = undefined;
+        return {
+          ...current,
+          restore() {
+            pendingRetro = current;
+          },
+        };
+      },
+      async withMacroRetrospectiveGate<T>(_key: string, fn: () => Promise<T>) {
+        return fn();
+      },
+    };
+
+    const driver = createSessionDriver({
+      service: service as never,
+      wakeups: {
+        async read() {
+          return null;
+        },
+        async clear() {},
+        subscribe() {
+          return () => undefined;
+        },
+      } as never,
+      clock: () => now,
+      timer: {
+        schedule: (delayMs, callback) => {
+          const entry = { delayMs, fire: callback, cancelled: false };
+          scheduled.push(entry);
+          return () => {
+            entry.cancelled = true;
+          };
+        },
+      },
+    });
+    try {
+      await driver.start("s-async-retro");
+      assert.ok(retroListener, "Driver must subscribe to retrospective triggers on start");
+      // Idle heartbeat timer is initially set to 60s.
+      const initialTimer = scheduled.at(-1)!;
+      assert.equal(initialTimer.delayMs, 60_000);
+      assert.equal(initialTimer.cancelled, false);
+
+      // Enqueue an async adapter retrospective proposal while Driver is idle.
+      pendingRetro = {
+        triggerReasons: ["economic_deficit"],
+        triggerProposals: [
+          {
+            itemId: "adapter.economic_deficit",
+            reason: "economic_deficit",
+            proposedAt: now,
+          },
+        ],
+        preferredMode: "deliberate",
+      };
+      retroListener("s-async-retro");
+
+      // Wait for serialized reschedule on tickChain to complete.
+      const deadline = Date.now() + 2_000;
+      while (scheduled.length < 2 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.equal(initialTimer.cancelled, true, "long idle backoff timer must be cancelled");
+      const reviewTimer = scheduled.at(-1)!;
+      assert.equal(reviewTimer.delayMs, 3_000, "pending async proposal must reschedule to reviewDelayMs (3s)");
+
+      // Fire the rescheduled timer and confirm the retrospective runs.
+      now += 3_000;
+      reviewTimer.fire();
+      const runDeadline = Date.now() + 2_000;
+      while (deliveredSignals.length === 0 && Date.now() < runDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.equal(
+        deliveredSignals.some((s) => (s as { source?: string }).source === "macro_retrospective"),
+        true
+      );
+    } finally {
+      await driver.stop("s-async-retro");
+    }
+    assert.equal(unsubscribedCount, 1, "stop() must unsubscribe retrospective trigger listener");
+    assert.equal(retroListener, undefined);
+  });
 });

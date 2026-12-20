@@ -770,6 +770,15 @@ function checkHost(host: GameAdapterHost): AdapterModuleValidation | undefined {
       "host.readSpatialIdentity must be a function"
     );
   }
+  if (
+    host.bindRetrospectiveHook !== undefined &&
+    !isFunction(host.bindRetrospectiveHook)
+  ) {
+    return failure(
+      "invalid_host",
+      "host.bindRetrospectiveHook must be a function"
+    );
+  }
   return undefined;
 }
 

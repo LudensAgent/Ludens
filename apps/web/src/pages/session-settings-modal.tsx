@@ -48,6 +48,7 @@ export function SessionSettingsModal({
   const { api, developerMode = false } = useConsole();
   const toast = useToast();
   const spec = detail.spec;
+  const resolvedDriver = detail.effectiveDriver ?? spec?.driver;
   const [namespaces, setNamespaces] = useState(
     (spec?.grants.allowedNamespaces ?? []).join(", ")
   );
@@ -62,11 +63,17 @@ export function SessionSettingsModal({
     String(spec?.limits.maxConsecutiveFailedRuns ?? 5)
   );
   const [heartbeat, setHeartbeat] = useState(
-    String(spec?.driver.idleHeartbeatSeconds ?? 120)
+    String(
+      spec?.driver.idleHeartbeatSeconds ??
+        resolvedDriver?.idleHeartbeatSeconds ??
+        120
+    )
   );
+  const [heartbeatEdited, setHeartbeatEdited] = useState(false);
   const [reflexEnabled, setReflexEnabled] = useState(
-    spec?.driver.reflexEnabled ?? true
+    spec?.driver.reflexEnabled ?? resolvedDriver?.reflexEnabled ?? true
   );
+  const [reflexEdited, setReflexEdited] = useState(false);
   const [llmTrace, setLlmTrace] = useState(spec?.debug?.llmTrace ?? false);
   const [skillMetrics, setSkillMetrics] = useState(
     spec?.debug?.skillMetrics ?? false
@@ -256,8 +263,12 @@ export function SessionSettingsModal({
         },
         driver: {
           ...spec.driver,
-          idleHeartbeatSeconds: heartbeatParsed.value,
-          reflexEnabled,
+          ...(spec.driver.idleHeartbeatSeconds !== undefined || heartbeatEdited
+            ? { idleHeartbeatSeconds: heartbeatParsed.value }
+            : {}),
+          ...(spec.driver.reflexEnabled !== undefined || reflexEdited
+            ? { reflexEnabled }
+            : {}),
         },
         debug: { ...spec.debug, llmTrace, skillMetrics },
         ...(affectEnabled || existingAffect !== undefined
@@ -281,6 +292,8 @@ export function SessionSettingsModal({
     if (result !== undefined) {
       setConnection("");
       setConnectionEdited(false);
+      setHeartbeatEdited(false);
+      setReflexEdited(false);
       const feedback = tr(
         "Session 设置已更新；下次启动使用新设置。",
         "Session settings updated; changes take effect on next start."
@@ -336,14 +349,14 @@ export function SessionSettingsModal({
           <dt>{tr("空闲心跳", "Idle Heartbeat")}</dt>
           <dd className="mono">
             {tr(
-              `${spec.driver.idleHeartbeatSeconds ?? 0} 秒`,
-              `${spec.driver.idleHeartbeatSeconds ?? 0} s`
+              `${resolvedDriver?.idleHeartbeatSeconds ?? 0} 秒`,
+              `${resolvedDriver?.idleHeartbeatSeconds ?? 0} s`
             )}
           </dd>
           <dt>{tr("常备响应（reflex）", "Reflex Mode")}</dt>
           <dd>
-            <Badge tone={spec.driver.reflexEnabled !== false ? "info" : "neutral"}>
-              {spec.driver.reflexEnabled !== false ? tr("已启用", "Enabled") : tr("关闭", "Off")}
+            <Badge tone={resolvedDriver?.reflexEnabled !== false ? "info" : "neutral"}>
+              {resolvedDriver?.reflexEnabled !== false ? tr("已启用", "Enabled") : tr("关闭", "Off")}
             </Badge>
           </dd>
           <dt>{tr("LLM 调试追踪", "LLM Trace")}</dt>
@@ -456,7 +469,10 @@ export function SessionSettingsModal({
                 min={0}
                 step={1}
                 value={heartbeat}
-                onChange={(event) => setHeartbeat(event.currentTarget.value)}
+                onChange={(event) => {
+                  setHeartbeat(event.currentTarget.value);
+                  setHeartbeatEdited(true);
+                }}
               />
             </label>
             <label className="field">
@@ -513,7 +529,10 @@ export function SessionSettingsModal({
               <input
                 type="checkbox"
                 checked={reflexEnabled}
-                onChange={(event) => setReflexEnabled(event.currentTarget.checked)}
+                onChange={(event) => {
+                  setReflexEnabled(event.currentTarget.checked);
+                  setReflexEdited(true);
+                }}
               />
               {tr("启用常备响应（reflex）", "Enable reflex mode")}
             </label>

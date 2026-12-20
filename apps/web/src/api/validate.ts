@@ -1781,6 +1781,17 @@ export function parseSessionDetail(value: unknown): SessionDetailView {
       entry["spec"] === null
         ? null
         : parseSessionSpec(entry["spec"], "session.spec"),
+    ...(entry["effectiveDriver"] === undefined
+      ? {}
+      : {
+          effectiveDriver:
+            entry["effectiveDriver"] === null
+              ? null
+              : parseDriverConfig(
+                  entry["effectiveDriver"],
+                  "session.effectiveDriver"
+                ),
+        }),
     driver:
       entry["driver"] === null
         ? null

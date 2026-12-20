@@ -1610,6 +1610,103 @@ describe("session observatory", () => {
       session: { affect: { enabled: true } },
     });
   });
+
+  it("renders effectiveDriver defaults for sparse spec.driver and preserves sparse driver overrides on unrelated saves", async () => {
+    const savedBodies: Array<{ session?: { driver?: Record<string, unknown>; affect?: { enabled: boolean } } }> = [];
+    let phase: "running" | "stopped" = "running";
+    const sparseDetail = () => ({
+      ...sessionDetailSample,
+      state: { ...sessionStateSample, phase },
+      spec: { ...sessionDetailSample.spec, driver: {} },
+      effectiveDriver: {
+        idleHeartbeatSeconds: 10,
+        reflexEnabled: false,
+      },
+    });
+    const { services } = createServices({
+      onCall: (path, method, init) => {
+        if (method === "PUT" && path.endsWith("/sessions/alpha")) {
+          savedBodies.push(
+            typeof init?.body === "string"
+              ? (JSON.parse(init.body) as { session?: { driver?: Record<string, unknown>; affect?: { enabled: boolean } } })
+              : {}
+          );
+        }
+      },
+      respond: (path, method) => {
+        if (path.endsWith("/sessions/alpha") && method === "GET") {
+          return sparseDetail();
+        }
+        return sampleBodyFor(path, method);
+      },
+    });
+
+    // 1. Workspace tab reflects effectiveDriver.reflexEnabled === false.
+    await render(<SessionPage sessionKey="alpha" tab="workspace" />, services);
+    const reflexSection = container.querySelector(
+      'section[aria-label="常备响应（Reflex）"]'
+    )!;
+    expect(reflexSection.textContent).toContain("常备响应已关闭");
+
+    // 2. Read-only settings modal (while running) renders effectiveDriver values (10 秒 / 关闭).
+    const openReadOnlyBtn = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "查看配置"
+    )!;
+    act(() => openReadOnlyBtn.click());
+    await flush();
+    const readOnlyModal = container.querySelector("dialog")!;
+    expect(readOnlyModal.textContent).toContain("10 秒");
+    expect(readOnlyModal.textContent).toContain("关闭");
+
+    // 3. Editable modal (while stopped) prefills effectiveDriver values, yet keeps driver: {} sparse on unrelated save.
+    phase = "stopped";
+    await render(<SessionPage key="stopped" sessionKey="alpha" />, services);
+    const openEditBtn = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "Session 设置"
+    )!;
+    act(() => openEditBtn.click());
+    await flush();
+
+    const modal = container.querySelector("dialog")!;
+    const numberInputs = Array.from(
+      modal.querySelectorAll<HTMLInputElement>('input[type="number"]')
+    );
+    const heartbeatInput = numberInputs.find((input) => input.min === "0")!;
+    const reflexCheckbox = Array.from(
+      modal.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')
+    ).find((input) => input.closest("label")?.textContent?.includes("常备响应"))!;
+    expect(heartbeatInput.value).toBe("10");
+    expect(reflexCheckbox.checked).toBe(false);
+
+    // Toggle only affectEnabled and submit — spec.driver must remain {} (no adapter defaults baked in!).
+    const affectCheckbox = modal.querySelector<HTMLInputElement>(
+      'input[name="affectEnabled"]'
+    )!;
+    act(() => affectCheckbox.click());
+    await flush();
+    const form = modal.querySelector<HTMLFormElement>("#session-settings-form")!;
+    act(() => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(savedBodies).toHaveLength(1);
+    expect(savedBodies[0]?.session?.driver).toEqual({});
+    expect(savedBodies[0]?.session?.affect).toEqual({ enabled: true });
+
+    // 4. Explicitly editing heartbeat and reflex writes those overrides to session.driver.
+    act(() => setValue(heartbeatInput, "25"));
+    act(() => reflexCheckbox.click());
+    await flush();
+    act(() => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(savedBodies).toHaveLength(2);
+    expect(savedBodies[1]?.session?.driver).toEqual({
+      idleHeartbeatSeconds: 25,
+      reflexEnabled: true,
+    });
+  });
 });
 
 const catalogEntry = {

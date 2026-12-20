@@ -428,6 +428,8 @@ export interface CreateRetrospectiveCoordinatorOptions {
   readonly initialState?: PersistedRetrospectiveCoordinatorState;
   readonly ledgerSource?: RetrospectiveLedgerSource;
   readonly onDirty?: () => void;
+  /** Optional listener invoked whenever a new adapter proposal is accepted into the pending queue. */
+  readonly onProposalEnqueued?: (proposal: PersistedRetrospectiveProposal) => void;
 }
 
 export interface RetrospectiveCoordinator {
@@ -650,6 +652,7 @@ export function createRetrospectiveCoordinator(
       -MAX_PENDING_PROPOSALS
     );
     options.onDirty?.();
+    options.onProposalEnqueued?.(entry);
     return true;
   };
 
@@ -843,7 +846,8 @@ export function createRetrospectiveCoordinator(
           const merged = [...previousPending];
           for (const newer of pendingProposals) {
             const existingIndex = merged.findIndex(
-              (item) => item.itemId === newer.itemId
+              (item) =>
+                item.itemId === newer.itemId && item.phase === newer.phase
             );
             if (existingIndex >= 0) {
               merged[existingIndex] = newer;

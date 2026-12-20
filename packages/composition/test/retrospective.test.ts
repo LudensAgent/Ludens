@@ -767,4 +767,131 @@ describe("RetrospectiveCoordinator", () => {
     assert.equal(state.restoreCount, 1);
     assert.deepEqual(mergedCoord.peek(20_000)?.triggerReasons, ["repeated_setbacks", "deficit"]);
   });
+
+  it("merges restored proposals by (itemId, phase) and notifies onProposalEnqueued only for newly enqueued entries", () => {
+    const enqueuedEvents: Array<{ readonly itemId: string; readonly phase?: string; readonly reason: string; readonly checkpointScoped?: boolean }> = [];
+    const coord = createRetrospectiveCoordinator({
+      adapterItems: [
+        { ...CUSTOM_ITEM, defaultCooldownMs: 0 },
+        { ...CHECKPOINT_ITEM, defaultCooldownMs: 0 },
+      ],
+      evaluateCheckpoint: (ctx) => [
+        {
+          itemId: CHECKPOINT_ITEM.id,
+          reason: "high_rework_ratio",
+          phase: "stage-1",
+          facts: { at: ctx.at },
+        },
+      ],
+      clock: () => 20_000,
+      onProposalEnqueued: (proposal) => {
+        enqueuedEvents.push({
+          itemId: proposal.itemId,
+          phase: proposal.phase,
+          reason: proposal.reason,
+          checkpointScoped: proposal.checkpointScoped,
+        });
+      },
+    });
+
+    // 1. Multi-phase restore preserves distinct phases on the same itemId while deduplicating matching (itemId, phase).
+    assert.equal(
+      coord.handle().trigger({
+        itemId: CUSTOM_ITEM.id,
+        phase: "phase-A",
+        reason: "deficit_a_old",
+      }),
+      true
+    );
+    // Duplicate (itemId, phase) is rejected and does NOT fire onProposalEnqueued again.
+    assert.equal(
+      coord.handle().trigger({
+        itemId: CUSTOM_ITEM.id,
+        phase: "phase-A",
+        reason: "deficit_a_dup",
+      }),
+      false
+    );
+    assert.equal(enqueuedEvents.length, 1);
+
+    const consumed = coord.consume(20_000)!;
+    // While consumed, same (itemId, phase-A) is phase-deduped, while a distinct phase-B is accepted.
+    assert.equal(
+      coord.handle().trigger({
+        itemId: CUSTOM_ITEM.id,
+        phase: "phase-A",
+        reason: "deficit_a_deduped",
+      }),
+      false
+    );
+    assert.equal(
+      coord.handle().trigger({
+        itemId: CUSTOM_ITEM.id,
+        phase: "phase-B",
+        reason: "deficit_b",
+      }),
+      true
+    );
+    assert.equal(enqueuedEvents.length, 2);
+
+    consumed.restore();
+    assert.deepEqual(
+      (coord.peek(20_000)?.triggerProposals ?? []).map((p) => [p.itemId, p.phase, p.reason]),
+      [
+        [CUSTOM_ITEM.id, "phase-A", "deficit_a_old"],
+        [CUSTOM_ITEM.id, "phase-B", "deficit_b"],
+      ],
+      "restore must keep both restored phase-A and newly enqueued phase-B on the same itemId"
+    );
+
+    // When a matching (itemId, undefined) replacement arrives while consumed, restore keeps the newer entry without duplicating.
+    coord.handle().clear(CUSTOM_ITEM.id);
+    assert.equal(
+      coord.handle().trigger({
+        itemId: CUSTOM_ITEM.id,
+        reason: "unphased_old",
+      }),
+      true
+    );
+    const consumedUnphased = coord.consume(20_000)!;
+    assert.equal(
+      coord.handle().trigger({
+        itemId: CUSTOM_ITEM.id,
+        reason: "unphased_new",
+      }),
+      true
+    );
+    consumedUnphased.restore();
+    assert.deepEqual(
+      (coord.peek(20_000)?.triggerProposals ?? []).map((p) => [p.phase, p.reason]),
+      [[undefined, "unphased_new"]]
+    );
+    coord.handle().clear(CUSTOM_ITEM.id);
+
+    // 2. Checkpoint evaluation fires onProposalEnqueued on first enqueue, NOT on in-place refresh.
+    const { source } = makeLedgerSource();
+    const beforeCpCount = enqueuedEvents.length;
+    assert.equal(
+      coord.evaluateCheckpoint({
+        at: 21_000,
+        stageCountGate: true,
+        durationGate: false,
+        approachLedger: source.readApproachLedger!(21_000)!,
+      }),
+      1
+    );
+    assert.equal(enqueuedEvents.length, beforeCpCount + 1);
+    assert.equal(enqueuedEvents.at(-1)?.checkpointScoped, true);
+    // Second checkpoint refreshes facts in-place without re-firing onProposalEnqueued.
+    assert.equal(
+      coord.evaluateCheckpoint({
+        at: 22_000,
+        stageCountGate: true,
+        durationGate: false,
+        approachLedger: source.readApproachLedger!(22_000)!,
+      }),
+      0
+    );
+    assert.equal(enqueuedEvents.length, beforeCpCount + 1);
+  });
 });

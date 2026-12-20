@@ -66,6 +66,7 @@ export type DriverServicePort = Pick<
       | "isRetrospectiveSafeToRun"
       | "retrospectiveContext"
       | "subscribePeerChatTriggers"
+      | "subscribeRetrospectiveTriggers"
       | "consumePeerChatWakeup"
     >
   > & {
@@ -135,6 +136,7 @@ interface DriverSession {
   unsubscribeReflex?: () => void;
   unsubscribeContinuation?: () => void;
   unsubscribePeerChat?: () => void;
+  unsubscribeRetrospective?: () => void;
   unsubscribeRetroDeferral?: () => void;
   /** True while one evaluation is in flight. */
   evaluating: boolean;
@@ -1351,6 +1353,9 @@ export function createSessionDriver(
       return;
     }
     const record = await options.service.get(sessionKey);
+    if (!state.active) {
+      return;
+    }
     if (record === null || record.phase !== "running") {
       state.cancelTimer = timer.schedule(5_000, () => {
         void tick(sessionKey).catch((error: unknown) => {
@@ -1449,6 +1454,9 @@ export function createSessionDriver(
         }
       }
     }
+    if (!state.active) {
+      return;
+    }
     next = Math.min(next, prePlanAt);
     const delay =
       next === Number.POSITIVE_INFINITY
@@ -1474,6 +1482,17 @@ export function createSessionDriver(
     const next = (state.tickChain ?? Promise.resolve()).then(() =>
       runTick(sessionKey)
     );
+    state.tickChain = next.catch(() => undefined);
+    return next;
+  };
+
+  const reschedule = (sessionKey: string): Promise<void> => {
+    const state = stateFor(sessionKey);
+    const next = (state.tickChain ?? Promise.resolve()).then(async () => {
+      if (state.active && state.running === undefined && !state.evaluating) {
+        await scheduleNext(sessionKey);
+      }
+    });
     state.tickChain = next.catch(() => undefined);
     return next;
   };
@@ -1661,6 +1680,20 @@ export function createSessionDriver(
             });
           }
         });
+      state.unsubscribeRetrospective?.();
+      state.unsubscribeRetrospective =
+        options.service.subscribeRetrospectiveTriggers?.(sessionKey, () => {
+          if (
+            state.active &&
+            state.running === undefined &&
+            !state.evaluating
+          ) {
+            void reschedule(sessionKey).catch((error: unknown) => {
+              state.lastError =
+                error instanceof Error ? error.message : String(error);
+            });
+          }
+        });
       state.unsubscribeRetroDeferral?.();
       state.unsubscribeRetroDeferral =
         options.service.registerMacroRetrospectiveDeferral?.(
@@ -1810,6 +1843,8 @@ export function createSessionDriver(
       state.unsubscribeContinuation = undefined;
       state.unsubscribePeerChat?.();
       state.unsubscribePeerChat = undefined;
+      state.unsubscribeRetrospective?.();
+      state.unsubscribeRetrospective = undefined;
       state.unsubscribeRetroDeferral?.();
       state.unsubscribeRetroDeferral = undefined;
       if (state.running === undefined) {
