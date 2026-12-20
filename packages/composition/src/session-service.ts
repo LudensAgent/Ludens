@@ -40,6 +40,7 @@ import {
 } from "./world-ledger-worker.ts";
 
 import {
+  resolveAdapterBlueprintSupport,
   resolveAdapterSpatialOptions,
   type AdapterEnvironmentFacts,
   type AdapterHealth,
@@ -163,8 +164,7 @@ import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import type { RegistryContext } from "@ludensagent/capabilities/registry";
 import {
   createToolAccessPolicy,
-  DEFAULT_ALLOWED_TOOLS,
-  SKILL_DERIVATION_TOOL_NAMES,
+  resolveDefaultAllowedTools,
 } from "@ludensagent/composition/access-policy";
 import {
   createGoalProgressTracker,
@@ -3091,6 +3091,7 @@ export function createSessionService(
         };
       const reflexEnabled = effectiveDriver.reflexEnabled;
       const skillDerivationEnabled = effectiveDriver.skillDerivationEnabled;
+      const blueprintsEnabled = resolveAdapterBlueprintSupport(moduleEntry.module);
       const reflexStore = reflexEnabled
         ? createReflexStore({
             dataDir: options.dataDir,
@@ -3911,11 +3912,10 @@ export function createSessionService(
             .filter((signal): signal is ContextSignal => signal !== undefined),
         accessPolicy: createToolAccessPolicy({
           allowedTools: [
-            ...(skillDerivationEnabled
-              ? DEFAULT_ALLOWED_TOOLS
-              : DEFAULT_ALLOWED_TOOLS.filter(
-                  (toolName) => !SKILL_DERIVATION_TOOL_NAMES.has(toolName)
-                )),
+            ...resolveDefaultAllowedTools({
+              skillDerivationEnabled,
+              blueprintsEnabled,
+            }),
             ...(reflexEnabled ? Object.values(REFLEX_TOOL_NAMES) : []),
           ],
           isMacroRetrospectiveActive: isMacroRetrospectiveRunActive,
@@ -4019,7 +4019,7 @@ export function createSessionService(
           },
         },
         model,
-        blueprintModel: tracedBaseModel,
+        ...(blueprintsEnabled ? { blueprintModel: tracedBaseModel } : {}),
         skillDerivationEnabled,
         ...(skillDerivationEnabled
           ? {
@@ -4064,6 +4064,7 @@ export function createSessionService(
             ...(spec.actionThought && { actionThought: spec.actionThought }),
             ...(affectEnabled && { affect: spec.affect }),
             skillDerivationEnabled,
+            blueprintsEnabled,
           }
         ),
         profiles,

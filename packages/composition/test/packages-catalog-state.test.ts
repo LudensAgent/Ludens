@@ -814,5 +814,21 @@ describe("adapter catalog", () => {
     assert.equal(available.state, "available");
     assert.equal(available.allowlist, null);
     assert.equal(available.upgradeAvailable, false);
+    assert.equal(available.supportsBlueprints, false);
+
+    const bpCatalog = await createAdapterCatalog([
+      {
+        ...REFERENCE,
+        blueprintDesign: {
+          domainId: "gridworld.bp",
+          representation: "voxel-3d",
+          designPrompt: "Factual rules.",
+        },
+      },
+    ]);
+    assert.equal(
+      toCatalogEntry(bpCatalog.list()[0]!, undefined).supportsBlueprints,
+      true
+    );
   });
 });

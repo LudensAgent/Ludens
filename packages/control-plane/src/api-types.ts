@@ -148,6 +148,7 @@ export interface CatalogEntryView {
   readonly state: PackageStateView;
   readonly allowlist: PackageAllowlistEntryView | null;
   readonly upgradeAvailable: boolean;
+  readonly supportsBlueprints?: boolean;
 }
 
 export interface PluginUpdateInfoView {
@@ -488,6 +489,8 @@ export interface SessionStateView {
   readonly briefDelivered: boolean;
   readonly lastRunEndedAt?: number;
   readonly lastError?: string;
+  /** True when the Session's adapter opts into spatial blueprints. */
+  readonly supportsBlueprints?: boolean;
 }
 
 export interface SessionBriefView {

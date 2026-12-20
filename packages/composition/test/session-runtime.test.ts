@@ -91,6 +91,17 @@ const IDENTITIES = new Map<string, BaseImplementationIdentity>(
 
 const BINDING = { portId: "gridworld-port", scopeId: "world-1" };
 const WORLD = { worldKey: "world-1", worldId: "world-1", generation: "gen-1" };
+const TEST_BLUEPRINT_DESIGN = {
+  domainId: "gridworld.blueprint",
+  representation: "voxel-3d",
+  designPrompt: "Factual gridworld construction rules.",
+} as const;
+const withBlueprintModule = (
+  module: CreateSessionRuntimeInput["module"]
+): CreateSessionRuntimeInput["module"] => ({
+  ...module,
+  blueprintDesign: TEST_BLUEPRINT_DESIGN,
+});
 
 it("reports bounded dwell with local friction evidence from the trailing execution cluster", () => {
   const probe = { skillId: "world.inspect_box", readOnly: true, status: "completed" } as const;
@@ -154,6 +165,16 @@ it("reports bounded dwell with local friction evidence from the trailing executi
     [craft, ...probes, probe].forEach(action => tracker.record({ ...action, at: now, position: { x: 0, y: 0, z: 0 } }));
     assert.equal(tracker.evaluate(now) !== undefined, expected, String(windowSize));
   }
+  const nonBlueprintTracker = createSpatialDwellTracker(12, { blueprintsEnabled: false });
+  [...probes, place].forEach((action, index) => nonBlueprintTracker.record({
+    ...action, at: now - 5 + index + 1, spaceId: "upper", position: { x: 95, y: 68, z: -268 },
+    insideActiveBlueprint: true,
+  }));
+  const nonBpResult = nonBlueprintTracker.evaluate(now, [anchor]);
+  assert.ok(nonBpResult !== undefined, "blueprintsEnabled=false still tracks dwell without blueprint exclusion");
+  assert.doesNotMatch(nonBpResult.signal.summary, /blueprint__design|siteBounds|Single-column vertical stacking/);
+  assert.match(nonBpResult.signal.summary, /Optional if local terrain\/access is the bottleneck: setDetour, context__agenda, or another route\/method\.$/);
+  assert.doesNotMatch(nonBpResult.localAccessFrictionFact, /siteBounds/);
 });
 
 function environment(
@@ -387,7 +408,7 @@ describe("local access friction in model requests", () => {
         let createStageWithAnchor = workspaceStore === undefined;
         let context = "";
         const handle = await createSessionRuntime({
-          ...input, host, leaseManager: createLeaseManager(host), clock: () => now, lease: { ttlMs: 600_000 },
+          ...input, module: withBlueprintModule(input.module), host, leaseManager: createLeaseManager(host), clock: () => now, lease: { ttlMs: 600_000 },
           stores: {
             ...input.stores,
             l4: {
@@ -540,6 +561,7 @@ function panelDesignSession(input: CreateSessionRuntimeInput) {
   const fast = input.profiles.fast;
   return {
     ...input,
+    module: withBlueprintModule(input.module),
     profiles: {
       ...input.profiles,
       fast: { ...fast, context: { ...fast.context, budget: { ...fast.context.budget, maxInputTokens: 40_000 } } },
@@ -2457,6 +2479,7 @@ describe("createSessionRuntime", () => {
       };
       const handle = await createSessionRuntime({
         ...input,
+        module: withBlueprintModule(input.module),
         clock: () => now,
         profiles: {
           ...input.profiles,
@@ -2591,6 +2614,7 @@ describe("createSessionRuntime", () => {
       let planOperation: "complete" | "apron_batch" | undefined;
       const handle = await createSessionRuntime({
         ...input,
+        module: withBlueprintModule(input.module),
         host,
         leaseManager: createLeaseManager(host),
         clock: () => now,
@@ -2810,6 +2834,7 @@ describe("createSessionRuntime", () => {
       let blueprintGuide = "";
       const handle = await createSessionRuntime({
         ...input,
+        module: withBlueprintModule(input.module),
         stores: { ...input.stores, l4 },
         host,
         leaseManager: createLeaseManager(host),
@@ -3419,7 +3444,7 @@ describe("createSessionRuntime", () => {
       );
       let context = "";
       const handle = await createSessionRuntime({
-        ...input, host, leaseManager: createLeaseManager(host), clock: () => now, lease: { ttlMs: 600_000 },
+        ...input, module: withBlueprintModule(input.module), host, leaseManager: createLeaseManager(host), clock: () => now, lease: { ttlMs: 600_000 },
         profiles: {
           ...input.profiles,
           fast: { ...input.profiles.fast, context: { ...input.profiles.fast.context, budget: { ...input.profiles.fast.context.budget, maxInputTokens: 64_000 } } },
@@ -3901,6 +3926,7 @@ describe("createSessionRuntime", () => {
       };
       const handle = await createSessionRuntime({
         ...input,
+        module: withBlueprintModule(input.module),
         profiles: buildReasoningProfiles({
           provider: "fake",
           models: { fast: "fast-model", deliberate: "deliberate-model" },
@@ -7517,6 +7543,7 @@ describe("createSessionRuntime", () => {
       let lastPrompt = "";
       const handle = await createSessionRuntime({
         ...input,
+        module: withBlueprintModule(input.module),
         clock: () => now,
         lease: { ttlMs: 10 * 3_600_000 },
         contextState: { enabled: true, workspace: { store: workspaceStore } },
@@ -8003,6 +8030,7 @@ describe("createSessionRuntime", () => {
       const agenda = createAgendaStore({ clock: () => now });
       const handle = await createSessionRuntime({
         ...input,
+        module: withBlueprintModule(input.module),
         host,
         leaseManager: createLeaseManager(host),
         clock: () => now,
@@ -8352,6 +8380,57 @@ describe("createSessionRuntime", () => {
         } finally {
           stopWakeupSub();
         }
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
+  it("omits spatial blueprint tools, packages, guides, progress state, and storage when the adapter omits blueprintDesign", async () => {
+    await withRuntime(async (input) => {
+      let seenTools: string[] = [];
+      let allText = "";
+      let regionReads = 0;
+      input.host.observeSpatialRegion = async () => {
+        regionReads += 1;
+        return [];
+      };
+      const handle = await createSessionRuntime({
+        ...input,
+        prompts: createCompositionPrompts("Archon", { blueprintsEnabled: false }),
+        profiles: {
+          ...input.profiles,
+          fast: {
+            ...input.profiles.fast,
+            context: {
+              ...input.profiles.fast.context,
+              budget: { ...input.profiles.fast.context.budget, maxInputTokens: 40_000 },
+            },
+          },
+        },
+        model: {
+          id: "non-blueprint-model",
+          async generate(request) {
+            seenTools = (request.tools ?? []).map((tool) => tool.name);
+            allText = request.messages.map((message) => message.content ?? "").join("\n");
+            return {
+              finishReason: "stop",
+              content: "Surveyed empire status.",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+      });
+      try {
+        assert.equal(handle.readBlueprintProgressState, undefined);
+        const result = await handle.runtime.run({
+          trigger: { type: "user_input", content: "Check empire overview." },
+        });
+        assert.equal(result.status, "completed");
+        assert.equal(seenTools.includes("blueprint__design"), false);
+        assert.equal(seenTools.includes("blueprint__plan"), false);
+        assert.doesNotMatch(allText, /spatial-blueprint|blueprint__design|blueprint__plan/);
+        assert.equal(regionReads, 0, "non-blueprint adapter must never trigger blueprint patrol reads");
       } finally {
         await handle.close();
       }

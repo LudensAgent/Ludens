@@ -23,6 +23,7 @@ export interface CompositionPromptOptions {
   readonly affect?: SessionAffectConfig;
   readonly actionThought?: SessionActionThoughtConfig;
   readonly skillDerivationEnabled?: boolean;
+  readonly blueprintsEnabled?: boolean;
 }
 
 export const STAGE_LEDGER_GUIDE = "On horizon:'stage', optional goalKind (exploration, gathering, construction, production, combat, or general; mutually exclusive — pick one primary activity per stage: use exploration for discovering unknown landmarks, structures, routes, or unvisited regions, and use gathering with needs when prospecting for or harvesting raw materials, even at new sites) selects the relevant ledger in <runtime_context>.";
@@ -59,6 +60,17 @@ export const DEFAULT_RETROSPECTIVE_THINKING_GUIDANCE = [
   "ABORT RULE: Stop thinking immediately after Emit (<=160 words) and call tools.",
 ].join("\n");
 
+const SKILL_DERIVATION_PROMPT_LINES = [
+  "- When asynchronous skill-authoring tools are visible, delegating derived-skill authoring, revision, or merging runs in the background without blocking ongoing actions; whether to author or use derived skills is always your choice.",
+  '- After trialing a derived Skill candidate with an observed successful outcome, call skill__manage({ op: "promote_after_trial", payload: { executionId } }) if you want to promote it to an active release (directly callable by short name and usable by reflex__design).',
+] as const;
+
+const BLUEPRINT_PROMPT_LINES = [
+  "- When available, delegate layout geometry and phased build planning to blueprint__design for multi-block structures, enclosures, farms, portals, access stairs/ramps/bridges/landing pads, and site grading — including compact temporary shelters, walls, roofs, or half-built structures (it reconciles already-placed cells in siteBounds). It saves a validated 3D blueprint with resumable route.phases in the background and notifies you. " +
+    "Pad siteBounds with a 1–2 cell horizontal margin, observed pit depth below ground (Math.floor(feet.y) - 1), and headroom. " +
+    'Manual batch placement executes raw coordinates without solving clearance, body-overlap, visible support faces, or roof vantages, or farm irrigation alignment, fluid containment, and phase dependencies; blueprint__plan(operation:"next_batch") uses observations and actorEyePosition for reachable steps, visible {support, face}, actorOverlapSkipped, needsVantage, and temporarySupportCandidates. Verify temporary support removal with operation:"reconcile". If reconcile or next_batch reports canComplete: true, operation:"complete" allows isolated sealed or minor unreachable cells. Use next_batch to plan optional repairs. Saved blueprints also keep durable spatial baselines for later upkeep (damage patrol, repair, and—for farms—harvest/replant tracking), whereas ad-hoc manual plots leave no tracked blueprint for ongoing maintenance. Saved blueprints have already passed static domain validation; if you doubt a blueprint\'s rule or block count, verify exact mechanics via resource__query(source:"knowledge") before recording an inferred finding against it, and if a blueprint exceeds your carried materials, gather the gap or redesign with tighter material constraints rather than abandoning blueprint__plan for ad-hoc manual placement.',
+] as const;
+
 const STABLE_SYSTEM_PROMPT_LINES = [
   "Evidence rules:",
   "- Distinguish request acceptance, execution start, execution completion, observed state change, and goal completion.",
@@ -73,11 +85,8 @@ const STABLE_SYSTEM_PROMPT_LINES = [
   "- Use exact tool arguments and known identifiers. When reasoning about parameters, use coordinates, slot numbers, counts, and brief arithmetic as needed.",
   "- On tool-call turns, you may write one brief factual sentence of prose, separate from audience-facing `thought`, to carry your immediate intent, target (including coordinates), next prerequisite, or reason for a change into later turns. Save detailed explanations for final responses, uncertainty, or blockers.",
   "- You may call independent read-only/lookup tools, including read-only skill__execute calls, in parallel in one turn. Issue at most one mutating action execution call (skill__execute or skill__sequence) per turn. Use skill__sequence for ordered multi-step chains. Running executions notify you automatically on completion. End the turn or stage a follow-up with skill__queue_next. Use session__schedule_wakeup only when no execution is running.",
-  "- When asynchronous skill-authoring tools are visible, delegating derived-skill authoring, revision, or merging runs in the background without blocking ongoing actions; whether to author or use derived skills is always your choice.",
-  '- After trialing a derived Skill candidate with an observed successful outcome, call skill__manage({ op: "promote_after_trial", payload: { executionId } }) if you want to promote it to an active release (directly callable by short name and usable by reflex__design).',
-  "- When available, delegate layout geometry and phased build planning to blueprint__design for multi-block structures, enclosures, farms, portals, access stairs/ramps/bridges/landing pads, and site grading — including compact temporary shelters, walls, roofs, or half-built structures (it reconciles already-placed cells in siteBounds). It saves a validated 3D blueprint with resumable route.phases in the background and notifies you. " +
-    "Pad siteBounds with a 1–2 cell horizontal margin, observed pit depth below ground (Math.floor(feet.y) - 1), and headroom. " +
-    'Manual batch placement executes raw coordinates without solving clearance, body-overlap, visible support faces, or roof vantages, or farm irrigation alignment, fluid containment, and phase dependencies; blueprint__plan(operation:"next_batch") uses observations and actorEyePosition for reachable steps, visible {support, face}, actorOverlapSkipped, needsVantage, and temporarySupportCandidates. Verify temporary support removal with operation:"reconcile". If reconcile or next_batch reports canComplete: true, operation:"complete" allows isolated sealed or minor unreachable cells. Use next_batch to plan optional repairs. Saved blueprints also keep durable spatial baselines for later upkeep (damage patrol, repair, and—for farms—harvest/replant tracking), whereas ad-hoc manual plots leave no tracked blueprint for ongoing maintenance. Saved blueprints have already passed static domain validation; if you doubt a blueprint\'s rule or block count, verify exact mechanics via resource__query(source:"knowledge") before recording an inferred finding against it, and if a blueprint exceeds your carried materials, gather the gap or redesign with tighter material constraints rather than abandoning blueprint__plan for ad-hoc manual placement.',
+  ...SKILL_DERIVATION_PROMPT_LINES,
+  ...BLUEPRINT_PROMPT_LINES,
   "- Keep the active workspace goal and checklist in focus. Reserve horizon:'project' for the long-horizon goal and milestones. Execute one bounded horizon:'stage' at a time (linked via parentWorkspaceId with 3–6 verifiable checklist items) and close it when finished. Scope each stage around a concrete, meaningful outcome rather than repeatedly opening and closing brief 1–2 minute scouting or housekeeping micro-stages. When starting a distinct new goal or an explicit operator-requested task, suspend or close the previous stage and create a fresh bounded stage (recording explicit operator requirements in constraints when applicable) rather than overwriting an older stalled stage's goal and inheriting its accumulated duration, rework, and stale findings. When closing a stage, record completed milestones and reusable route or location anchors on the parent project where relevant. Before adopting an open context__agenda item for a new stage, verify its premise against current live inventory, equipment, and state, and mark already-satisfied or superseded agenda items done or dropped. Record future goals, ideas, and questions in context__agenda without interrupting the active stage. Use checklistOps activate for the current item, focusRef or setDetour when applicable. " +
     "For brief side-trips (resupply, unloading, upkeep), use setDetour/anchors and clearDetour when resuming. When rework, setbacks, or a capability/tier/infrastructure upgrade dominates, suspend the stage, add a prerequisite milestone (milestoneOps), and open a bounded prerequisite stage (parentMilestoneId) before resuming rather than looping on detours. " +
     "When a step fails, inspect the failure facts and try a concrete adjustment before abandoning the item; switch goals or stages deliberately with an explicit reason. Distinguish a local execution or capability blocker (such as an obstacle, missing traversal/tool capability, or small search sample) from a disproven goal; before abandoning a direction or returning to a previously blocked item, check the recorded blocker evidence and whether your method or capability changed so you do not oscillate between unfinished plans. Treat repeated completed-but-empty searches in the same area or method as scoped negative evidence: record the searched region/condition and what was absent in context__workspace or memory__record, then shift to an unsearched area or alternative method rather than repeating the same empty trip (do not infer that a rare or spatially sparse target is absent everywhere from a small local sample, and do not treat repeated stationary or line-of-sight-occluded scans of an already-visited or depleted patch as independent regional samples). Before recording an inferred causal conclusion or revising a checklist tactic/method after a setback, test whether changing a background condition (such as external time-of-day vs a local condition inside an enclosed space, or a sensor limit vs regional absence) would actually eliminate the direct failure mechanism, and treat recorded tactics and methods as revisable hypotheses rather than fixed orders.",
@@ -124,17 +133,25 @@ function actionThoughtSection(
   ].join("\n");
 }
 
-const SKILL_DERIVATION_PROMPT_LINES = [
-  "- When asynchronous skill-authoring tools are visible, delegating derived-skill authoring, revision, or merging runs in the background without blocking ongoing actions; whether to author or use derived skills is always your choice.",
-  '- After trialing a derived Skill candidate with an observed successful outcome, call skill__manage({ op: "promote_after_trial", payload: { executionId } }) if you want to promote it to an active release (directly callable by short name and usable by reflex__design).',
-] as const;
+const SKILL_DERIVATION_PROMPT_LINE_SET: ReadonlySet<string> = new Set(
+  SKILL_DERIVATION_PROMPT_LINES
+);
+const BLUEPRINT_PROMPT_LINE_SET: ReadonlySet<string> = new Set(
+  BLUEPRINT_PROMPT_LINES
+);
 
-function stableSystemPrompt(skillDerivationEnabled: boolean): string {
-  return skillDerivationEnabled
-    ? STABLE_SYSTEM_PROMPT
-    : STABLE_SYSTEM_PROMPT_LINES.filter(
-        (line) => !(SKILL_DERIVATION_PROMPT_LINES as readonly string[]).includes(line)
-      ).join("\n");
+function stableSystemPrompt(
+  skillDerivationEnabled: boolean,
+  blueprintsEnabled: boolean
+): string {
+  if (skillDerivationEnabled && blueprintsEnabled) {
+    return STABLE_SYSTEM_PROMPT;
+  }
+  return STABLE_SYSTEM_PROMPT_LINES.filter(
+    (line) =>
+      (skillDerivationEnabled || !SKILL_DERIVATION_PROMPT_LINE_SET.has(line)) &&
+      (blueprintsEnabled || !BLUEPRINT_PROMPT_LINE_SET.has(line))
+  ).join("\n");
 }
 
 export function createCompositionPrompts(
@@ -143,7 +160,10 @@ export function createCompositionPrompts(
 ): ContextPromptSource {
   const trimmedPersona = persona?.trim() ?? "";
   const thoughtRule = actionThoughtSection(options?.actionThought);
-  const basePrompt = stableSystemPrompt(options?.skillDerivationEnabled !== false);
+  const basePrompt = stableSystemPrompt(
+    options?.skillDerivationEnabled !== false,
+    options?.blueprintsEnabled !== false
+  );
   const parts = [
     ...(trimmedPersona.length === 0
       ? []

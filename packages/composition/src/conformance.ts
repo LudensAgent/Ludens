@@ -16,7 +16,11 @@
 
 import { performance } from "node:perf_hooks";
 
-import { createAdapterModuleValidator } from "@ludensagent/composition/adapter-module";
+import {
+  BLUEPRINT_CAPABILITY,
+  createAdapterModuleValidator,
+  validateAdapterBlueprintDeclaration,
+} from "@ludensagent/composition/adapter-module";
 import type {
   AdapterHostInput,
   AdapterLease,
@@ -1058,6 +1062,12 @@ function checkCapabilities(
     messages.push(
       "observation is declared unsupported but the host exposes an observation stream"
     );
+  }
+  if (!(supported.has(BLUEPRINT_CAPABILITY) && unsupported.has(BLUEPRINT_CAPABILITY))) {
+    const blueprintIssue = validateAdapterBlueprintDeclaration(module);
+    if (blueprintIssue !== undefined) {
+      messages.push(blueprintIssue);
+    }
   }
   // `GameAdapterHost` has no clock surface. A module that claims clock support
   // would be advertising a capability the shared contract cannot express.

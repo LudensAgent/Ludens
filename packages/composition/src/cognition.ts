@@ -254,9 +254,17 @@ export interface CognitionOptions {
   /** Optional World freshness policy override; defaults to `DEFAULT_WORLD_FRESHNESS_POLICY`. */
   readonly worldFreshnessPolicy?: WorldFreshnessPolicy;
   /**
-   * Optional isolated L5 blueprint-design subagent configuration. When supplied,
-   * exposes `blueprint__design` using the adapter's optional `domainSpec` and
-   * the same trusted spatial observer + blueprint store as `blueprint__plan`.
+   * When false, disables the spatial blueprint store, design job store,
+   * patrol hooks, and `blueprint__plan`/`blueprint__design` tools completely.
+   * Defaults to true for direct cognition callers; `createSessionRuntime`
+   * always passes the adapter's resolved blueprint capability explicitly.
+   */
+  readonly blueprintsEnabled?: boolean;
+  /**
+   * Optional isolated L5 blueprint-design subagent configuration. When supplied
+   * and `blueprintsEnabled !== false`, exposes `blueprint__design` using the
+   * adapter's optional `domainSpec` and the same trusted spatial observer +
+   * blueprint store as `blueprint__plan`.
    */
   readonly blueprintDesigner?: {
     readonly model: ModelProvider;
@@ -889,6 +897,12 @@ export async function createCognitionLayer(
     clock,
   });
 
+  const blueprintsEnabled = options.blueprintsEnabled !== false;
+  const resolveSpaceId = options.spatial?.resolveSpaceId ?? options.resolveSpaceId;
+  let readBlueprintIntegrityAlerts: CognitionLayer["readBlueprintIntegrityAlerts"] = () => [];
+  let readFacilityApronReports: CognitionLayer["readFacilityApronReports"] = () => [];
+  let readBlueprintCultivationReports: CognitionLayer["readBlueprintCultivationReports"] = () => [];
+
   const states = options.cognitiveStates ?? new Map<string, unknown>();
   const analysisPort = createCognitiveAnalysisPort({
     scope: options.scope,
@@ -925,7 +939,9 @@ export async function createCognitionLayer(
         if (moduleId === "affect" && options.readAffectState) {
           selected.set(moduleId, options.readAffectState());
         } else if (states.has(moduleId) && (moduleId !== "environment" ||
-          (integrityAlerts.size === 0 && apronReports.size === 0 && cultivationReports.size === 0))) {
+          (readBlueprintIntegrityAlerts().length === 0 &&
+            readFacilityApronReports().length === 0 &&
+            readBlueprintCultivationReports().length === 0))) {
           selected.set(moduleId, states.get(moduleId));
         } else if (moduleId === "economics" && worldProvider !== undefined) {
           const liveEconomics = await deriveLiveEconomicState(
@@ -950,7 +966,10 @@ export async function createCognitionLayer(
             holdingRefs = liveEconomics.retrievedRefs;
           }
         } else if (moduleId === "environment") {
-          const spaceId = apronReports.size === 0 && cultivationReports.size === 0 ? undefined : await resolveSpaceId?.();
+          const spaceId =
+            readFacilityApronReports().length === 0 && readBlueprintCultivationReports().length === 0
+              ? undefined
+              : await resolveSpaceId?.();
           const liveEnvironment = await deriveLiveEnvironmentState(
             worldProvider,
             {
@@ -1099,6 +1118,27 @@ export async function createCognitionLayer(
     },
     ...sessionBinding,
   });
+  if (!blueprintsEnabled) {
+    return {
+      contextPorts,
+      providers,
+      tools: [...cognitiveTools, ...memoryTools, ...learningTools],
+      cognitiveStore,
+      memoryProvider: memory,
+      knowledgeProvider: knowledge,
+      ...(worldProvider === undefined ? {} : { worldProvider }),
+      evidence,
+      readActiveBlueprints: () => [],
+      readBlueprintIntegrityAlerts,
+      readFacilityApronReports,
+      readBlueprintCultivationReports,
+      patrolCompletedBlueprints: async () => [],
+      invalidateBlueprintPatrol: () => undefined,
+      needsBlueprintPatrolRefresh: () => false,
+      readBlueprintDesignJobs: () => [],
+      disposeBlueprintDesigner: () => Promise.resolve(),
+    };
+  }
   const blueprintStore = createDirectorySpatialBlueprintStore(
     join(cognitiveDir, "blueprints"),
     {
@@ -1154,7 +1194,7 @@ export async function createCognitionLayer(
         : [];
     }).sort((a, b) => a.horizontal - b.horizontal).map(({ record }) => record);
   };
-  const readBlueprintIntegrityAlerts: CognitionLayer["readBlueprintIntegrityAlerts"] = (filter) => {
+  readBlueprintIntegrityAlerts = (filter) => {
     const alerts = [...integrityAlerts.values()].map(({ alert }) => alert);
     if (filter === undefined) return alerts;
     const liveSpaceId = normalizeBlueprintSpaceId(filter.spaceId);
@@ -1226,8 +1266,7 @@ export async function createCognitionLayer(
       apronReports.delete(blueprintId);
     }
   };
-  const resolveSpaceId = options.spatial?.resolveSpaceId ?? options.resolveSpaceId;
-  const readFacilityApronReports: CognitionLayer["readFacilityApronReports"] = (filter) => {
+  readFacilityApronReports = (filter) => {
     const liveSpaceId = normalizeBlueprintSpaceId(filter?.spaceId);
     const pos = filter?.actorPosition;
     const reports = [...apronReports.values()].flatMap(({ report }) =>
@@ -1247,7 +1286,7 @@ export async function createCognitionLayer(
       return [{ report: resolved, proximity: Math.min(boundsDistance, patchDistance), boundsDistance }];
     }).sort((a, b) => a.proximity - b.proximity || a.boundsDistance - b.boundsDistance).map(({ report }) => report);
   };
-  const readBlueprintCultivationReports: CognitionLayer["readBlueprintCultivationReports"] = (filter) => {
+  readBlueprintCultivationReports = (filter) => {
     const liveSpaceId = normalizeBlueprintSpaceId(filter?.spaceId);
     const pos = filter?.actorPosition;
     const entries = [...cultivationReports.values()].filter(({ report }) => liveSpaceId === undefined || report.spaceId === liveSpaceId);

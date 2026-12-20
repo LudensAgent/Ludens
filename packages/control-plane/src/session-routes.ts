@@ -12,6 +12,7 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { RegistryContext } from "@ludensagent/capabilities/registry";
+import { resolveAdapterBlueprintSupport } from "@ludensagent/composition/adapter-module";
 import type { AdapterCatalog } from "@ludensagent/composition/packages";
 import type { ProfileStore, SessionSpec } from "@ludensagent/composition/profiles";
 import type { SessionUpdate } from "@ludensagent/composition/session-service";
@@ -306,11 +307,35 @@ export function createSessionRoutes(
     return port;
   };
 
+  const resolveCatalogEntry = (
+    packageId: string,
+    adapterVersion: string | undefined
+  ) => catalog.get(packageId, adapterVersion) ?? catalog.get(packageId);
+
+  const sessionStateView = (record: SessionStateRecord) => {
+    const base = publicState(record);
+    const entry = resolveCatalogEntry(record.packageId, record.adapterVersion);
+    if (entry?.module === undefined) {
+      return base;
+    }
+    return {
+      ...base,
+      supportsBlueprints: resolveAdapterBlueprintSupport(entry.module),
+    };
+  };
+
   const readBlueprints: ControlRoute["handler"] = async ({ params }) => {
     const state = await requireSession(params["sessionKey"]!);
-    const entry = catalog.get(state.packageId);
+    const entry = resolveCatalogEntry(state.packageId, state.adapterVersion);
     if (entry === undefined) {
       throw new HttpError(404, "package_not_found", "the Session package is no longer in the catalog");
+    }
+    if (!resolveAdapterBlueprintSupport(entry.module)) {
+      throw new HttpError(
+        422,
+        "blueprints_unsupported",
+        `adapter ${entry.adapterId} does not support spatial blueprints`
+      );
     }
     const input = {
       dataDir,
@@ -389,7 +414,7 @@ export function createSessionRoutes(
             ).catch(() => undefined);
             throw error;
           }
-          return { status: 200, body: publicState(state) };
+          return { status: 200, body: sessionStateView(state) };
         }
         if (action === "pause") {
           const body =
@@ -406,7 +431,7 @@ export function createSessionRoutes(
           void Promise.resolve(
             options.onSessionState?.(finalState, "pause")
           ).catch(() => undefined);
-          return { status: 200, body: publicState(finalState) };
+          return { status: 200, body: sessionStateView(finalState) };
         }
         if (action === "resume") {
           supervisor?.disarm(sessionKey);
@@ -436,7 +461,7 @@ export function createSessionRoutes(
             ).catch(() => undefined);
             throw error;
           }
-          return { status: 200, body: publicState(state) };
+          return { status: 200, body: sessionStateView(state) };
         }
         // Disarm supervision and freeze Driver timers/subscriptions first so
         // interrupting the active Run cannot race with a follow-up Run or auto-restart.
@@ -457,7 +482,7 @@ export function createSessionRoutes(
         void Promise.resolve(
           options.onSessionState?.(finalState, "stop")
         ).catch(() => undefined);
-        return { status: 200, body: publicState(finalState) };
+        return { status: 200, body: sessionStateView(finalState) };
       });
     },
   });
@@ -468,7 +493,7 @@ export function createSessionRoutes(
       path: `${API_PREFIX}/sessions`,
       handler: async (context) => ({
         status: 200,
-        body: paginate((await service.list()).map(publicState), pageInput(context.url)),
+        body: paginate((await service.list()).map(sessionStateView), pageInput(context.url)),
       }),
     },
     {
@@ -483,7 +508,7 @@ export function createSessionRoutes(
         void Promise.resolve(
           options.onSessionState?.(state, "create")
         ).catch(() => undefined);
-        return { status: 201, body: publicState(state) };
+        return { status: 201, body: sessionStateView(state) };
       },
     },
     {
@@ -546,7 +571,7 @@ export function createSessionRoutes(
         return {
           status: 200,
           body: {
-            state: publicState(state),
+            state: sessionStateView(state),
             spec,
             ...(effectiveDriver === null ? {} : { effectiveDriver }),
             driver:
@@ -619,7 +644,7 @@ export function createSessionRoutes(
           ).catch(() => undefined);
           return next;
         });
-        return { status: 200, body: publicState(state) };
+        return { status: 200, body: sessionStateView(state) };
       },
     },
     {

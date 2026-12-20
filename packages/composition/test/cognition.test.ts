@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -68,7 +68,7 @@ async function withCognition(
     openLayer: () => Promise<CognitionLayer>,
   ) => Promise<void>,
   options: Pick<CognitionOptions,
-    "blueprintDesigner" | "cognitiveStates" | "selfSubject" | "readActiveWorkspaceNeeds" | "readObservedExpenditureBaseline" |
+    "blueprintsEnabled" | "blueprintDesigner" | "cognitiveStates" | "selfSubject" | "readActiveWorkspaceNeeds" | "readObservedExpenditureBaseline" |
     "offlineSince" | "worldFreshnessPolicy" | "maxLiveWorldPages" | "readObjectSnapshot" | "clock"
   > & {
     observeSpatialRegion?: CognitionOptions["host"]["observeSpatialRegion"];
@@ -4747,6 +4747,46 @@ describe("createCognitionLayer", () => {
           actual: x >= 6 - missingCount ? "empty" : "soil",
           empty: x >= 6 - missingCount,
         }));
+      },
+    });
+  });
+
+  it("disables blueprint tools, stores, and patrols when blueprintsEnabled is false", async () => {
+    let regionReads = 0;
+    await withCognition(async (layer, stores) => {
+      assert.equal(
+        layer.tools.some((tool) => tool.name.startsWith("blueprint__")),
+        false,
+        "no blueprint tools may be registered when blueprintsEnabled is false"
+      );
+      assert.deepEqual(layer.readActiveBlueprints(), []);
+      assert.deepEqual(layer.readBlueprintIntegrityAlerts(), []);
+      assert.deepEqual(layer.readFacilityApronReports(), []);
+      assert.deepEqual(layer.readBlueprintCultivationReports(), []);
+      assert.deepEqual(layer.readBlueprintDesignJobs(), []);
+      layer.invalidateBlueprintPatrol();
+      assert.equal(layer.needsBlueprintPatrolRefresh(), false);
+      assert.deepEqual(await layer.patrolCompletedBlueprints({ force: true }), []);
+      assert.equal(regionReads, 0, "patrol must not read spatial regions when blueprints are disabled");
+      await layer.disposeBlueprintDesigner();
+      const cognitiveDir = join(stores.dataDir, "profiles", "profile-1", "cognitive", "shared");
+      const files: string[] = await readdir(cognitiveDir).catch(() => []);
+      assert.equal(files.includes("blueprints"), false);
+      assert.equal(files.includes("blueprint-design-jobs.json"), false);
+    }, {
+      blueprintsEnabled: false,
+      blueprintDesigner: {
+        model: {
+          id: "unused",
+          async generate() {
+            throw new Error("designer model must not be called when disabled");
+          },
+        },
+        modelName: "unused",
+      },
+      async observeSpatialRegion() {
+        regionReads += 1;
+        return [];
       },
     });
   });

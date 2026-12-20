@@ -38,6 +38,36 @@ export const SKILL_DERIVATION_TOOL_NAMES: ReadonlySet<string> = new Set([
   LEARNING_OPPORTUNITY_TOOL_NAMES.flag,
 ]);
 
+export const BLUEPRINT_TOOL_NAME_SET: ReadonlySet<string> = new Set([
+  BLUEPRINT_TOOL_NAMES.plan,
+  BLUEPRINT_TOOL_NAMES.design,
+]);
+
+export interface DefaultAllowedToolsOptions {
+  readonly skillDerivationEnabled?: boolean;
+  readonly blueprintsEnabled?: boolean;
+}
+
+/**
+ * Resolves the default composition tool allowlist with optional capability
+ * gates applied (`skillDerivationEnabled` and `blueprintsEnabled` default to
+ * `true`).
+ */
+export function resolveDefaultAllowedTools(
+  options: DefaultAllowedToolsOptions = {}
+): readonly string[] {
+  const skillDerivationEnabled = options.skillDerivationEnabled !== false;
+  const blueprintsEnabled = options.blueprintsEnabled !== false;
+  if (skillDerivationEnabled && blueprintsEnabled) {
+    return DEFAULT_ALLOWED_TOOLS;
+  }
+  return DEFAULT_ALLOWED_TOOLS.filter(
+    (toolName) =>
+      (skillDerivationEnabled || !SKILL_DERIVATION_TOOL_NAMES.has(toolName)) &&
+      (blueprintsEnabled || !BLUEPRINT_TOOL_NAME_SET.has(toolName))
+  );
+}
+
 export const DEFAULT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
   SKILL_EXECUTE_TOOL_NAME,
   SKILL_SEQUENCE_TOOL_NAME,

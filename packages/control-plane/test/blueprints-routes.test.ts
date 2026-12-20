@@ -213,8 +213,17 @@ it("refreshes the legacy snapshot and follows changes to the authoritative direc
   assert.deepEqual(await titles(), []);
 });
 
+const blueprintEnabledModules = () => [{
+  ...createGridworldAdapterModule(),
+  blueprintDesign: {
+    domainId: "gridworld.blueprint",
+    representation: "voxel-3d",
+    designPrompt: "Factual gridworld construction rules.",
+  },
+}];
+
 it("sorts legacy blueprints in the shared partition and summarizes unreconciled cells", async (t) => {
-  const harness = await startApp();
+  const harness = await startApp({ modules: blueprintEnabledModules() });
   t.after(() => stopApp(harness));
   const { dataDir } = harness;
   const input = { ...session, dataDir, memoryPartition: { kind: "shared", profileId: "observer" } } as const;
@@ -255,7 +264,7 @@ it("sorts legacy blueprints in the shared partition and summarizes unreconciled 
 });
 
 it("serves an empty Session and enforces authentication and Session/package lookup on both routes", async (t) => {
-  const harness = await startApp();
+  const harness = await startApp({ modules: blueprintEnabledModules() });
   t.after(() => stopApp(harness));
   await harness.app.states.create(stoppedSession);
   await harness.app.states.create({ ...stoppedSession, sessionKey: "orphan", packageId: "removed" });
@@ -420,7 +429,7 @@ it("reads adapter geometry, design jobs and reconciliation checkpoints over HTTP
 });
 
 it("reads generic geometry without a design codec and reports corrupt storage through both routes", async (t) => {
-  const harness = await startApp();
+  const harness = await startApp({ modules: blueprintEnabledModules() });
   t.after(() => stopApp(harness));
   await harness.app.states.create(stoppedSession);
   const input = { ...session, dataDir: harness.dataDir, blueprintId: arch.blueprintId };
@@ -474,7 +483,7 @@ it("reads generic geometry without a design codec and reports corrupt storage th
 });
 
 it("isolates session-partitioned blueprints under sessions/<sessionKey>/cognitive over HTTP", async (t) => {
-  const harness = await startApp();
+  const harness = await startApp({ modules: blueprintEnabledModules() });
   t.after(() => stopApp(harness));
   await harness.app.states.create({
     ...stoppedSession,
@@ -501,4 +510,45 @@ it("isolates session-partitioned blueprints under sessions/<sessionKey>/cognitiv
   const bodyB = (await resB.json()) as SessionBlueprintsListView;
   assert.equal(bodyB.partition, "session-b");
   assert.deepEqual(bodyB.blueprints, []);
+});
+
+it("exposes supportsBlueprints on adapters/sessions and returns 422 blueprints_unsupported for non-blueprint adapters", async (t) => {
+  const plainHarness = await startApp();
+  t.after(() => stopApp(plainHarness));
+  await plainHarness.app.states.create(stoppedSession);
+
+  const adaptersRes = await fetch(`${plainHarness.url}/api/v1/adapters`, { headers: AUTH });
+  assert.equal(adaptersRes.status, 200);
+  const adaptersBody = (await adaptersRes.json()) as { items: Array<{ supportsBlueprints?: boolean }> };
+  assert.equal(adaptersBody.items[0]?.supportsBlueprints, false);
+
+  const sessionsRes = await fetch(`${plainHarness.url}/api/v1/sessions`, { headers: AUTH });
+  assert.equal(sessionsRes.status, 200);
+  const sessionsBody = (await sessionsRes.json()) as { items: Array<{ supportsBlueprints?: boolean }> };
+  assert.equal(sessionsBody.items[0]?.supportsBlueprints, false);
+
+  const detailRes = await fetch(`${plainHarness.url}/api/v1/sessions/session-a`, { headers: AUTH });
+  assert.equal(detailRes.status, 200);
+  const detailBody = (await detailRes.json()) as { state: { supportsBlueprints?: boolean } };
+  assert.equal(detailBody.state.supportsBlueprints, false);
+
+  const before = await snapshotTree(plainHarness.dataDir);
+  for (const suffix of ["", "/arch"]) {
+    const res = await fetch(`${plainHarness.url}${listPath}${suffix}`, { headers: AUTH });
+    assert.equal(res.status, 422, suffix);
+    assert.equal(errorCodeOf(await res.json()), "blueprints_unsupported", suffix);
+  }
+  assert.deepEqual(await snapshotTree(plainHarness.dataDir), before, "unsupported blueprint routes must not touch disk");
+
+  const bpHarness = await startApp({ modules: blueprintEnabledModules() });
+  t.after(() => stopApp(bpHarness));
+  await bpHarness.app.states.create(stoppedSession);
+  const bpAdapters = (await (await fetch(`${bpHarness.url}/api/v1/adapters`, { headers: AUTH })).json()) as {
+    items: Array<{ supportsBlueprints?: boolean }>;
+  };
+  assert.equal(bpAdapters.items[0]?.supportsBlueprints, true);
+  const bpSession = (await (await fetch(`${bpHarness.url}/api/v1/sessions/session-a`, { headers: AUTH })).json()) as {
+    state: { supportsBlueprints?: boolean };
+  };
+  assert.equal(bpSession.state.supportsBlueprints, true);
 });

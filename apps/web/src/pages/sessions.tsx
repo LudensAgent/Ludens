@@ -382,12 +382,14 @@ export function SessionsPage() {
                               >
                                 Voxel Atlas
                               </a>
-                              <a
-                                className="button sm text"
-                                href={`#/blueprints?session=${encodeURIComponent(session.sessionKey)}`}
-                              >
-                                {tr("空间蓝图", "Spatial Blueprints")}
-                              </a>
+                              {session.supportsBlueprints !== false && (
+                                <a
+                                  className="button sm text"
+                                  href={`#/blueprints?session=${encodeURIComponent(session.sessionKey)}`}
+                                >
+                                  {tr("空间蓝图", "Spatial Blueprints")}
+                                </a>
+                              )}
                             </>
                           )}
                         </div>
@@ -978,10 +980,12 @@ export function SessionPage({
                   <IconCube size={13} />
                   <span>Voxel Atlas</span>
                 </a>
-                <a className="button sm" href={`#/blueprints?session=${encodeURIComponent(sessionKey)}`}>
-                  <IconBlueprint size={13} />
-                  <span>{tr("空间蓝图", "Spatial Blueprints")}</span>
-                </a>
+                {detail.data?.state.supportsBlueprints !== false && (
+                  <a className="button sm" href={`#/blueprints?session=${encodeURIComponent(sessionKey)}`}>
+                    <IconBlueprint size={13} />
+                    <span>{tr("空间蓝图", "Spatial Blueprints")}</span>
+                  </a>
+                )}
               </>
             )}
             <button

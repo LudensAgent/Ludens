@@ -2118,6 +2118,35 @@ const CASES: readonly BranchCase[] = [
     },
   },
   {
+    name: "C8 rejects blueprint support without blueprintDesign",
+    check: "C8",
+    status: "fail",
+    message: /declares blueprint supported without supplying blueprintDesign/,
+    async build() {
+      return fakeHarness({
+        module: { capabilities: { supported: ["blueprint"], unsupported: [] } },
+      });
+    },
+  },
+  {
+    name: "C8 rejects blueprintDesign declared unsupported",
+    check: "C8",
+    status: "fail",
+    message: /declares blueprint unsupported while supplying blueprintDesign/,
+    async build() {
+      return fakeHarness({
+        module: {
+          capabilities: { supported: [], unsupported: ["blueprint"] },
+          blueprintDesign: {
+            domainId: "test.voxel",
+            representation: "voxel-3d",
+            designPrompt: "Factual rules.",
+          },
+        },
+      });
+    },
+  },
+  {
     name: "C9 skips without operation cases",
     check: "C9",
     status: "skip",

@@ -18,7 +18,10 @@ import {
   type ContractDefinition,
 } from "@ludensagent/capabilities/validation/contracts";
 import type { KnowledgeDomainDescriptor } from "@ludensagent/cognitive-resources/knowledge";
-import type { GameAdapterModule } from "@ludensagent/composition/adapter-module";
+import {
+  validateBlueprintDesignSpecShape,
+  type GameAdapterModule,
+} from "@ludensagent/composition/adapter-module";
 import {
   PackageValidationError,
   parseGameManifest,
@@ -189,6 +192,14 @@ function assertModuleShape(module: GameAdapterModule): void {
       "asset_invalid",
       "module.learningSignals",
       "must be an array"
+    );
+  }
+  const blueprintIssue = validateBlueprintDesignSpecShape(module.blueprintDesign);
+  if (blueprintIssue !== undefined) {
+    throw new PackageValidationError(
+      "identity_mismatch",
+      "module.blueprintDesign",
+      blueprintIssue
     );
   }
 }

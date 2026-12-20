@@ -378,6 +378,14 @@ export function parseCatalogEntry(
       entry["upgradeAvailable"],
       `${path}.upgradeAvailable`
     ),
+    ...(entry["supportsBlueprints"] === undefined
+      ? {}
+      : {
+          supportsBlueprints: boolean(
+            entry["supportsBlueprints"],
+            `${path}.supportsBlueprints`
+          ),
+        }),
   };
 }
 
@@ -1007,6 +1015,14 @@ export function parseSessionState(
     ...(entry["lastError"] === undefined
       ? {}
       : { lastError: text(entry["lastError"], `${path}.lastError`) }),
+    ...(entry["supportsBlueprints"] === undefined
+      ? {}
+      : {
+          supportsBlueprints: boolean(
+            entry["supportsBlueprints"],
+            `${path}.supportsBlueprints`
+          ),
+        }),
   };
 }
 

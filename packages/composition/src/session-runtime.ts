@@ -17,6 +17,7 @@ import type {
 } from "@ludensagent/composition/adapter-module";
 import {
   createAdapterModuleValidator,
+  resolveAdapterBlueprintSupport,
   resolveAdapterSpatialOptions,
 } from "@ludensagent/composition/adapter-module";
 import type { AdapterLeaseManager } from "@ludensagent/composition/lease";
@@ -26,7 +27,10 @@ import type {
 } from "@ludensagent/composition/stores";
 import type { SessionGrantConfig } from "@ludensagent/composition/grants";
 import { createSessionGrantAuthority } from "@ludensagent/composition/grants";
-import { createToolAccessPolicy } from "@ludensagent/composition/access-policy";
+import {
+  createToolAccessPolicy,
+  resolveDefaultAllowedTools,
+} from "@ludensagent/composition/access-policy";
 import { ACTION_THOUGHT_TOOL_NAMES } from "@ludensagent/composition/action-thought";
 import type {
   BlueprintCultivationReport,
@@ -1091,11 +1095,15 @@ const SPATIAL_DWELL_ANCHOR_RADIUS = 14;
 const SPATIAL_DWELL_MAX_SITE_SPAN = 10;
 
 /** Reports execution evidence in a local cluster. Caller supplies observations and time. */
-export function createSpatialDwellTracker(windowSize = 12): {
+export function createSpatialDwellTracker(
+  windowSize = 12,
+  options?: { readonly blueprintsEnabled?: boolean }
+): {
   record(sample: SpatialDwellSample): void;
   evaluate(now: number, nearbyAnchors?: readonly ExtractedWorkspaceAnchorLocation[]):
     { readonly signal: ContextSignal; readonly localAccessFrictionFact: string } | undefined;
 } {
+  const blueprintsEnabled = options?.blueprintsEnabled !== false;
   const samples: SpatialDwellSample[] = [];
   return {
     record(sample) {
@@ -1105,13 +1113,13 @@ export function createSpatialDwellTracker(windowSize = 12): {
     evaluate(now, nearbyAnchors = []) {
       const recent = samples.filter(sample => now - sample.at <= SPATIAL_DWELL_MAX_AGE_MS);
       const latest = recent.at(-1);
-      if (!latest || latest.insideActiveBlueprint) return undefined;
+      if (!latest || (blueprintsEnabled && latest.insideActiveBlueprint)) return undefined;
       const { x, y, z } = latest.position;
       let minX = x, maxX = x, minY = y, maxY = y, minZ = z, maxZ = z;
       let start = recent.length - 1;
       while (start > 0) {
         const previous = recent[start - 1]!;
-        if (previous.spaceId !== latest.spaceId || previous.insideActiveBlueprint) break;
+        if (previous.spaceId !== latest.spaceId || (blueprintsEnabled && previous.insideActiveBlueprint)) break;
         const point = previous.position;
         const lowX = Math.min(minX, point.x), highX = Math.max(maxX, point.x);
         const lowZ = Math.min(minZ, point.z), highZ = Math.max(maxZ, point.z);
@@ -1169,17 +1177,24 @@ export function createSpatialDwellTracker(windowSize = 12): {
         const name = truncateHandoffText(`${anchor.id} ${anchor.label}`.replace(/\s+/g, " "), 60);
         nearby = `; nearby anchor [${name} @(${anchor.coord.join(",")}), Δy=${dy > 0 ? "+" : ""}${dy}]`;
       }
-      const elevationNote = maxY - minY >= 2 || (anchor !== undefined && Math.abs(Math.round(anchor.coord[1] - y)) >= 2)
-        ? " Single-column vertical stacking lifts one stance in place while leaving a solid column in the path; reusable multi-trip elevation transitions use stepped 1-cell treads with clear overhead headroom." : "";
+      const elevationNote =
+        blueprintsEnabled &&
+        (maxY - minY >= 2 || (anchor !== undefined && Math.abs(Math.round(anchor.coord[1] - y)) >= 2))
+          ? " Single-column vertical stacking lifts one stance in place while leaving a solid column in the path; reusable multi-trip elevation transitions use stepped 1-cell treads with clear overhead headroom."
+          : "";
+      const siteBoundsClause = blueprintsEnabled ? `; ${siteBounds}` : "";
+      const blueprintOption = blueprintsEnabled
+        ? "blueprint__design for stairs/ramp/bridge/landing pad on bounded siteBounds, "
+        : "";
       return {
         signal: {
           id: "session:spatial-dwell",
           kind: "observation",
           source: "spatial_dwell",
           createdAt: latest.at,
-          summary: `Local dwell: ${evidence}${nearby}; ${siteBounds}. Optional if local terrain/access is the bottleneck: blueprint__design for stairs/ramp/bridge/landing pad on bounded siteBounds, setDetour, context__agenda, or another route/method.${elevationNote}`,
+          summary: `Local dwell: ${evidence}${nearby}${siteBoundsClause}. Optional if local terrain/access is the bottleneck: ${blueprintOption}setDetour, context__agenda, or another route/method.${elevationNote}`,
         },
-        localAccessFrictionFact: truncateHandoffText(`Local access friction fact: ${evidence}${nearby}; ${siteBounds}.`, 300),
+        localAccessFrictionFact: truncateHandoffText(`Local access friction fact: ${evidence}${nearby}${siteBoundsClause}.`, 300),
       };
     },
   };
@@ -1733,7 +1748,7 @@ export function formatBaseSkillCatalog(
       ? [`Types: ${typeAliases.map(([name, def]) => `${name}=${def}`).join("; ")}`]
       : [];
   return [
-    "Base skills (call by skillId via skill__execute/skill__sequence/skill__queue_next — never pass direct tools like resource__query/blueprint__plan; [RO]=read-only; capability__list/resource__read for full schemas):",
+    "Base skills (call by skillId via skill__execute/skill__sequence/skill__queue_next — never pass direct tools like resource__query/context__workspace; [RO]=read-only; capability__list/resource__read for full schemas):",
     ...typesLine,
     ...lines,
   ].join("\n");
@@ -1876,6 +1891,7 @@ export async function createSessionRuntime(
       `adapter module validation failed: ${validation.code}: ${validation.reason}`
     );
   }
+  const blueprintsEnabled = resolveAdapterBlueprintSupport(input.module);
   let environmentBindingId = "";
   let environmentFacts: AdapterEnvironmentFacts;
   // The adapter-owned spatial space is resolved from the dimension the host
@@ -1951,7 +1967,7 @@ export async function createSessionRuntime(
       environmentFacts.spatialSourceEpoch ?? environmentFacts.sourceEpoch,
   };
   let lastDimension = environmentFacts.dimension;
-  let spatialDwellTracker = createSpatialDwellTracker();
+  let spatialDwellTracker = createSpatialDwellTracker(undefined, { blueprintsEnabled });
   let lastActorPosition: {
     readonly x: number;
     readonly y: number;
@@ -1985,7 +2001,7 @@ export async function createSessionRuntime(
   const observeSpaceId = (raw: string | undefined) => {
     const nextSpace = raw?.trim();
     if (!nextSpace || nextSpace.toLowerCase() === "unknown") return;
-    if (lastDimension !== nextSpace) spatialDwellTracker = createSpatialDwellTracker();
+    if (lastDimension !== nextSpace) spatialDwellTracker = createSpatialDwellTracker(undefined, { blueprintsEnabled });
     if (lastDimension !== undefined && lastDimension !== "unknown" && lastDimension !== nextSpace) {
       lastActorPosition = undefined;
     }
@@ -2724,67 +2740,72 @@ export async function createSessionRuntime(
     ...(environmentFacts.stateSnapshot?.selfSubject === undefined
       ? {}
       : { selfSubject: environmentFacts.stateSnapshot.selfSubject }),
-    blueprintDesigner: {
-      model: input.blueprintModel ?? input.model,
-      modelName: input.profiles.deliberate.model,
-      reasoning: resolveBlueprintDesignerReasoning(input.blueprintReasoning, input.profiles.deliberate.reasoning),
-      ...(input.module.blueprintDesign === undefined
-        ? {}
-        : { domainSpec: input.module.blueprintDesign }),
-      onJobCompleted(job, blueprint) {
-        try {
-          void Promise.resolve(input.onBlueprintDesignCompleted?.(job, blueprint)).catch(() => undefined);
-        } catch {
-          // An external observer cannot suppress the session's terminal notification.
-        }
-        const completed = job.status === "completed";
-        if (activeSessionIdForTail === undefined || (!completed && job.status !== "failed" && job.status !== "disconnected")) {
-          return;
-        }
-        const blueprintRevision = blueprint?.revision ?? job.blueprintRevision ?? (completed ? 1 : null);
-        const totalCells = blueprint?.cells.length ?? 0;
-        const phaseCount = blueprint?.route?.phases.length ?? 0;
-        const currentPhaseId = blueprint?.progress?.currentPhaseId ?? blueprint?.route?.phases[0]?.phaseId ?? "none";
-        const errorCode = job.errorCode ?? (completed ? null : "unknown");
-        const errorMessage = job.errorMessage?.slice(0, 240) ?? null;
-        const identity = `job=${job.jobId} blueprint=${job.blueprintId}`;
-        const subgradeCount = completed && blueprint !== undefined && acceptedSubgradeMaterials !== undefined &&
-          acceptedSubgradeMaterials.length > 0
-          ? blueprint.cells.filter(({ role }) => role === "subgrade").length
-          : 0;
-        const subgradeDetail = subgradeCount > 0
-          ? ` subgrade=${subgradeCount} (${acceptedSubgradeMaterials!.slice(0, 4).join("/")})`
-          : "";
-        const details = completed
-          ? `${identity} rev=${blueprintRevision} cells=${totalCells} phases=${phaseCount} nextPhase=${currentPhaseId}${subgradeDetail}`
-          : `${identity} status=${job.status} stage=${job.stage} errorCode=${errorCode}${errorMessage ? ` ${errorMessage}` : ""}`;
-        const hint = completed
-          ? 'Blueprint saved; call blueprint__plan({ operation: "next_batch", blueprintId }) to inspect/execute reachable phase steps.'
-          : 'Inspect via blueprint__design({ operation: "status", jobId }) before retrying with adjusted siteBounds/constraints.';
-        const seq = ++blueprintDesignSequence;
-        const signal: GameSignal = {
-          id: `blueprint_design:${job.jobId}:${seq}`,
-          sessionId: activeSessionIdForTail,
-          gameId: environmentFacts.gameId,
-          source: blueprintDesignEvents.source.id,
-          category: "cognition",
-          type: completed ? "ludens.blueprint_design.completed" : "ludens.blueprint_design.failed",
-          urgency: "normal",
-          handlingHint: "fast_wakeup",
-          timestamp: clock(),
-          sourceEpoch: blueprintDesignEvents.source.capabilities.sourceEpoch,
-          sourceEventId: String(seq),
-          sequence: seq,
-          summary: `${details.slice(0, 498 - hint.length)}. ${hint}`,
-          payload: {
-            jobId: job.jobId, blueprintId: job.blueprintId, status: job.status, stage: job.stage,
-            blueprintRevision, totalCells, phaseCount, currentPhaseId, errorCode, errorMessage,
-            warnings: (job.warnings ?? []).slice(0, 8).map(warning => warning.slice(0, 160)),
+    blueprintsEnabled,
+    ...(blueprintsEnabled
+      ? {
+          blueprintDesigner: {
+            model: input.blueprintModel ?? input.model,
+            modelName: input.profiles.deliberate.model,
+            reasoning: resolveBlueprintDesignerReasoning(input.blueprintReasoning, input.profiles.deliberate.reasoning),
+            ...(input.module.blueprintDesign === undefined
+              ? {}
+              : { domainSpec: input.module.blueprintDesign }),
+            onJobCompleted(job, blueprint) {
+              try {
+                void Promise.resolve(input.onBlueprintDesignCompleted?.(job, blueprint)).catch(() => undefined);
+              } catch {
+                // An external observer cannot suppress the session's terminal notification.
+              }
+              const completed = job.status === "completed";
+              if (activeSessionIdForTail === undefined || (!completed && job.status !== "failed" && job.status !== "disconnected")) {
+                return;
+              }
+              const blueprintRevision = blueprint?.revision ?? job.blueprintRevision ?? (completed ? 1 : null);
+              const totalCells = blueprint?.cells.length ?? 0;
+              const phaseCount = blueprint?.route?.phases.length ?? 0;
+              const currentPhaseId = blueprint?.progress?.currentPhaseId ?? blueprint?.route?.phases[0]?.phaseId ?? "none";
+              const errorCode = job.errorCode ?? (completed ? null : "unknown");
+              const errorMessage = job.errorMessage?.slice(0, 240) ?? null;
+              const identity = `job=${job.jobId} blueprint=${job.blueprintId}`;
+              const subgradeCount = completed && blueprint !== undefined && acceptedSubgradeMaterials !== undefined &&
+                acceptedSubgradeMaterials.length > 0
+                ? blueprint.cells.filter(({ role }) => role === "subgrade").length
+                : 0;
+              const subgradeDetail = subgradeCount > 0
+                ? ` subgrade=${subgradeCount} (${acceptedSubgradeMaterials!.slice(0, 4).join("/")})`
+                : "";
+              const details = completed
+                ? `${identity} rev=${blueprintRevision} cells=${totalCells} phases=${phaseCount} nextPhase=${currentPhaseId}${subgradeDetail}`
+                : `${identity} status=${job.status} stage=${job.stage} errorCode=${errorCode}${errorMessage ? ` ${errorMessage}` : ""}`;
+              const hint = completed
+                ? 'Blueprint saved; call blueprint__plan({ operation: "next_batch", blueprintId }) to inspect/execute reachable phase steps.'
+                : 'Inspect via blueprint__design({ operation: "status", jobId }) before retrying with adjusted siteBounds/constraints.';
+              const seq = ++blueprintDesignSequence;
+              const signal: GameSignal = {
+                id: `blueprint_design:${job.jobId}:${seq}`,
+                sessionId: activeSessionIdForTail,
+                gameId: environmentFacts.gameId,
+                source: blueprintDesignEvents.source.id,
+                category: "cognition",
+                type: completed ? "ludens.blueprint_design.completed" : "ludens.blueprint_design.failed",
+                urgency: "normal",
+                handlingHint: "fast_wakeup",
+                timestamp: clock(),
+                sourceEpoch: blueprintDesignEvents.source.capabilities.sourceEpoch,
+                sourceEventId: String(seq),
+                sequence: seq,
+                summary: `${details.slice(0, 498 - hint.length)}. ${hint}`,
+                payload: {
+                  jobId: job.jobId, blueprintId: job.blueprintId, status: job.status, stage: job.stage,
+                  blueprintRevision, totalCells, phaseCount, currentPhaseId, errorCode, errorMessage,
+                  warnings: (job.warnings ?? []).slice(0, 8).map(warning => warning.slice(0, 160)),
+                },
+              };
+              for (const listener of blueprintDesignListeners) listener(signal);
+            },
           },
-        };
-        for (const listener of blueprintDesignListeners) listener(signal);
-      },
-    },
+        }
+      : {}),
     handles: {
       projectDocumentRef: (ref) =>
         activeDocumentHandles?.projectDocumentRef(ref),
@@ -4029,7 +4050,7 @@ export async function createSessionRuntime(
       tags: ["context", "workspace", "planning"],
       toolNames: ["context__workspace"],
       quickGuide:
-        `context__workspace links a stage to its project via parentWorkspaceId. ${STAGE_LEDGER_GUIDE} Updates take workspaceId and expectedRevision. milestoneOps (add, activate, mark_done, defer, drop) and checklistOps support incremental changes, including activate for the current item [>] or deferring a blocked milestone and adding an intermediate prerequisite milestone when capabilities or reserves prove insufficient. workspace.needs compares budgets with carried, verified stored, and remembered (unverified) quantities. You can size a resupply trip using round-trip distance and time, the Gathering burn-rate fact, stack headroom, and tool wear. Anchors can mark route junctions, portals, bridges, tunnels, shafts, and frontiers. On close, promoteToParent preserves reusable routes. You may follow one to its frontier and weigh the Exploration drain fact and revisited sectors before extending it. setDetour accepts resumeAnchorId and clearDetour ends the detour. The spatial-blueprint package provides blueprint__design and blueprint__plan for multi-cell layouts.`,
+        `context__workspace links a stage to its project via parentWorkspaceId. ${STAGE_LEDGER_GUIDE} Updates take workspaceId and expectedRevision. milestoneOps (add, activate, mark_done, defer, drop) and checklistOps support incremental changes, including activate for the current item [>] or deferring a blocked milestone and adding an intermediate prerequisite milestone when capabilities or reserves prove insufficient. workspace.needs compares budgets with carried, verified stored, and remembered (unverified) quantities. You can size a resupply trip using round-trip distance and time, the Gathering burn-rate fact, stack headroom, and tool wear. Anchors can mark route junctions, portals, bridges, tunnels, shafts, and frontiers. On close, promoteToParent preserves reusable routes. You may follow one to its frontier and weigh the Exploration drain fact and revisited sectors before extending it. setDetour accepts resumeAnchorId and clearDetour ends the detour.${blueprintsEnabled ? " The spatial-blueprint package provides blueprint__design and blueprint__plan for multi-cell layouts." : ""}`,
       documents: [],
     },
     documents: [],
@@ -4095,7 +4116,7 @@ export async function createSessionRuntime(
       "resource-access",
       "workspace-planning",
       "memory-access",
-      "spatial-blueprint",
+      ...(blueprintsEnabled ? ["spatial-blueprint"] : []),
       ...(input.additionalPreloadedPackageIds ?? []),
     ]),
   ];
@@ -4108,7 +4129,7 @@ export async function createSessionRuntime(
         createSkillToolPackage({ skillDerivationEnabled }),
         workspacePlanningPackage,
         memoryAccessPackage,
-        spatialBlueprintPackage,
+        ...(blueprintsEnabled ? [spatialBlueprintPackage] : []),
         ...(input.additionalToolPackages ?? []),
       ],
       // Preload baseline skill/resource/workspace/memory/spatial packages plus
@@ -4471,7 +4492,7 @@ export async function createSessionRuntime(
     runObservations: {
       read: ({ sessionId, reasoningMode }): readonly ContextSignal[] => {
         const ready = input.host.readHealth().state === "ready";
-        if (ready) {
+        if (ready && blueprintsEnabled) {
           void cognition.patrolCompletedBlueprints({ anchors: readNearbyPatrolAnchors(sessionId) }).catch(() => undefined);
         }
         const out: ContextSignal[] =
@@ -4563,111 +4584,113 @@ export async function createSessionRuntime(
             createdAt: progression.observedAt,
           });
         }
-        const allActiveBlueprints = cognition.readActiveBlueprints();
-        const integrityAlerts = readNearbyIntegrityAlerts();
-        const integrityAlertIds =
-          integrityAlerts.length === 0
-            ? undefined
-            : new Set(integrityAlerts.map(({ blueprintId }) => blueprintId));
-        const activeBlueprints = readNearbyActiveBlueprints(sessionId, integrityAlertIds);
-        const blueprintTail = formatActiveBlueprintsTail(
-          activeBlueprints,
-          integrityAlertIds,
-          acceptedSubgradeMaterials,
-        );
-        if (blueprintTail !== undefined) {
-          const latestUpdatedAt = activeBlueprints.reduce(
-            (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
-            0
+        const allActiveBlueprints = blueprintsEnabled ? cognition.readActiveBlueprints() : [];
+        const designJobs = blueprintsEnabled ? cognition.readBlueprintDesignJobs() : [];
+        if (blueprintsEnabled) {
+          const integrityAlerts = readNearbyIntegrityAlerts();
+          const integrityAlertIds =
+            integrityAlerts.length === 0
+              ? undefined
+              : new Set(integrityAlerts.map(({ blueprintId }) => blueprintId));
+          const activeBlueprints = readNearbyActiveBlueprints(sessionId, integrityAlertIds);
+          const blueprintTail = formatActiveBlueprintsTail(
+            activeBlueprints,
+            integrityAlertIds,
+            acceptedSubgradeMaterials,
           );
-          out.push({
-            id: "blueprint:active",
-            kind: "observation" as const,
-            summary: blueprintTail,
-            source: "spatial_blueprint",
-            createdAt: latestUpdatedAt || clock(),
-          });
-        }
-        if (integrityAlerts.length > 0) {
-          const hasClearanceDamage = integrityAlerts.some((alert) => alert.obstructedEmptyCount);
-          const header = !hasClearanceDamage ? "Observed structural damage."
-            : integrityAlerts.some((alert) => alert.breachedSolidCount) ? "Observed structural damage and clearance obstruction." : "Observed clearance obstruction.";
-          const lines = integrityAlerts.slice(0, 3).map((alert) => {
-            const missing = Object.entries(alert.missingByMaterial).slice(0, 3)
-              .map(([material, count]) => `${material} x${count}`).join(", ");
-            const sample = alert.sampleCoords.slice(0, 3).map(({ x, y, z }) => `(${x},${y},${z})`).join(", ");
-            const reopened = `${alert.blueprintId} ${JSON.stringify(alert.title)} reopened. `;
-            const structural = `${alert.breachedSolidCount}/${alert.baselineSolidCount} solid cells breached (${(alert.integrityRatio * 100).toFixed(1)}% intact). Missing ${missing}`;
-            if (!alert.obstructedEmptyCount) return `${reopened}${structural} at e.g. ${sample}.`;
-            const blockedMaterials = Object.entries(alert.obstructedByMaterial ?? {}).slice(0, 3)
-              .map(([material, count]) => `${material} x${count}`).join(", ");
-            const clearance = `${alert.obstructedEmptyCount} required empty cell(s) blocked (${blockedMaterials})`;
-            return alert.breachedSolidCount ? `${reopened}${structural}. ${clearance}. Example affected cells: ${sample}.`
-              : `${reopened}${clearance} at e.g. ${sample}.`;
-          });
-          if (integrityAlerts.length > lines.length) lines.push(`${integrityAlerts.length - lines.length} more affected blueprints.`);
-          out.push({
-            id: "blueprint:integrity",
-            kind: "observation",
-            summary: `${header} ${lines.join("\n")} You can repair with next_batch or retire with abandon.`,
-            source: "spatial_blueprint_integrity",
-            createdAt: Math.max(...integrityAlerts.map(({ detectedAt }) => detectedAt)),
-          });
-        }
-        const apronReports = readNearbyApronReports();
-        if (apronReports.length > 0) {
-          const displayedAprons = apronReports.slice(0, 3);
-          const hasFacilityApron = displayedAprons.some(({ blueprintId }) => !blueprintId.startsWith("anchor:"));
-          const lines = displayedAprons.map((report) =>
-            `${report.blueprintId} ${JSON.stringify(report.title)}: ${formatFacilityApronDetails(report)}`);
-          const more = apronReports.length > lines.length ? ` (+${apronReports.length - lines.length} more locations)` : "";
-          const apronBatchOption = hasFacilityApron
-            ? 'blueprint__plan(operation:"apron_batch") for reachable fill/clear steps, '
-            : "";
-          out.push({
-            id: "blueprint:apron_terrain",
-            kind: "observation",
-            source: "spatial_blueprint_apron",
-            summary: "Observed rough perimeter terrain (1..6 cells outside completed facility or route anchor bounds): " +
-              `${lines.join(" | ")}${more}. Optional if you choose to address it: blueprint__design on a bounded patch siteBounds, ` +
-              `${apronBatchOption}direct block placement/removal, setDetour, or context__agenda.`,
-            createdAt: Math.max(...apronReports.map(({ detectedAt }) => detectedAt)),
-          });
-        }
-        const cultivationReports = readNearbyCultivationReports();
-        if (cultivationReports.length > 0) {
-          const hasInProgressPlot = cultivationReports.some(({ blueprintId }) =>
-            allActiveBlueprints.some((bp) => bp.blueprintId === blueprintId && bp.status === "in_progress"));
-          const carriedCounts = readFreshCarriedCounts();
-          const lines = cultivationReports.slice(0, 3).map((report) =>
-            `${report.blueprintId} ${JSON.stringify(report.title)}: ${formatBlueprintCultivationDetails(report, false, carriedCounts)}`);
-          const more = cultivationReports.length > lines.length ? ` (+${cultivationReports.length - lines.length} more locations)` : "";
-          out.push({
-            id: "blueprint:cultivation",
-            kind: "observation",
-            source: "spatial_blueprint_cultivation",
-            summary: cultivationReports.some(({ substrateTotal }) => substrateTotal > 0)
-              ? `Observed ${hasInProgressPlot ? "" : "completed "}blueprint plot state: ${lines.join(" | ")}${more}. ` +
-                "Factual facility state only; replanting bare substrate cells, harvesting mature crops, restoring minor missing cells, setDetour, or context__agenda is optional."
-              : `Observed completed blueprint maintenance state: ${lines.join(" | ")}${more}. ` +
-                "Factual facility state only; restoring minor missing or blocked cells, setDetour, or context__agenda is optional.",
-            createdAt: Math.max(...cultivationReports.map(({ detectedAt }) => detectedAt)),
-          });
-        }
-        const designJobs = cognition.readBlueprintDesignJobs();
-        const designJobsTail = formatBlueprintDesignJobsTail(designJobs, clock());
-        if (designJobsTail !== undefined) {
-          const latestJobUpdatedAt = designJobs.reduce(
-            (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
-            0
-          );
-          out.push({
-            id: "blueprint:design_jobs",
-            kind: "observation" as const,
-            summary: designJobsTail,
-            source: "spatial_blueprint_design",
-            createdAt: latestJobUpdatedAt || clock(),
-          });
+          if (blueprintTail !== undefined) {
+            const latestUpdatedAt = activeBlueprints.reduce(
+              (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
+              0
+            );
+            out.push({
+              id: "blueprint:active",
+              kind: "observation" as const,
+              summary: blueprintTail,
+              source: "spatial_blueprint",
+              createdAt: latestUpdatedAt || clock(),
+            });
+          }
+          if (integrityAlerts.length > 0) {
+            const hasClearanceDamage = integrityAlerts.some((alert) => alert.obstructedEmptyCount);
+            const header = !hasClearanceDamage ? "Observed structural damage."
+              : integrityAlerts.some((alert) => alert.breachedSolidCount) ? "Observed structural damage and clearance obstruction." : "Observed clearance obstruction.";
+            const lines = integrityAlerts.slice(0, 3).map((alert) => {
+              const missing = Object.entries(alert.missingByMaterial).slice(0, 3)
+                .map(([material, count]) => `${material} x${count}`).join(", ");
+              const sample = alert.sampleCoords.slice(0, 3).map(({ x, y, z }) => `(${x},${y},${z})`).join(", ");
+              const reopened = `${alert.blueprintId} ${JSON.stringify(alert.title)} reopened. `;
+              const structural = `${alert.breachedSolidCount}/${alert.baselineSolidCount} solid cells breached (${(alert.integrityRatio * 100).toFixed(1)}% intact). Missing ${missing}`;
+              if (!alert.obstructedEmptyCount) return `${reopened}${structural} at e.g. ${sample}.`;
+              const blockedMaterials = Object.entries(alert.obstructedByMaterial ?? {}).slice(0, 3)
+                .map(([material, count]) => `${material} x${count}`).join(", ");
+              const clearance = `${alert.obstructedEmptyCount} required empty cell(s) blocked (${blockedMaterials})`;
+              return alert.breachedSolidCount ? `${reopened}${structural}. ${clearance}. Example affected cells: ${sample}.`
+                : `${reopened}${clearance} at e.g. ${sample}.`;
+            });
+            if (integrityAlerts.length > lines.length) lines.push(`${integrityAlerts.length - lines.length} more affected blueprints.`);
+            out.push({
+              id: "blueprint:integrity",
+              kind: "observation",
+              summary: `${header} ${lines.join("\n")} You can repair with next_batch or retire with abandon.`,
+              source: "spatial_blueprint_integrity",
+              createdAt: Math.max(...integrityAlerts.map(({ detectedAt }) => detectedAt)),
+            });
+          }
+          const apronReports = readNearbyApronReports();
+          if (apronReports.length > 0) {
+            const displayedAprons = apronReports.slice(0, 3);
+            const hasFacilityApron = displayedAprons.some(({ blueprintId }) => !blueprintId.startsWith("anchor:"));
+            const lines = displayedAprons.map((report) =>
+              `${report.blueprintId} ${JSON.stringify(report.title)}: ${formatFacilityApronDetails(report)}`);
+            const more = apronReports.length > lines.length ? ` (+${apronReports.length - lines.length} more locations)` : "";
+            const apronBatchOption = hasFacilityApron
+              ? 'blueprint__plan(operation:"apron_batch") for reachable fill/clear steps, '
+              : "";
+            out.push({
+              id: "blueprint:apron_terrain",
+              kind: "observation",
+              source: "spatial_blueprint_apron",
+              summary: "Observed rough perimeter terrain (1..6 cells outside completed facility or route anchor bounds): " +
+                `${lines.join(" | ")}${more}. Optional if you choose to address it: blueprint__design on a bounded patch siteBounds, ` +
+                `${apronBatchOption}direct block placement/removal, setDetour, or context__agenda.`,
+              createdAt: Math.max(...apronReports.map(({ detectedAt }) => detectedAt)),
+            });
+          }
+          const cultivationReports = readNearbyCultivationReports();
+          if (cultivationReports.length > 0) {
+            const hasInProgressPlot = cultivationReports.some(({ blueprintId }) =>
+              allActiveBlueprints.some((bp) => bp.blueprintId === blueprintId && bp.status === "in_progress"));
+            const carriedCounts = readFreshCarriedCounts();
+            const lines = cultivationReports.slice(0, 3).map((report) =>
+              `${report.blueprintId} ${JSON.stringify(report.title)}: ${formatBlueprintCultivationDetails(report, false, carriedCounts)}`);
+            const more = cultivationReports.length > lines.length ? ` (+${cultivationReports.length - lines.length} more locations)` : "";
+            out.push({
+              id: "blueprint:cultivation",
+              kind: "observation",
+              source: "spatial_blueprint_cultivation",
+              summary: cultivationReports.some(({ substrateTotal }) => substrateTotal > 0)
+                ? `Observed ${hasInProgressPlot ? "" : "completed "}blueprint plot state: ${lines.join(" | ")}${more}. ` +
+                  "Factual facility state only; replanting bare substrate cells, harvesting mature crops, restoring minor missing cells, setDetour, or context__agenda is optional."
+                : `Observed completed blueprint maintenance state: ${lines.join(" | ")}${more}. ` +
+                  "Factual facility state only; restoring minor missing or blocked cells, setDetour, or context__agenda is optional.",
+              createdAt: Math.max(...cultivationReports.map(({ detectedAt }) => detectedAt)),
+            });
+          }
+          const designJobsTail = formatBlueprintDesignJobsTail(designJobs, clock());
+          if (designJobsTail !== undefined) {
+            const latestJobUpdatedAt = designJobs.reduce(
+              (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
+              0
+            );
+            out.push({
+              id: "blueprint:design_jobs",
+              kind: "observation" as const,
+              summary: designJobsTail,
+              source: "spatial_blueprint_design",
+              createdAt: latestJobUpdatedAt || clock(),
+            });
+          }
         }
         if (
           skills.skillAuthor !== undefined &&
@@ -4943,7 +4966,7 @@ export async function createSessionRuntime(
             input.onSignal?.(signal);
           },
         })(context),
-        blueprintDesignEvents,
+        ...(blueprintsEnabled ? [blueprintDesignEvents] : []),
         ...(input.additionalSources?.(context) ?? []),
       ],
       wakeupDelivery: input.stores.wakeupDelivery,
@@ -4976,9 +4999,9 @@ export async function createSessionRuntime(
         const force = trigger.type === "game_event" && isExplosionEventName(trigger.event);
         if (force) {
           lastExplosionAt = clock();
-          cognition.invalidateBlueprintPatrol();
+          if (blueprintsEnabled) cognition.invalidateBlueprintPatrol();
         }
-        const patrol = !cognition.needsBlueprintPatrolRefresh()
+        const patrol = blueprintsEnabled && !cognition.needsBlueprintPatrolRefresh()
           ? cognition.patrolCompletedBlueprints({
               force: false, anchors: readNearbyPatrolAnchors(observation.sessionId),
             }).catch(() => undefined)
@@ -5150,7 +5173,10 @@ export async function createSessionRuntime(
             : input.skillMetrics.wrapTools(wrappedAdditionalTools, resolveMetricSkill)),
       ],
       accessPolicy:
-        input.accessPolicy ?? createToolAccessPolicy(),
+        input.accessPolicy ??
+        createToolAccessPolicy({
+          allowedTools: resolveDefaultAllowedTools({ blueprintsEnabled }),
+        }),
       ...(input.skillMetrics?.recordInvalidArguments === undefined ? {} : {
         onInvalidArguments: (call, context, message) =>
           input.skillMetrics?.recordInvalidArguments?.(call, context, message, resolveMetricSkill),
@@ -5163,6 +5189,18 @@ export async function createSessionRuntime(
       const readRuntimeFacts = (sid: string) => {
         const baseFacts = baseReadRuntimeFacts?.(sid);
         const accessFact = baseFacts?.localAccessFrictionFact ?? readSpatialDwell(sid)?.localAccessFrictionFact;
+        const horizontalBearingLabels =
+          baseFacts?.horizontalBearingLabels ?? environmentFacts.horizontalBearingLabels;
+        if (!blueprintsEnabled) {
+          if (accessFact === undefined && horizontalBearingLabels === undefined) {
+            return baseFacts;
+          }
+          return {
+            ...baseFacts,
+            ...(horizontalBearingLabels === undefined ? {} : { horizontalBearingLabels }),
+            ...(accessFact === undefined ? {} : { localAccessFrictionFact: accessFact }),
+          };
+        }
         const placed = aggregatePlacedBlueprintMaterials(
           cognition.readActiveBlueprints()
         );
@@ -5207,8 +5245,6 @@ export async function createSessionRuntime(
               ? `Cultivated plot fact: space total ${totalSpaceSubstrate} substrate cells across ${allSpaceCultivation.length} ${allSpaceCultivation.length === 1 ? "plot" : "plots"} (${allSpaceCultivation.slice(0, 3).map((r) => `${r.blueprintId}:${r.substrateTotal}`).join(", ")}).`
               : undefined
         );
-        const horizontalBearingLabels =
-          baseFacts?.horizontalBearingLabels ?? environmentFacts.horizontalBearingLabels;
         if (
           placed.size === 0 &&
           facilityPerimeterFact === undefined &&
@@ -6036,15 +6072,19 @@ export async function createSessionRuntime(
       resolveSkillHandle: (handle) => activeHandles?.resolveSkillRef(handle),
       listReflexSkillContracts: () => skills.listReflexSkillContracts(),
       refreshReflexCache,
-      readBlueprintProgressState: () => {
-        const matchedById: Record<string, number> = {};
-        for (const record of cognition.readActiveBlueprints()) {
-          if (record.progress !== undefined) {
-            matchedById[record.blueprintId] = record.progress.matchedCells;
+      ...(blueprintsEnabled
+        ? {
+            readBlueprintProgressState: () => {
+              const matchedById: Record<string, number> = {};
+              for (const record of cognition.readActiveBlueprints()) {
+                if (record.progress !== undefined) {
+                  matchedById[record.blueprintId] = record.progress.matchedCells;
+                }
+              }
+              return { matchedById, lastCompletedAt: lastBlueprintCompletedAt };
+            },
           }
-        }
-        return { matchedById, lastCompletedAt: lastBlueprintCompletedAt };
-      },
+        : {}),
       consumeClosedStageBoundary: () => {
         const id = pendingClosedStageBoundaryId;
         pendingClosedStageBoundaryId = undefined;

@@ -45,6 +45,7 @@ const CODE_MESSAGES: Readonly<Record<string, MessageKey>> = {
   too_many_streams: "error.too_many_streams",
   voxel_map_not_found: "error.voxel_map_not_found",
   blueprint_not_found: "error.blueprint_not_found",
+  blueprints_unsupported: "error.blueprints_unsupported",
   voxel_map_capacity: "error.voxel_map_capacity",
   voxel_map_unsupported: "error.voxel_map_unsupported",
   session_running: "error.session_running",

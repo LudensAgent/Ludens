@@ -26,15 +26,21 @@ export function BlueprintsPage({ sessionKey, blueprintId }: { readonly sessionKe
   const input = useRef<HTMLInputElement>(null);
   const reader = useRef<FileReader | null>(null);
   const sessions = useResource((signal) => api.listSessions({ limit: 200 }, { signal }), [api, refresh]);
-  const index = useResource((signal) => sessionKey
-    ? api.listSessionBlueprints(sessionKey, { signal }) : Promise.resolve(undefined), [api, sessionKey, refresh]);
-  const list = index.data?.sessionKey === sessionKey ? index.data : undefined;
-  const activeId = blueprintId ?? list?.blueprints.find((b) => b.status === "in_progress")?.blueprintId ?? list?.blueprints[0]?.blueprintId;
-  const detail = useResource((signal) => sessionKey && activeId
-    ? api.getSessionBlueprint(sessionKey, activeId, { signal }) : Promise.resolve(undefined), [api, sessionKey, activeId, refresh]);
+  const items = sessions.data?.items ?? [];
+  const blueprintSessions = items.filter((s) => s.supportsBlueprints !== false);
+  const selectedSession = sessionKey ? items.find((s) => s.sessionKey === sessionKey) : undefined;
+  const unsupportedSession = selectedSession?.supportsBlueprints === false;
+  const sessionsResolved = sessions.data !== undefined || sessions.error !== undefined;
+  const canQueryRemote = Boolean(sessionKey) && sessionsResolved && !unsupportedSession;
+  const index = useResource((signal) => canQueryRemote
+    ? api.listSessionBlueprints(sessionKey!, { signal }) : Promise.resolve(undefined), [api, sessionKey, canQueryRemote, refresh]);
+  const list = !unsupportedSession && index.data?.sessionKey === sessionKey ? index.data : undefined;
+  const activeId = unsupportedSession ? undefined : blueprintId ?? list?.blueprints.find((b) => b.status === "in_progress")?.blueprintId ?? list?.blueprints[0]?.blueprintId;
+  const detail = useResource((signal) => canQueryRemote && activeId
+    ? api.getSessionBlueprint(sessionKey!, activeId, { signal }) : Promise.resolve(undefined), [api, sessionKey, activeId, canQueryRemote, refresh]);
   const remote = isApiError(detail.error) && detail.error.status === 404 ? undefined : detail.data;
   const plan = sessionKey === undefined ? local
-    : remote?.sessionKey === sessionKey && remote.blueprint.blueprintId === activeId ? remote.blueprint : undefined;
+    : !unsupportedSession && remote?.sessionKey === sessionKey && remote.blueprint.blueprintId === activeId ? remote.blueprint : undefined;
 
   useEffect(() => {
     if (!sessionKey || blueprintId !== undefined || !activeId) return;
@@ -70,10 +76,9 @@ export function BlueprintsPage({ sessionKey, blueprintId }: { readonly sessionKe
     };
     next.readAsText(file);
   }
-  const items = sessions.data?.items ?? [];
-  const readError = sessions.error ?? (sessionKey ? index.error ?? detail.error : undefined);
+  const readError = sessions.error ?? (sessionKey && !unsupportedSession ? index.error ?? detail.error : undefined);
   const problem = fileError || (readError ? describeApiError(readError) : "");
-  const pending = !!sessionKey && !plan && (index.loading || detail.loading);
+  const pending = !!sessionKey && !unsupportedSession && !plan && (!sessionsResolved || index.loading || detail.loading);
   return (
     <section aria-label={tr("空间蓝图工具", "Spatial Blueprints Tool")} className={`voxel-atlas-root ${styles.studio}`}
       data-dragging={dragging || undefined}
@@ -89,8 +94,8 @@ export function BlueprintsPage({ sessionKey, blueprintId }: { readonly sessionKe
             <select aria-label={tr("选择 Session", "Select Session")} data-role="session-select" value={sessionKey ?? ""}
               onChange={(e) => { window.location.hash = studioHash(e.target.value); }}>
               <option value="">{local ? tr("本地文件", "Local file") : tr("选择 Session", "Select Session")}</option>
-              {sessionKey && !items.some((s) => s.sessionKey === sessionKey) && <option value={sessionKey}>{sessionKey}</option>}
-              {items.map((s) => <option key={s.sessionKey} value={s.sessionKey}>{s.sessionKey}</option>)}
+              {sessionKey && !blueprintSessions.some((s) => s.sessionKey === sessionKey) && <option value={sessionKey}>{sessionKey}</option>}
+              {blueprintSessions.map((s) => <option key={s.sessionKey} value={s.sessionKey}>{s.sessionKey}</option>)}
             </select>
           </label>
           <label><span>{tr("蓝图", "Blueprint")}</span>
@@ -118,7 +123,7 @@ export function BlueprintsPage({ sessionKey, blueprintId }: { readonly sessionKe
       <BlueprintWorkbench key={JSON.stringify([sessionKey, plan?.blueprintId, plan?.revision, plan?.bounds])}
         plan={plan} jobs={list?.designJobs ?? []} sessionKey={sessionKey}
         worldId={items.find((s) => s.sessionKey === sessionKey)?.world?.worldId} refresh={refresh}
-        emptyMessage={pending ? tr("正在读取空间蓝图…", "Loading spatial blueprint…") : sessionKey ? tr("此 Session 暂无可显示的蓝图", "No blueprints available for this session") : tr("选择 Session 或导入本地蓝图", "Select a session or import a local blueprint")} />
+        emptyMessage={pending ? tr("正在读取空间蓝图…", "Loading spatial blueprint…") : unsupportedSession ? tr("该 Session 使用的游戏适配器未启用空间蓝图功能", "Spatial blueprints are not enabled for this session's game adapter") : sessionKey ? tr("此 Session 暂无可显示的蓝图", "No blueprints available for this session") : tr("选择 Session 或导入本地蓝图", "Select a session or import a local blueprint")} />
       {dragging && <div className={styles.dropHint}>{tr("松开以导入本地蓝图", "Drop to import local blueprint")}</div>}
     </section>
   );

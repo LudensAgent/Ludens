@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { createToolAccessPolicy, DEFAULT_ALLOWED_TOOLS } from "@ludensagent/composition/access-policy";
+import {
+  BLUEPRINT_TOOL_NAME_SET,
+  createToolAccessPolicy,
+  DEFAULT_ALLOWED_TOOLS,
+  resolveDefaultAllowedTools,
+} from "@ludensagent/composition/access-policy";
 import { SCHEDULE_WAKEUP_TOOL_NAME } from "@ludensagent/composition/wakeups";
 import {
   createSessionGrantAuthority,
@@ -291,6 +296,36 @@ describe("createToolAccessPolicy", () => {
         })
       ).allowed,
       false
+    );
+  });
+
+  it("filters blueprint and skill-derivation tools via resolveDefaultAllowedTools", async () => {
+    assert.equal(resolveDefaultAllowedTools(), DEFAULT_ALLOWED_TOOLS);
+    const noBlueprints = resolveDefaultAllowedTools({ blueprintsEnabled: false });
+    assert.equal(noBlueprints.some((name) => BLUEPRINT_TOOL_NAME_SET.has(name)), false);
+    const noDerivation = resolveDefaultAllowedTools({
+      skillDerivationEnabled: false,
+      blueprintsEnabled: false,
+    });
+    assert.equal(noDerivation.includes("skill__manage"), false);
+    assert.equal(noDerivation.includes("blueprint__plan"), false);
+    const policy = createToolAccessPolicy({ allowedTools: noBlueprints });
+    for (const toolName of ["blueprint__plan", "blueprint__design"]) {
+      const result = await policy.check({
+        tool: { name: toolName } as never,
+        context: {} as never,
+      });
+      assert.equal(result.allowed, false, toolName);
+      if (!result.allowed) {
+        assert.equal(result.code, "permission_denied", toolName);
+      }
+    }
+    assert.deepEqual(
+      await policy.check({
+        tool: { name: "context__workspace" } as never,
+        context: {} as never,
+      }),
+      { allowed: true }
     );
   });
 });

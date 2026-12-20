@@ -608,3 +608,40 @@ describe("response validation", () => {
     }
   });
 });
+
+describe("supportsBlueprints capability validation", () => {
+  it("parses boolean supportsBlueprints on catalog entries and session states and rejects non-booleans", () => {
+    const catalogBase = {
+      packageId: "ludens.stellaris",
+      packageVersion: "0.1.0",
+      adapterId: "stellaris",
+      gameId: "stellaris",
+      moduleId: "@ludensagent/stellaris-adapter",
+      runtimeVersion: "0.1.0",
+      moduleDigest: "m1",
+      manifestDigest: "f1",
+      state: "enabled",
+      allowlist: null,
+      upgradeAvailable: false,
+    };
+    expect(
+      parseCatalogEntry({ ...catalogBase, supportsBlueprints: false }).supportsBlueprints
+    ).toBe(false);
+    expect(
+      parseCatalogEntry({ ...catalogBase, supportsBlueprints: true }).supportsBlueprints
+    ).toBe(true);
+    expect(() =>
+      parseCatalogEntry({ ...catalogBase, supportsBlueprints: "yes" })
+    ).toThrow(ResponseValidationError);
+
+    expect(
+      parseSessionState({ ...sessionStateSample, supportsBlueprints: false }).supportsBlueprints
+    ).toBe(false);
+    expect(
+      parseSessionState({ ...sessionStateSample, supportsBlueprints: true }).supportsBlueprints
+    ).toBe(true);
+    expect(() =>
+      parseSessionState({ ...sessionStateSample, supportsBlueprints: 1 })
+    ).toThrow(ResponseValidationError);
+  });
+});

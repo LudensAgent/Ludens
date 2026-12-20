@@ -11,7 +11,9 @@ import type {
   GamePackageManifestIdentity,
 } from "@ludensagent/composition/adapter-module";
 import {
+  BLUEPRINT_CAPABILITY,
   createAdapterModuleValidator,
+  resolveAdapterBlueprintSupport,
   resolveAdapterSpatialOptions,
 } from "@ludensagent/composition/adapter-module";
 import type { ExecutionBindingRef, SkillAdapterPort } from "@ludensagent/execution";
@@ -1171,6 +1173,114 @@ describe("resolveAdapterSpatialOptions", () => {
         pattern,
         label
       );
+    }
+  });
+});
+
+describe("resolveAdapterBlueprintSupport", () => {
+  const validSpec = {
+    domainId: "voxel.test",
+    representation: "voxel-3d",
+    designPrompt: "Factual placement rules.",
+  } as const;
+
+  it("enables spatial blueprints strictly when blueprintDesign is supplied and fails closed on contradictions", () => {
+    const validCases: readonly {
+      readonly label: string;
+      readonly module: Pick<GameAdapterModule, "capabilities" | "blueprintDesign">;
+      readonly expected: boolean;
+    }[] = [
+      {
+        label: "omits blueprintDesign (default off)",
+        module: { capabilities: { supported: ["skill"], unsupported: [] } },
+        expected: false,
+      },
+      {
+        label: "declares blueprint unsupported without blueprintDesign",
+        module: {
+          capabilities: { supported: ["skill"], unsupported: [BLUEPRINT_CAPABILITY] },
+        },
+        expected: false,
+      },
+      {
+        label: "supplies blueprintDesign without explicit capability token",
+        module: {
+          capabilities: { supported: ["skill", "spatial"], unsupported: [] },
+          blueprintDesign: validSpec,
+        },
+        expected: true,
+      },
+      {
+        label: "supplies blueprintDesign with blueprint in capabilities.supported",
+        module: {
+          capabilities: { supported: ["skill", BLUEPRINT_CAPABILITY], unsupported: [] },
+          blueprintDesign: validSpec,
+        },
+        expected: true,
+      },
+    ];
+    for (const tc of validCases) {
+      assert.equal(resolveAdapterBlueprintSupport(tc.module), tc.expected, tc.label);
+    }
+
+    const invalidCases: readonly [
+      string,
+      Pick<GameAdapterModule, "capabilities" | "blueprintDesign">,
+      RegExp,
+    ][] = [
+      [
+        "supported without blueprintDesign",
+        { capabilities: { supported: [BLUEPRINT_CAPABILITY], unsupported: [] } },
+        /supported without supplying blueprintDesign/,
+      ],
+      [
+        "unsupported with blueprintDesign",
+        {
+          capabilities: { supported: [], unsupported: [BLUEPRINT_CAPABILITY] },
+          blueprintDesign: validSpec,
+        },
+        /unsupported while supplying blueprintDesign/,
+      ],
+      [
+        "both supported and unsupported",
+        {
+          capabilities: {
+            supported: [BLUEPRINT_CAPABILITY],
+            unsupported: [BLUEPRINT_CAPABILITY],
+          },
+          blueprintDesign: validSpec,
+        },
+        /both supported and unsupported/,
+      ],
+      [
+        "non-object blueprintDesign",
+        {
+          capabilities: { supported: [], unsupported: [] },
+          blueprintDesign: "bad" as never,
+        },
+        /blueprintDesign must be an object/,
+      ],
+      [
+        "empty blueprintDesign.designPrompt",
+        {
+          capabilities: { supported: [], unsupported: [] },
+          blueprintDesign: { ...validSpec, designPrompt: "   " },
+        },
+        /blueprintDesign\.designPrompt must be a non-empty string/,
+      ],
+    ];
+    const validator = createAdapterModuleValidator();
+    for (const [label, candidate, pattern] of invalidCases) {
+      assert.throws(() => resolveAdapterBlueprintSupport(candidate), pattern, label);
+      const result = validator.validate({
+        ...validInput(),
+        module: { ...baseModule(), ...candidate },
+      });
+      assert.equal(result.valid, false, `${label}: validator must reject`);
+      if (!result.valid) {
+        assert.equal(result.code, "invalid_input", label);
+        assert.match(result.reason, pattern, label);
+      }
     }
   });
 });

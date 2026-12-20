@@ -228,3 +228,25 @@ test("examples/games persona and profile templates validate cleanly and stay ali
     assert.equal(retro?.thinkingGuidance, DEFAULT_RETROSPECTIVE_THINKING_GUIDANCE, `${game}: retrospective thinkingGuidance`);
   }
 });
+
+test("omits spatial blueprint guidance from the system prompt when blueprintsEnabled is false", () => {
+  const withoutBlueprints = createCompositionPrompts("Archon", {
+    blueprintsEnabled: false,
+  });
+  const fast = withoutBlueprints.systemPrompt({
+    profile: { mode: "fast" },
+  } as ContextPromptInput);
+  const deliberate = withoutBlueprints.systemPrompt({
+    profile: { mode: "deliberate" },
+  } as ContextPromptInput);
+  assert.equal(fast, deliberate, "system prompt must remain mode-invariant");
+  assert.doesNotMatch(fast, /blueprint__design|blueprint__plan|siteBounds/);
+  assert.match(fast, /Evidence rules:/);
+  assert.match(fast, /You choose goals, methods, trade-offs/);
+
+  const withBlueprints = createCompositionPrompts("Archon", {
+    blueprintsEnabled: true,
+  }).systemPrompt({ profile: { mode: "fast" } } as ContextPromptInput);
+  assert.match(withBlueprints, /blueprint__design/);
+  assert.ok(withBlueprints.length > fast.length);
+});

@@ -397,6 +397,8 @@ export interface CatalogEntry {
   readonly allowlist: PackageAllowlistEntry | null;
   /** Catalog digest or manifest digest no longer matches the record. */
   readonly upgradeAvailable: boolean;
+  /** True when the adapter module opts into Ludens's spatial blueprint subsystem. */
+  readonly supportsBlueprints: boolean;
 }
 
 export interface PackageRegistrationDetail {

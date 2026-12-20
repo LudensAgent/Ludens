@@ -817,6 +817,26 @@ describe("package loader", () => {
         "asset_invalid",
         /learningSignals/
       );
+      await expectFailure(
+        {
+          ...REFERENCE,
+          blueprintDesign: "invalid" as never,
+        },
+        "identity_mismatch",
+        /blueprintDesign must be an object/
+      );
+      await expectFailure(
+        {
+          ...REFERENCE,
+          blueprintDesign: {
+            domainId: "test",
+            representation: "voxel-3d",
+            designPrompt: "   ",
+          },
+        },
+        "identity_mismatch",
+        /blueprintDesign\.designPrompt/
+      );
     });
 
     await t.test("unexpected failures become failed plans", async () => {

@@ -410,3 +410,61 @@ describe("blueprint REST boundary", () => {
     expect(() => parse(payload)).toThrow(ResponseValidationError);
   });
 });
+
+it("hides blueprint links for non-blueprint sessions and handles unsupported sessions in Blueprint Studio", async () => {
+  const supported = { ...sessionStateSample, sessionKey: "mc-1", supportsBlueprints: true };
+  const unsupported = { ...sessionStateSample, sessionKey: "stellaris-1", supportsBlueprints: false };
+  const respond = (url: string) => {
+    if (/\/sessions\?/.test(url)) return jsonResponse({ items: [supported, unsupported] });
+    if (url.endsWith("/sessions/stellaris-1")) {
+      const detail = sampleBodyFor("/api/v1/sessions/alpha", "GET") as { state: typeof sessionStateSample };
+      return jsonResponse({ ...detail, state: unsupported });
+    }
+    if (url.endsWith("/sessions/stellaris-1/blueprints")) {
+      return jsonResponse({ error: { code: "blueprints_unsupported", message: "unsupported" } }, 422);
+    }
+    return undefined;
+  };
+  const calls = await openConsole("#/sessions", respond);
+  expect(host.querySelector('main a[href="#/blueprints?session=mc-1"]')).not.toBeNull();
+  expect(host.querySelector('main a[href="#/blueprints?session=stellaris-1"]')).toBeNull();
+
+  await go("#/sessions/stellaris-1");
+  expect(host.querySelector('main a[href="#/blueprints?session=stellaris-1"]')).toBeNull();
+
+  await go("#/blueprints");
+  const options = [...host.querySelectorAll<HTMLOptionElement>('select[data-role="session-select"] option')]
+    .map((el) => el.value);
+  expect(options).toContain("mc-1");
+  expect(options).not.toContain("stellaris-1");
+
+  const callsBeforeDeepLink = calls.length;
+  await go("#/blueprints?session=stellaris-1");
+  expect(host.textContent).toContain("该 Session 使用的游戏适配器未启用空间蓝图功能");
+  expect(
+    calls.slice(callsBeforeDeepLink).filter((url) => url.endsWith("/sessions/stellaris-1/blueprints"))
+  ).toHaveLength(0);
+});
+
+it("skips blueprint API requests on a cold deep link to an unsupported session", async () => {
+  const unsupported = { ...sessionStateSample, sessionKey: "stellaris-1", supportsBlueprints: false };
+  const calls = await openConsole("#/blueprints?session=stellaris-1&id=bp-1", (url) => {
+    if (/\/sessions\?/.test(url)) return jsonResponse({ items: [unsupported] });
+    if (url.includes("/sessions/stellaris-1/blueprints")) {
+      return jsonResponse({ error: { code: "blueprints_unsupported", message: "unsupported" } }, 422);
+    }
+    return undefined;
+  });
+  expect(host.textContent).toContain("该 Session 使用的游戏适配器未启用空间蓝图功能");
+  expect(calls.filter((url) => url.includes("/sessions/stellaris-1/blueprints"))).toHaveLength(0);
+});
+
+it("renders a localized error when a direct blueprints request returns 422 blueprints_unsupported", async () => {
+  await openConsole("#/blueprints?session=ghost", (url) => {
+    if (url.endsWith("/sessions/ghost/blueprints")) {
+      return jsonResponse({ error: { code: "blueprints_unsupported", message: "not supported" } }, 422);
+    }
+    return undefined;
+  });
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain("该 Session 使用的游戏适配器未启用空间蓝图功能");
+});

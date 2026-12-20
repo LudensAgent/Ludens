@@ -393,9 +393,11 @@ export interface GameAdapterModule {
   readonly learningSignals?: readonly LearningSignalDeclaration[];
   /**
    * Optional factual domain design specification injected into Ludens's
-   * isolated L5 blueprint-design subagent (`blueprint__design`). Supplies
-   * domain mechanics prompt and optional static feasibility validation while
-   * keeping Ludens Core and Composition 100% game-agnostic.
+   * spatial blueprint subsystem (`blueprint__design` and `blueprint__plan`).
+   * Supplying `blueprintDesign` opts this adapter into Ludens's spatial
+   * blueprint planning, design subagent, storage, and patrol capabilities;
+   * omitting it disables spatial blueprints entirely with zero prompt, tool,
+   * storage, or patrol overhead.
    */
   readonly blueprintDesign?: BlueprintDesignDomainSpec;
   /**
@@ -427,6 +429,71 @@ export interface GameAdapterModule {
    * Returns factual proposals managed by Composition's `RetrospectiveCoordinator`.
    */
   readonly evaluateRetrospectiveCheckpoint?: RetrospectiveCheckpointEvaluator;
+}
+
+/** Canonical capability token for adapter-supported spatial blueprint design & planning. */
+export const BLUEPRINT_CAPABILITY = "blueprint" as const;
+
+/**
+ * Validates the structural shape of an optional `BlueprintDesignDomainSpec`.
+ * Returns a human-readable error message on defect, or `undefined` when valid
+ * or omitted.
+ */
+export function validateBlueprintDesignSpecShape(
+  spec: unknown
+): string | undefined {
+  if (spec === undefined) {
+    return undefined;
+  }
+  if (!isRecord(spec)) {
+    return "module.blueprintDesign must be an object";
+  }
+  for (const field of ["domainId", "representation", "designPrompt"] as const) {
+    const value = spec[field];
+    if (typeof value !== "string" || value.trim().length === 0) {
+      return `module.blueprintDesign.${field} must be a non-empty string`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Validates the adapter's blueprint declaration (`blueprintDesign` shape and
+ * consistency with `capabilities.supported` / `capabilities.unsupported`).
+ * Returns a human-readable error message on defect, or `undefined` when valid.
+ */
+export function validateAdapterBlueprintDeclaration(
+  module: Pick<GameAdapterModule, "capabilities" | "blueprintDesign">
+): string | undefined {
+  const spec = module.blueprintDesign;
+  const hasSpec = spec !== undefined;
+  const supported = module.capabilities.supported.includes(BLUEPRINT_CAPABILITY);
+  const unsupported = module.capabilities.unsupported.includes(BLUEPRINT_CAPABILITY);
+  if (supported && unsupported) {
+    return `module.capabilities declares ${BLUEPRINT_CAPABILITY} both supported and unsupported`;
+  }
+  if (unsupported && hasSpec) {
+    return `module.capabilities declares ${BLUEPRINT_CAPABILITY} unsupported while supplying blueprintDesign`;
+  }
+  if (supported && !hasSpec) {
+    return `module.capabilities declares ${BLUEPRINT_CAPABILITY} supported without supplying blueprintDesign`;
+  }
+  return validateBlueprintDesignSpecShape(spec);
+}
+
+/**
+ * Resolves whether an adapter module opts into Ludens's spatial blueprint
+ * design and planning subsystem. Supplying `blueprintDesign` is the single
+ * source of truth; contradictory capability declarations fail closed.
+ */
+export function resolveAdapterBlueprintSupport(
+  module: Pick<GameAdapterModule, "capabilities" | "blueprintDesign">
+): boolean {
+  const issue = validateAdapterBlueprintDeclaration(module);
+  if (issue !== undefined) {
+    throw new TypeError(issue);
+  }
+  return module.blueprintDesign !== undefined;
 }
 
 /**
@@ -821,6 +888,10 @@ export function createAdapterModuleValidator(): AdapterModuleValidator {
           "invalid_input",
           "module.capabilities requires supported and unsupported string lists"
         );
+      }
+      const blueprintIssue = validateAdapterBlueprintDeclaration(module);
+      if (blueprintIssue !== undefined) {
+        return failure("invalid_input", blueprintIssue);
       }
       if (!isRecord(module.connectionSchema)) {
         return failure(

@@ -9,7 +9,10 @@
  */
 
 import type { ContractDefinition } from "@ludensagent/capabilities/validation/contracts";
-import type { GameAdapterModule } from "@ludensagent/composition/adapter-module";
+import {
+  resolveAdapterBlueprintSupport,
+  type GameAdapterModule,
+} from "@ludensagent/composition/adapter-module";
 import {
   createPackageLoader,
   type TrustedModuleFacts,
@@ -162,6 +165,7 @@ export function toCatalogEntry(
         record.runtimeVersion !== entry.runtimeVersion ||
         record.moduleDigest !== entry.moduleDigest ||
         record.manifestDigest !== entry.manifestDigest),
+    supportsBlueprints: resolveAdapterBlueprintSupport(entry.module),
   };
 }
 

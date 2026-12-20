@@ -8574,8 +8574,16 @@ describe("SessionService", () => {
           seenCalls[0]!.tools.includes("learning__opportunities"),
           "learning__opportunities must be resident from Call 1"
         );
-        assert.ok(seenCalls[0]!.tools.includes("blueprint__design"));
-        assert.ok(seenCalls[0]!.tools.includes("blueprint__plan"));
+        assert.equal(
+          seenCalls[0]!.tools.includes("blueprint__design"),
+          false,
+          "non-blueprint gridworld adapter must not expose blueprint__design"
+        );
+        assert.equal(
+          seenCalls[0]!.tools.includes("blueprint__plan"),
+          false,
+          "non-blueprint gridworld adapter must not expose blueprint__plan"
+        );
         assert.equal(triageInputs.length, 1);
         assert.match(triageInputs[0]!, /Repeated eastward steps could be packaged/);
         for (const gameplayCall of seenCalls.slice(2)) {
@@ -11275,5 +11283,65 @@ describe("Unified non-urgent completion escalation", () => {
       .map((s) => JSON.parse(s.summary).triggers);
     assert.deepEqual(stageReviews, [["milestone_stalled"]]);
     assert.equal(disabledFx.service.peekMacroRetrospective?.(key), undefined);
+  });
+
+  it("gates blueprint tools, packages, and system prompt guidance strictly by adapter blueprintDesign", async (t) => {
+    for (const [label, withBlueprint] of [
+      ["non-blueprint adapter omits blueprints end-to-end", false],
+      ["blueprintDesign-equipped adapter enables blueprints end-to-end", true],
+    ] as const) {
+      await t.test(label, async () => {
+        let seenTools: string[] = [];
+        let systemPrompt = "";
+        let allMessagesText = "";
+        const fx = await fixture({
+          ...(withBlueprint
+            ? {
+                moduleOverrides: {
+                  blueprintDesign: {
+                    domainId: "gridworld.bp",
+                    representation: "voxel-3d",
+                    designPrompt: "Factual placement rules.",
+                  },
+                },
+              }
+            : {}),
+          modelFor: () => ({
+            id: "probe-bp",
+            async generate(request) {
+              seenTools = (request.tools ?? []).map((tool) => tool.name);
+              systemPrompt =
+                request.messages.find((m) => m.role === "system")?.content ?? "";
+              allMessagesText = request.messages
+                .map((m) => m.content ?? "")
+                .join("\n");
+              return {
+                finishReason: "stop",
+                content: "Done.",
+                metadata: { providerId: "fake", model: request.model },
+              };
+            },
+          }),
+        });
+        try {
+          await seedProfile(fx);
+          const sessionKey = withBlueprint ? "bp-on" : "bp-off";
+          await fx.service.createSession(spec({ sessionKey }));
+          await fx.service.start(sessionKey);
+          const port = await fx.service.driverPort(sessionKey);
+          assert.ok(port);
+          await port.runtime.run({
+            sessionId: port.sessionId,
+            trigger: { type: "user_input", content: "Inspect capabilities." },
+          });
+          assert.equal(seenTools.includes("blueprint__design"), withBlueprint, label);
+          assert.equal(seenTools.includes("blueprint__plan"), withBlueprint, label);
+          assert.equal(systemPrompt.includes("blueprint__design"), withBlueprint, label);
+          assert.equal(allMessagesText.includes("[spatial-blueprint@"), withBlueprint, label);
+        } finally {
+          await fx.cleanup();
+        }
+      });
+    }
   });
 });

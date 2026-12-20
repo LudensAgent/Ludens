@@ -208,7 +208,9 @@ export async function runGridworldExample(): Promise<void> {
       ],
       primaryGrantRef: "example-grant",
       model: provider,
-      prompts: createCompositionPrompts(),
+      prompts: createCompositionPrompts(undefined, {
+        blueprintsEnabled: false,
+      }),
       profiles: buildReasoningProfiles({
         provider: provider.id,
         models: {
