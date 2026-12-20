@@ -236,6 +236,8 @@ export interface SessionObserverEvent {
   readonly runId?: string;
   readonly turnId?: string;
   readonly operationId?: string;
+  /** Execution scope copied from the core hook envelope (`"main"` or `"subagent"`). */
+  readonly scope?: "main" | "subagent";
   /**
    * Monotonic order assigned by the observer. A late subscriber can replay
    * `history()` and skip events it already projected.
@@ -617,6 +619,7 @@ function createObserver(): {
         at: event.occurredAt,
         payload: event.payload,
         eventId: event.eventId,
+        scope: event.scope,
         ...(event.runId === undefined ? {} : { runId: event.runId }),
         ...(event.turnId === undefined ? {} : { turnId: event.turnId }),
         ...(event.operationId === undefined

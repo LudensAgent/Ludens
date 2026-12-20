@@ -76,6 +76,7 @@ function correlationOf(
     ...(event.operationId === undefined
       ? {}
       : { operationId: event.operationId }),
+    ...(event.scope === undefined ? {} : { scope: event.scope }),
   };
 }
 

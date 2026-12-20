@@ -515,6 +515,9 @@ export function createSessionRoutes(
             : await stehStore.readSummary({
                 sessionKey,
                 ...(stehModel === undefined ? {} : { model: stehModel }),
+                ...(effectiveDriver === null
+                  ? {}
+                  : { driverPacing: effectiveDriver }),
                 pausedIntervals: state.pausedIntervals,
                 offlineIntervals: state.offlineIntervals,
               });

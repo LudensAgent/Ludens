@@ -78,11 +78,22 @@ export interface ToolBatchBeforePayload {
   toolNames: readonly string[];
 }
 
+export interface ToolBatchActionSummary {
+  /** Total action-tool calls in the batch (un-deduplicated). */
+  dispatches: number;
+  /** Accepted/executed skill step units (`skill__sequence` counts its valid steps; rejected/cancelled contribute 0). */
+  units: number;
+  /** Action-tool calls that failed or were rejected during batch dispatch. */
+  rejected: number;
+}
+
 export interface ToolBatchAfterPayload {
   callCount: number;
   durationMs: number;
   /** Result status counts for the whole batch, not per-handler timings. */
   statusCounts: Readonly<Record<string, number>>;
+  /** Bounded counts for game-agnostic action tools (`skill__execute`, `skill__sequence`, `skill__queue_next`). */
+  actionSummary?: ToolBatchActionSummary;
 }
 
 export interface ContextBuildValue {

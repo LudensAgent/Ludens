@@ -509,6 +509,93 @@ describe("response validation", () => {
       },
       accepted: false,
     },
+    {
+      name: "accepts all v2.1 optional pacing, rawTokens, actionQuality, and subagent fields",
+      steh: {
+        ...stehV2Base,
+        windowMs: 300_000,
+        tailSlackMs: 30_000,
+        maxGapMs: 900_000,
+        quietWindows: 2,
+        onlineMs: 1_200_000,
+        sealedWindows: [
+          {
+            ...stehV2Base.sealedWindows[0],
+            rawTokens: { cacheHit: 50_000, cacheMiss: 5_000, output: 1_000 },
+            quietBefore: 1,
+          },
+        ],
+        tailActions: [
+          { at: 246_000, count: 6, dispatches: 1, rejected: 0, operationId: "tb_seq" },
+        ],
+        rawTokens: { cacheHit: 50_000, cacheMiss: 5_000, output: 1_000 },
+        actionQuality: {
+          dispatches: 3,
+          units: 10,
+          rejected: 1,
+          stepsPerDispatch: 5,
+          rejectRate: 0.3333,
+        },
+        subagent: {
+          calls: 2,
+          totalETok: 4_000,
+          eTokShare: 0.15,
+          rawTokens: { cacheHit: 1_000, cacheMiss: 2_000, output: 500 },
+          latestAt: 250_000,
+        },
+      },
+      accepted: true,
+    },
+    {
+      name: "rejects negative tailAction dispatches",
+      steh: {
+        ...stehV2Base,
+        tailActions: [{ at: 246_000, count: 1, dispatches: -1 }],
+      },
+      accepted: false,
+    },
+    {
+      name: "rejects negative tailAction rejected count",
+      steh: {
+        ...stehV2Base,
+        tailActions: [{ at: 246_000, count: 0, rejected: -1 }],
+      },
+      accepted: false,
+    },
+    {
+      name: "rejects negative sealedWindow quietBefore",
+      steh: {
+        ...stehV2Base,
+        sealedWindows: [{ ...stehV2Base.sealedWindows[0], quietBefore: -1 }],
+      },
+      accepted: false,
+    },
+    {
+      name: "rejects non-positive windowMs",
+      steh: { ...stehV2Base, windowMs: 0 },
+      accepted: false,
+    },
+    {
+      name: "rejects out-of-range subagent eTokShare",
+      steh: {
+        ...stehV2Base,
+        subagent: {
+          calls: 1,
+          totalETok: 100,
+          eTokShare: 1.5,
+          rawTokens: { cacheHit: 0, cacheMiss: 100, output: 0 },
+        },
+      },
+      accepted: false,
+    },
+    {
+      name: "rejects negative rawTokens cacheHit",
+      steh: {
+        ...stehV2Base,
+        rawTokens: { cacheHit: -1, cacheMiss: 100, output: 0 },
+      },
+      accepted: false,
+    },
   ])("$name", ({ steh, accepted }) => {
     if (accepted) {
       expect(

@@ -99,6 +99,7 @@ type FieldRule =
   | "string_array"
   | "completeness"
   | "status_counts"
+  | "action_summary"
   | "model_outcome"
   | "context_outcome"
   | "compaction_outcome";
@@ -144,6 +145,7 @@ const PAYLOAD_SCHEMAS: Readonly<Record<HookEventName, PayloadSchema>> = {
       callCount: "count",
       durationMs: "number",
       statusCounts: "status_counts",
+      actionSummary: "action_summary",
     },
   },
   "context:build_after": {
@@ -205,6 +207,12 @@ const PAYLOAD_SCHEMAS: Readonly<Record<HookEventName, PayloadSchema>> = {
     },
   },
 };
+
+const ACTION_SUMMARY_KEYS: ReadonlySet<string> = new Set([
+  "dispatches",
+  "units",
+  "rejected",
+]);
 
 const OUTCOME_KEYS: ReadonlySet<string> = new Set([
   "outcome",
@@ -476,6 +484,16 @@ function isContextSuccess(value: unknown): boolean {
   );
 }
 
+function isActionSummary(value: unknown): boolean {
+  return (
+    isPlainObject(value) &&
+    hasOnlyKeys(value, ACTION_SUMMARY_KEYS) &&
+    isCount(value.dispatches) &&
+    isCount(value.units) &&
+    isCount(value.rejected)
+  );
+}
+
 function isCompactionSuccess(value: unknown): boolean {
   return (
     isPlainObject(value) &&
@@ -530,6 +548,8 @@ function isValidField(rule: FieldRule, value: unknown): boolean {
       return value === "complete" || value === "partial";
     case "status_counts":
       return isStatusCounts(value);
+    case "action_summary":
+      return isActionSummary(value);
     case "model_outcome":
       return isOutcome(value, isModelSuccess);
     case "context_outcome":

@@ -788,6 +788,28 @@ export interface StehEpochBalanceView {
   readonly balanceZone: StehEpochBalanceZone;
 }
 
+export interface StehRawTokensView {
+  readonly cacheHit: number;
+  readonly cacheMiss: number;
+  readonly output: number;
+}
+
+export interface StehActionQualityView {
+  readonly dispatches: number;
+  readonly units: number;
+  readonly rejected: number;
+  readonly stepsPerDispatch?: number;
+  readonly rejectRate?: number;
+}
+
+export interface StehSubagentUsageView {
+  readonly calls: number;
+  readonly totalETok: number;
+  readonly eTokShare: number;
+  readonly rawTokens: StehRawTokensView;
+  readonly latestAt?: number;
+}
+
 export interface StehSealedWindowView {
   readonly endAt: number;
   readonly actionsPerHour: number;
@@ -797,6 +819,9 @@ export interface StehSealedWindowView {
   readonly runsPerHour?: number;
   readonly eTokPerAction?: number;
   readonly breakdown?: StehETokBreakdownView;
+  readonly rawTokens?: StehRawTokensView;
+  /** Full zero-call online windows inside the same segment immediately preceding this window. */
+  readonly quietBefore?: number;
 }
 
 export interface StehTailCallView {
@@ -813,6 +838,8 @@ export interface StehTailCallView {
 export interface StehTailActionView {
   readonly at: number;
   readonly count: number;
+  readonly dispatches?: number;
+  readonly rejected?: number;
   readonly operationId?: string;
 }
 
@@ -820,11 +847,19 @@ export interface SessionStehTelemetryView {
   readonly firstAtMs?: number;
   readonly latestSegmentStartAt?: number;
   readonly tailWindowStartAt?: number;
+  readonly windowMs?: number;
+  readonly tailSlackMs?: number;
+  readonly maxGapMs?: number;
+  readonly quietWindows?: number;
+  readonly onlineMs?: number;
   readonly sealedWindows: readonly StehSealedWindowView[];
   readonly tailCalls: readonly StehTailCallView[];
   readonly tailActions: readonly StehTailActionView[];
   readonly weights?: StehPricingWeightsView;
   readonly breakdown?: StehETokBreakdownView;
+  readonly rawTokens?: StehRawTokensView;
+  readonly actionQuality?: StehActionQualityView;
+  readonly subagent?: StehSubagentUsageView;
   readonly epochBalance?: StehEpochBalanceView;
 }
 

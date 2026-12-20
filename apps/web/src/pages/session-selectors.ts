@@ -1,6 +1,7 @@
 /** Pure projections used by the Session observatory and overview. */
 
 import type {
+  DriverConfigView,
   ExecutionView,
   LlmTraceSummaryView,
   RunDetailView,
@@ -8,10 +9,13 @@ import type {
   RunView,
   SessionStateView,
   SessionStehTelemetryView,
+  StehActionQualityView,
   StehETokBreakdownView,
   StehEpochBalanceView,
   StehEpochBalanceZone,
   StehPricingWeightsView,
+  StehRawTokensView,
+  StehSubagentUsageView,
   WorldStateView,
 } from "@ludensagent/control-plane/api-types";
 import type { ChartRow } from "@ludensagent/web/charts";
@@ -395,26 +399,40 @@ const STEH_DEFAULT_PRICING_WEIGHTS: StehPricingWeightsView = {
   miss: 1.0,
   out: 1.5,
 };
-/** DeepSeek V4.1 Flash public price ratio (¥0.04 / ¥2.00 / ¥8.00). */
-const STEH_DEEPSEEK_FLASH_PRICING_WEIGHTS: StehPricingWeightsView = {
-  hit: 0.02,
-  miss: 1.0,
-  out: 4.0,
-};
-const STEH_DEEPSEEK_FLASH_PREFIXES = [
-  "deepseek-flash",
-  "deepseek-v4.1-flash",
-] as const;
-const STEH_WINDOW_MS = 120_000;
-const STEH_TAIL_SLACK_MS = 15_000;
+/** Built-in normalized model pricing ratio profiles (`miss === 1.0`). */
+const STEH_MODEL_PRICING_PROFILES: readonly {
+  readonly prefixes: readonly string[];
+  readonly weights: StehPricingWeightsView;
+}[] = [
+  {
+    prefixes: ["deepseek-flash", "deepseek-v4.1-flash", "deepseek-v4-flash"],
+    weights: { hit: 0.02, miss: 1.0, out: 4.0 },
+  },
+  {
+    prefixes: ["deepseek-v4-pro", "deepseek-pro"],
+    weights: { hit: 0.16 / 4.8, miss: 1.0, out: 3.0 },
+  },
+  {
+    prefixes: ["gpt-6.2-sol", "gpt-6"],
+    weights: { hit: 0.1, miss: 1.0, out: 4.0 },
+  },
+  {
+    prefixes: ["claude-sonnet", "claude-opus"],
+    weights: { hit: 0.1, miss: 1.0, out: 5.0 },
+  },
+  {
+    prefixes: ["gemini-4"],
+    weights: { hit: 0.12, miss: 1.0, out: 4.0 },
+  },
+];
+const STEH_FAST_WINDOW_MS = 120_000;
+const STEH_FAST_TAIL_SLACK_MS = 15_000;
+const STEH_PACED_WINDOW_MS = 300_000;
+const STEH_PACED_TAIL_SLACK_MS = 30_000;
 const STEH_INSTANT_MIN_SPAN_MS = 30_000;
-const STEH_MAX_GAP_MS = 120_000;
-const STEH_STANDBY_FLOOR_PER_HOUR = 90;
-/** STEH-RT-v2 calibrated regime thresholds (3-regime duty-cycle weighting). */
-const STEH_CRUISE_MAX_PER_HOUR = 270;
-const STEH_NORMAL_MAX_PER_HOUR = 450;
-const STEH_MIN_REGIME_WINDOWS = 3;
-const STEH_MIN_REGIME_SHARE = 0.02;
+const STEH_MIN_GAP_MS = 120_000;
+const STEH_MAX_GAP_CEILING_MS = 1_800_000;
+const STEH_STANDARD_MIN_ACTIVE_WINDOWS = 10;
 const MAX_STEH_CHART_ROWS = 120;
 
 export const STEH_BALANCE_ZONE_LABELS: Readonly<
@@ -436,6 +454,14 @@ export interface StehIntervalInput {
   readonly to?: number | null;
 }
 
+export type StehDriverPacingInput = Pick<
+  DriverConfigView,
+  | "idleHeartbeatSeconds"
+  | "maxIdleHeartbeatSeconds"
+  | "activeWorkspaceFollowupSeconds"
+  | "maxScheduleWakeupSeconds"
+>;
+
 export interface StehTelemetryInput {
   readonly modelCalls: readonly LiveModelCall[];
   readonly toolBatches?: readonly LiveToolBatch[];
@@ -444,19 +470,29 @@ export interface StehTelemetryInput {
   readonly pausedIntervals?: readonly StehIntervalInput[];
   readonly offlineIntervals?: readonly StehIntervalInput[];
   readonly persistedSteh?: SessionStehTelemetryView;
+  readonly driverPacing?: StehDriverPacingInput | null;
 }
 
 export interface StehSummary {
   readonly available: boolean;
   /** Trailing active-window equivalent token burn rate (M ETok/h). */
   readonly instantaneousMegaETokPerHour?: number;
-  /** Standardized duty-cycle IQM expenditure rate (M ETok/h). */
+  /** Online-weighted IQM equivalent token expenditure rate across all online windows (M ETok/h). */
   readonly averageMegaETokPerHour?: number;
+  /** Non-action window (calls > 0, actions = 0) IQM burn rate (M ETok/h). */
+  readonly nonActionMegaETokPerHour?: number;
   readonly confidence: "standard" | "provisional";
   readonly activeWindows: number;
+  readonly nonActionWindows: number;
+  readonly quietWindows: number;
+  /** Total non-active windows (`nonActionWindows + quietWindows`). */
   readonly standbyWindows: number;
+  /** Pace-adapted window span in milliseconds (e.g. 120000 or 300000). */
+  readonly windowMs: number;
+  /** Sum of contiguous online segment spans in milliseconds, when known. */
+  readonly onlineMs?: number;
   readonly eTokPerCallIqm?: number;
-  /** Standardized duty-cycle IQM expenditure per action (k ETok / action). */
+  /** Active-window IQM expenditure per effective action unit (k ETok / action). */
   readonly steaKiloETokPerAction?: number;
   /** IQM of calls per hour across active windows. */
   readonly callsPerHourIqm?: number;
@@ -464,13 +500,21 @@ export interface StehSummary {
   readonly runsPerHourIqm?: number;
   /** Mean calls per run (`callsPerHourIqm / runsPerHourIqm`, one decimal). */
   readonly avgRunLength?: number;
-  /** Pricing weights folded into the live ETok estimate. */
+  /** Price-free physical cache hit rate across main-loop calls (`0..1`). */
+  readonly cacheHitRate?: number;
+  /** Pricing weights folded into the live ETok estimate (normalized to `miss === 1.0`). */
   readonly weights?: StehPricingWeightsView;
-  /** Session-lifetime mean six-term ETok decomposition. */
+  /** Session-lifetime mean six-term ETok decomposition (main loop). */
   readonly breakdown?: StehETokBreakdownView;
+  /** Session-lifetime price-free physical token totals (main loop). */
+  readonly rawTokens?: StehRawTokensView;
+  /** Main-loop action dispatch, sequence packing, and rejection summary. */
+  readonly actionQuality?: StehActionQualityView;
+  /** Subagent model usage isolated from the main-loop stream. */
+  readonly subagent?: StehSubagentUsageView;
   /** Generalized EOQ context-cache equilibrium view. */
   readonly epochBalance?: StehEpochBalanceView;
-  /** Time-series rows (`value` = window M ETok/h, `secondary` = running average STEH M ETok/h). */
+  /** Time-series rows (`value` = window M ETok/h, `secondary` = running online-weighted IQM STEH M ETok/h). */
   readonly rows: readonly ChartRow[];
 }
 
@@ -482,6 +526,80 @@ interface StehWindow {
   readonly callsPerHour?: number;
   readonly runsPerHour?: number;
   readonly eTokPerAction?: number;
+  readonly quietBefore?: number;
+}
+
+interface ResolvedClientStehPacing {
+  readonly windowMs: number;
+  readonly tailSlackMs: number;
+  readonly maxGapMs: number;
+}
+
+function finiteNonNeg(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function resolveClientStehPacing(
+  persisted?: SessionStehTelemetryView,
+  driverPacing?: StehDriverPacingInput | null
+): ResolvedClientStehPacing {
+  if (
+    persisted !== undefined &&
+    typeof persisted.windowMs === "number" &&
+    persisted.windowMs > 0
+  ) {
+    const windowMs = persisted.windowMs;
+    const tailSlackMs =
+      typeof persisted.tailSlackMs === "number" && persisted.tailSlackMs >= 0
+        ? persisted.tailSlackMs
+        : windowMs >= STEH_PACED_WINDOW_MS
+          ? STEH_PACED_TAIL_SLACK_MS
+          : STEH_FAST_TAIL_SLACK_MS;
+    const maxGapMs =
+      typeof persisted.maxGapMs === "number" && persisted.maxGapMs > 0
+        ? persisted.maxGapMs
+        : Math.max(STEH_MIN_GAP_MS, windowMs);
+    return { windowMs, tailSlackMs, maxGapMs };
+  }
+  if (driverPacing === undefined || driverPacing === null) {
+    return {
+      windowMs: STEH_FAST_WINDOW_MS,
+      tailSlackMs: STEH_FAST_TAIL_SLACK_MS,
+      maxGapMs: STEH_MIN_GAP_MS,
+    };
+  }
+  const idle = finiteNonNeg(driverPacing.idleHeartbeatSeconds)
+    ? driverPacing.idleHeartbeatSeconds
+    : undefined;
+  const maxIdle = finiteNonNeg(driverPacing.maxIdleHeartbeatSeconds)
+    ? driverPacing.maxIdleHeartbeatSeconds
+    : undefined;
+  const followup = finiteNonNeg(driverPacing.activeWorkspaceFollowupSeconds)
+    ? driverPacing.activeWorkspaceFollowupSeconds
+    : undefined;
+  const maxWakeup = finiteNonNeg(driverPacing.maxScheduleWakeupSeconds)
+    ? driverPacing.maxScheduleWakeupSeconds
+    : undefined;
+
+  const isPaced =
+    (idle !== undefined && idle > 60) ||
+    (idle === 0 && (maxIdle === undefined || maxIdle === 0)) ||
+    (followup === 0 && (maxIdle ?? 0) >= 300);
+
+  const windowMs = isPaced ? STEH_PACED_WINDOW_MS : STEH_FAST_WINDOW_MS;
+  const tailSlackMs = isPaced
+    ? STEH_PACED_TAIL_SLACK_MS
+    : STEH_FAST_TAIL_SLACK_MS;
+  const maxWaitSec = Math.max(idle ?? 0, maxIdle ?? 0, maxWakeup ?? 0);
+  const rawGapMs =
+    maxWaitSec > 0
+      ? Math.max(windowMs * 2, Math.round(maxWaitSec * 1_500))
+      : Math.max(windowMs * 2, 600_000);
+  const maxGapMs = Math.min(
+    STEH_MAX_GAP_CEILING_MS,
+    Math.max(STEH_MIN_GAP_MS, rawGapMs)
+  );
+  return { windowMs, tailSlackMs, maxGapMs };
 }
 
 function resolveStehPricingWeights(input: StehTelemetryInput): StehPricingWeightsView {
@@ -489,19 +607,27 @@ function resolveStehPricingWeights(input: StehTelemetryInput): StehPricingWeight
     return input.persistedSteh.weights;
   }
   const model =
-    input.modelCalls.find((call) => call.model !== undefined)?.model ??
+    input.modelCalls.find(
+      (call) => call.scope !== "subagent" && call.model !== undefined
+    )?.model ??
     input.traceSummaries?.find((trace) => trace.model.length > 0)?.model;
   if (model !== undefined) {
     const normalized = model.trim().toLowerCase();
-    if (
-      STEH_DEEPSEEK_FLASH_PREFIXES.some((prefix) =>
-        normalized.startsWith(prefix)
-      )
-    ) {
-      return STEH_DEEPSEEK_FLASH_PRICING_WEIGHTS;
+    const matched = STEH_MODEL_PRICING_PROFILES.find((entry) =>
+      entry.prefixes.some((prefix) => normalized.startsWith(prefix))
+    );
+    if (matched !== undefined) {
+      return matched.weights;
     }
   }
   return STEH_DEFAULT_PRICING_WEIGHTS;
+}
+
+function batchActionUnits(batch: LiveToolBatch): number {
+  if (batch.actionSummary !== undefined) {
+    return batch.actionSummary.units;
+  }
+  return batch.toolNames.filter((name) => STEH_ACTION_TOOLS.has(name)).length;
 }
 
 function computeEquivalentTokens(
@@ -531,87 +657,84 @@ function iqmValues(values: readonly number[]): number {
   return middle.reduce((sum, item) => sum + item, 0) / middle.length;
 }
 
-function dutyCycleSteh<W extends { readonly actionsPerHour: number }>(
+/**
+ * Pace-agnostic online-weighted IQM aggregation (STEH v2.1).
+ *
+ * Active (`actionsPerHour > 0`) and non-action (`calls > 0, actions = 0`)
+ * windows are each spike-trimmed via IQM, then weighted by their share of all
+ * online windows (`active + nonAction + quiet`). Paused, offline, and beyond-gap
+ * intervals are excluded upstream and never enter `quietWindows`.
+ */
+function onlineWeightedSteh<
+  W extends {
+    readonly actionsPerHour: number;
+    readonly eTokPerHour: number;
+    readonly quietBefore?: number;
+  },
+>(
   windows: readonly W[],
   hasActionTelemetry: boolean,
-  metric: (window: W) => number
+  extraQuietWindows = 0
 ): {
   readonly ratePerHour: number | undefined;
   readonly activeCount: number;
-  readonly standbyCount: number;
-  readonly hasAllRegimes: boolean;
+  readonly nonActionCount: number;
+  readonly quietCount: number;
 } {
+  const inlineQuiet = windows.reduce((sum, w) => sum + (w.quietBefore ?? 0), 0);
+  const quietCount = inlineQuiet + Math.max(0, extraQuietWindows);
   if (windows.length === 0) {
-    return {
-      ratePerHour: undefined,
-      activeCount: 0,
-      standbyCount: 0,
-      hasAllRegimes: false,
-    };
+    return { ratePerHour: undefined, activeCount: 0, nonActionCount: 0, quietCount };
   }
+  const totalOnline = windows.length + quietCount;
   if (!hasActionTelemetry) {
+    const rate = iqmValues(windows.map((w) => w.eTokPerHour));
     return {
-      ratePerHour: iqmValues(windows.map(metric)),
+      ratePerHour: (windows.length * rate) / totalOnline,
       activeCount: windows.length,
-      standbyCount: 0,
-      hasAllRegimes: false,
+      nonActionCount: 0,
+      quietCount,
     };
   }
-  const active = windows.filter(
-    (w) => w.actionsPerHour >= STEH_STANDBY_FLOOR_PER_HOUR
-  );
-  const standbyCount = windows.length - active.length;
-  if (active.length === 0) {
-    return {
-      ratePerHour: undefined,
-      activeCount: 0,
-      standbyCount,
-      hasAllRegimes: false,
-    };
-  }
-  const minRegimeWindows = Math.max(
-    STEH_MIN_REGIME_WINDOWS,
-    Math.ceil(active.length * STEH_MIN_REGIME_SHARE)
-  );
-  const fallback = iqmValues(active.map(metric));
-  const cruise = active.filter(
-    (w) => w.actionsPerHour <= STEH_CRUISE_MAX_PER_HOUR
-  );
-  const normal = active.filter(
-    (w) =>
-      w.actionsPerHour > STEH_CRUISE_MAX_PER_HOUR &&
-      w.actionsPerHour <= STEH_NORMAL_MAX_PER_HOUR
-  );
-  const burst = active.filter(
-    (w) => w.actionsPerHour > STEH_NORMAL_MAX_PER_HOUR
-  );
-  const regimeRate = (regime: readonly W[]) =>
-    regime.length >= minRegimeWindows ? iqmValues(regime.map(metric)) : fallback;
+  const active = windows.filter((w) => w.actionsPerHour > 0);
+  const nonAction = windows.filter((w) => w.actionsPerHour <= 0);
+  const activeContribution =
+    active.length > 0
+      ? active.length * iqmValues(active.map((w) => w.eTokPerHour))
+      : 0;
+  const nonActionContribution =
+    nonAction.length > 0
+      ? nonAction.length * iqmValues(nonAction.map((w) => w.eTokPerHour))
+      : 0;
   return {
-    ratePerHour: 0.25 * regimeRate(cruise) + 0.55 * regimeRate(normal) + 0.2 * regimeRate(burst),
+    ratePerHour: (activeContribution + nonActionContribution) / totalOnline,
     activeCount: active.length,
-    standbyCount,
-    hasAllRegimes:
-      cruise.length >= minRegimeWindows &&
-      normal.length >= minRegimeWindows &&
-      burst.length >= minRegimeWindows,
+    nonActionCount: nonAction.length,
+    quietCount,
   };
 }
 
 /**
- * Derived v2.0 readouts shared by both the persisted-tail and pure-live paths:
- * standardized STEA, call/run cadence IQMs, and mean run length.
+ * Derived v2.1 readouts shared by both the persisted-tail and pure-live paths:
+ * active-IQM STEA, non-action overhead rate, call/run cadence IQMs, and mean run length.
  */
 function stehDerivedMetrics(
   windows: readonly StehWindow[],
   hasActionTelemetry: boolean
 ): Pick<
   StehSummary,
-  "steaKiloETokPerAction" | "callsPerHourIqm" | "runsPerHourIqm" | "avgRunLength"
+  | "steaKiloETokPerAction"
+  | "nonActionMegaETokPerHour"
+  | "callsPerHourIqm"
+  | "runsPerHourIqm"
+  | "avgRunLength"
 > {
   const activePool = hasActionTelemetry
-    ? windows.filter((w) => w.actionsPerHour >= STEH_STANDBY_FLOOR_PER_HOUR)
+    ? windows.filter((w) => w.actionsPerHour > 0)
     : windows;
+  const nonActionPool = hasActionTelemetry
+    ? windows.filter((w) => w.actionsPerHour <= 0)
+    : [];
   const steaPool = activePool.filter(
     (w): w is StehWindow & { readonly eTokPerAction: number } =>
       w.eTokPerAction !== undefined
@@ -619,8 +742,11 @@ function stehDerivedMetrics(
   const steaRate =
     steaPool.length === 0
       ? undefined
-      : dutyCycleSteh(steaPool, hasActionTelemetry, (w) => w.eTokPerAction)
-          .ratePerHour;
+      : iqmValues(steaPool.map((w) => w.eTokPerAction));
+  const nonActionRate =
+    nonActionPool.length === 0
+      ? undefined
+      : iqmValues(nonActionPool.map((w) => w.eTokPerHour));
   const callsPool = activePool.filter(
     (w): w is StehWindow & { readonly callsPerHour: number } =>
       w.callsPerHour !== undefined
@@ -641,6 +767,13 @@ function stehDerivedMetrics(
     ...(steaRate === undefined
       ? {}
       : { steaKiloETokPerAction: Number((steaRate / 1_000).toFixed(2)) }),
+    ...(nonActionRate === undefined
+      ? {}
+      : {
+          nonActionMegaETokPerHour: Number(
+            (nonActionRate / 1_000_000).toFixed(2)
+          ),
+        }),
     ...(callsPerHourIqm === undefined ? {} : { callsPerHourIqm }),
     ...(runsPerHourIqm === undefined ? {} : { runsPerHourIqm }),
     ...(callsPerHourIqm === undefined ||
@@ -651,13 +784,20 @@ function stehDerivedMetrics(
   };
 }
 
+function cacheHitRateFromRaw(raw?: StehRawTokensView): number | undefined {
+  if (raw === undefined) return undefined;
+  const totalInput = raw.cacheHit + raw.cacheMiss;
+  return totalInput > 0 ? raw.cacheHit / totalInput : undefined;
+}
+
 /**
- * Pure client-side real-time STEH projection (instantaneous window estimate +
- * cumulative standardized STEH curve). Runs strictly on already-delivered SSE
- * frames and read-only trace summaries without touching the runtime or disk.
+ * Pure client-side real-time STEH v2.1 projection (instantaneous window estimate
+ * + cumulative online-weighted IQM STEH curve). Runs strictly on already-delivered SSE
+ * frames and persisted telemetry without touching the runtime or disk.
  */
 export function stehSummary(input: StehTelemetryInput): StehSummary {
   const weights = resolveStehPricingWeights(input);
+  const pacing = resolveClientStehPacing(input.persistedSteh, input.driverPacing);
   const excluded = [
     ...(input.pausedIntervals ?? []),
     ...(input.offlineIntervals ?? []),
@@ -674,6 +814,9 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
     readonly trusted: boolean;
     readonly operationId?: string;
     readonly runId?: string;
+    readonly cacheReadTokens?: number;
+    readonly cacheMissTokens?: number;
+    readonly inputTokens?: number;
   }
 
   const REPLAY_BURST_SPAN_MS = 250;
@@ -727,7 +870,11 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
   let hydratedBurstOrigin = Number.POSITIVE_INFINITY;
 
   const rawLive: NormalizedCall[] = input.modelCalls.flatMap((call) => {
-    if (call.inputTokens === undefined || call.inputTokens <= 0) {
+    if (
+      call.scope === "subagent" ||
+      call.inputTokens === undefined ||
+      call.inputTokens <= 0
+    ) {
       return [];
     }
     const matched =
@@ -768,6 +915,13 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
           weights
         ),
         trusted,
+        inputTokens: call.inputTokens,
+        ...(call.cacheReadTokens === undefined
+          ? {}
+          : { cacheReadTokens: call.cacheReadTokens }),
+        ...(call.cacheMissTokens === undefined
+          ? {}
+          : { cacheMissTokens: call.cacheMissTokens }),
         ...(call.operationId === undefined
           ? {}
           : { operationId: call.operationId }),
@@ -786,7 +940,10 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
     : hydratedBurstOrigin;
 
   const rawBatches = (input.toolBatches ?? []).filter(
-    (batch) => batch.phase === "after" && !isExcluded(batch.at)
+    (batch) =>
+      batch.phase === "after" &&
+      batch.scope !== "subagent" &&
+      !isExcluded(batch.at)
   );
   const batchBurst = dropInitialUntrustedBurst(
     rawBatches,
@@ -797,7 +954,8 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
 
   const buildStehRows = (
     allWindows: readonly StehWindow[],
-    actionAware: boolean
+    actionAware: boolean,
+    unattributedQuiet = 0
   ): ChartRow[] => {
     const indices =
       allWindows.length <= MAX_STEH_CHART_ROWS
@@ -809,10 +967,11 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
           );
     return indices.map((sourceIdx) => {
       const win = allWindows[sourceIdx]!;
-      const prefix = dutyCycleSteh(
+      const isLast = sourceIdx === allWindows.length - 1;
+      const prefix = onlineWeightedSteh(
         allWindows.slice(0, sourceIdx + 1),
         actionAware,
-        (window) => window.eTokPerHour
+        isLast ? unattributedQuiet : 0
       );
       return {
         id: `steh-${sourceIdx + 1}`,
@@ -879,7 +1038,9 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
         : tailWindowStartAt - 1;
     const tailActionTimestamps = [
       ...persisted.tailActions.flatMap((a) =>
-        isExcluded(a.at) ? [] : Array.from({ length: a.count }, () => a.at)
+        isExcluded(a.at) || a.count <= 0
+          ? []
+          : Array.from({ length: a.count }, () => a.at)
       ),
       ...liveBatches.flatMap((batch) => {
         const isNew =
@@ -888,9 +1049,8 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
               batch.at >= tailWindowStartAt
             : batch.at > maxPersistedActionAt;
         if (!isNew) return [];
-        return batch.toolNames
-          .filter((name) => STEH_ACTION_TOOLS.has(name))
-          .map(() => batch.at);
+        const units = batchActionUnits(batch);
+        return units > 0 ? Array.from({ length: units }, () => batch.at) : [];
       }),
     ].sort((a, b) => a - b);
 
@@ -907,7 +1067,7 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
       if (
         current === undefined ||
         prev === undefined ||
-        call.at - prev.at > STEH_MAX_GAP_MS ||
+        call.at - prev.at > pacing.maxGapMs ||
         crossedExcluded
       ) {
         tailSegments.push([call]);
@@ -923,9 +1083,6 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
         segIdx === 0 && segment[0]!.fromPersisted;
       const startAt = continuesPersisted ? tailWindowStartAt : segment[0]!.at;
       const endAt = segment.at(-1)!.at;
-      // A run start is a call whose run id differs from the preceding call in
-      // the same segment. When continuing from sealedWindows without a
-      // pre-window carry-over call, index 0 cannot prove a fresh run start.
       const segmentRunStarts = segment.map((call, index) => {
         if (call.runId === undefined) return false;
         if (index === 0) {
@@ -937,38 +1094,44 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
         }
         return call.runId !== segment[index - 1]?.runId;
       });
+      let pendingQuiet = 0;
       for (
         let t = startAt;
-        t + STEH_WINDOW_MS <= endAt + STEH_TAIL_SLACK_MS;
-        t += STEH_WINDOW_MS
+        t + pacing.windowMs <= endAt + pacing.tailSlackMs;
+        t += pacing.windowMs
       ) {
         const sliceStartIdx = segment.findIndex((c) => c.at >= t);
         const slice = segment.filter(
-          (c) => c.at >= t && c.at < t + STEH_WINDOW_MS
+          (c) => c.at >= t && c.at < t + pacing.windowMs
         );
-        if (slice.length === 0) continue;
+        if (slice.length === 0) {
+          pendingQuiet += 1;
+          continue;
+        }
         const spanMs = Math.min(
-          STEH_WINDOW_MS,
-          Math.max(STEH_WINDOW_MS - STEH_TAIL_SLACK_MS, endAt - t)
+          pacing.windowMs,
+          Math.max(pacing.windowMs - pacing.tailSlackMs, endAt - t)
         );
         const hourScale = 3_600_000 / spanMs;
         const eTokSum = slice.reduce((sum, item) => sum + item.eTok, 0);
         const actionCount = tailActionTimestamps.filter(
-          (at) => at >= t && at < t + STEH_WINDOW_MS
+          (at) => at >= t && at < t + pacing.windowMs
         ).length;
         const hasRunIds = slice.some((item) => item.runId !== undefined);
         const runStarts = segmentRunStarts
           .slice(sliceStartIdx, sliceStartIdx + slice.length)
           .filter(Boolean).length;
         tailWindows.push({
-          endAt: Math.min(endAt, t + STEH_WINDOW_MS - 1),
+          endAt: Math.min(endAt, t + pacing.windowMs - 1),
           actionsPerHour: actionCount * hourScale,
           eTokPerHour: eTokSum * hourScale,
           eTokPerCall: eTokSum / slice.length,
           callsPerHour: slice.length * hourScale,
           ...(hasRunIds ? { runsPerHour: runStarts * hourScale } : {}),
           ...(actionCount > 0 ? { eTokPerAction: eTokSum / actionCount } : {}),
+          ...(pendingQuiet > 0 ? { quietBefore: pendingQuiet } : {}),
         });
+        pendingQuiet = 0;
       }
     });
 
@@ -978,7 +1141,10 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
         available: false,
         confidence: "provisional",
         activeWindows: 0,
-        standbyWindows: 0,
+        nonActionWindows: 0,
+        quietWindows: persisted.quietWindows ?? 0,
+        standbyWindows: persisted.quietWindows ?? 0,
+        windowMs: pacing.windowMs,
         rows: [],
       };
     }
@@ -993,13 +1159,13 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
                 ? persisted.latestSegmentStartAt
                 : latestTailSeg[0]!.at;
             const latestAt = latestTailSeg.at(-1)!.at;
-            const trailingStart = Math.max(segOrigin, latestAt - STEH_WINDOW_MS);
+            const trailingStart = Math.max(segOrigin, latestAt - pacing.windowMs);
             const trailingCalls = latestTailSeg.filter(
               (c) => c.at >= trailingStart
             );
             const trailingSpanMs = Math.max(
               STEH_INSTANT_MIN_SPAN_MS,
-              Math.min(STEH_WINDOW_MS, latestAt - segOrigin)
+              Math.min(pacing.windowMs, latestAt - segOrigin)
             );
             return (
               trailingCalls.reduce((sum, c) => sum + c.eTok, 0) *
@@ -1007,14 +1173,18 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
             );
           })();
 
-    const overall = dutyCycleSteh(
-      allWindows,
-      true,
-      (window) => window.eTokPerHour
+    const inlinePersistedQuiet = persisted.sealedWindows.reduce(
+      (sum, w) => sum + (w.quietBefore ?? 0),
+      0
     );
-    const activePool = allWindows.filter(
-      (w) => w.actionsPerHour >= STEH_STANDBY_FLOOR_PER_HOUR
+    const unattributedQuiet = Math.max(
+      0,
+      (persisted.quietWindows ?? 0) - inlinePersistedQuiet
     );
+    const overall = onlineWeightedSteh(allWindows, true, unattributedQuiet);
+    const activePool = allWindows.filter((w) => w.actionsPerHour > 0);
+    const quietWindows = overall.quietCount;
+    const cacheHitRate = cacheHitRateFromRaw(persisted.rawTokens);
     return {
       available: true,
       ...(instantaneousRate === undefined
@@ -1032,11 +1202,15 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
             ),
           }),
       confidence:
-        overall.activeCount >= 10 && overall.hasAllRegimes
+        overall.activeCount >= STEH_STANDARD_MIN_ACTIVE_WINDOWS
           ? "standard"
           : "provisional",
       activeWindows: overall.activeCount,
-      standbyWindows: overall.standbyCount,
+      nonActionWindows: overall.nonActionCount,
+      quietWindows,
+      standbyWindows: overall.nonActionCount + quietWindows,
+      windowMs: pacing.windowMs,
+      ...(persisted.onlineMs === undefined ? {} : { onlineMs: persisted.onlineMs }),
       ...(activePool.length === 0
         ? {}
         : {
@@ -1045,14 +1219,24 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
             ),
           }),
       ...stehDerivedMetrics(allWindows, true),
+      ...(cacheHitRate === undefined ? {} : { cacheHitRate }),
       weights,
       ...(persisted.breakdown === undefined
         ? {}
         : { breakdown: persisted.breakdown }),
+      ...(persisted.rawTokens === undefined
+        ? {}
+        : { rawTokens: persisted.rawTokens }),
+      ...(persisted.actionQuality === undefined
+        ? {}
+        : { actionQuality: persisted.actionQuality }),
+      ...(persisted.subagent === undefined
+        ? {}
+        : { subagent: persisted.subagent }),
       ...(persisted.epochBalance === undefined
         ? {}
         : { epochBalance: persisted.epochBalance }),
-      rows: buildStehRows(allWindows, true),
+      rows: buildStehRows(allWindows, true, unattributedQuiet),
     };
   }
 
@@ -1078,6 +1262,13 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
           at: trace.atMs,
           eTok: computeEquivalentTokens(usage, weights),
           trusted: true,
+          inputTokens: usage.inputTokens,
+          ...(usage.cacheReadTokens === undefined
+            ? {}
+            : { cacheReadTokens: usage.cacheReadTokens }),
+          ...(usage.cacheMissTokens === undefined
+            ? {}
+            : { cacheMissTokens: usage.cacheMissTokens }),
           ...(trace.runId === undefined ? {} : { runId: trace.runId }),
         },
       ];
@@ -1090,7 +1281,10 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
       available: false,
       confidence: "provisional",
       activeWindows: 0,
+      nonActionWindows: 0,
+      quietWindows: 0,
       standbyWindows: 0,
+      windowMs: pacing.windowMs,
       rows: [],
     };
   }
@@ -1100,11 +1294,10 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
       ? Math.min(...liveBatches.map((b) => b.at))
       : Number.POSITIVE_INFINITY;
   const actionTimestamps: number[] = [
-    ...liveBatches.flatMap((batch) =>
-      batch.toolNames
-        .filter((name) => STEH_ACTION_TOOLS.has(name))
-        .map(() => batch.at)
-    ),
+    ...liveBatches.flatMap((batch) => {
+      const units = batchActionUnits(batch);
+      return units > 0 ? Array.from({ length: units }, () => batch.at) : [];
+    }),
     ...(input.executions ?? []).flatMap((exec) =>
       exec.startedAt !== undefined &&
       exec.startedAt < minBatchAt - 1_000 &&
@@ -1129,7 +1322,7 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
     if (
       current === undefined ||
       prev === undefined ||
-      call.at - prev.at > STEH_MAX_GAP_MS ||
+      call.at - prev.at > pacing.maxGapMs ||
       crossedExcluded
     ) {
       segments.push([call]);
@@ -1139,74 +1332,89 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
   }
 
   const windows: StehWindow[] = [];
+  let onlineMs = 0;
 
   for (const segment of segments) {
     const startAt = segment[0]!.at;
     const endAt = segment.at(-1)!.at;
+    onlineMs += Math.max(0, endAt - startAt);
     const segmentRunStarts = segment.map(
       (call, index) =>
         call.runId !== undefined && call.runId !== segment[index - 1]?.runId
     );
-    // Discard trailing partial fragments shorter than 105s (STEH_WINDOW_MS - STEH_TAIL_SLACK_MS)
-    // per steh-hourly-token-expenditure-metric.zh-CN.md §3.2 & §7.
+    let pendingQuiet = 0;
     for (
       let t = startAt;
-      t + STEH_WINDOW_MS <= endAt + STEH_TAIL_SLACK_MS;
-      t += STEH_WINDOW_MS
+      t + pacing.windowMs <= endAt + pacing.tailSlackMs;
+      t += pacing.windowMs
     ) {
       const sliceStartIdx = segment.findIndex((c) => c.at >= t);
       const slice = segment.filter(
-        (c) => c.at >= t && c.at < t + STEH_WINDOW_MS
+        (c) => c.at >= t && c.at < t + pacing.windowMs
       );
-      if (slice.length === 0) continue;
+      if (slice.length === 0) {
+        pendingQuiet += 1;
+        continue;
+      }
       const spanMs = Math.min(
-        STEH_WINDOW_MS,
-        Math.max(STEH_WINDOW_MS - STEH_TAIL_SLACK_MS, endAt - t)
+        pacing.windowMs,
+        Math.max(pacing.windowMs - pacing.tailSlackMs, endAt - t)
       );
       const hourScale = 3_600_000 / spanMs;
       const eTokSum = slice.reduce((sum, item) => sum + item.eTok, 0);
       const actionCount = actionTimestamps.filter(
-        (at) => at >= t && at < t + STEH_WINDOW_MS
+        (at) => at >= t && at < t + pacing.windowMs
       ).length;
       const hasRunIds = slice.some((item) => item.runId !== undefined);
       const runStarts = segmentRunStarts
         .slice(sliceStartIdx, sliceStartIdx + slice.length)
         .filter(Boolean).length;
       windows.push({
-        endAt: Math.min(endAt, t + STEH_WINDOW_MS - 1),
+        endAt: Math.min(endAt, t + pacing.windowMs - 1),
         actionsPerHour: actionCount * hourScale,
         eTokPerHour: eTokSum * hourScale,
         eTokPerCall: eTokSum / slice.length,
         callsPerHour: slice.length * hourScale,
         ...(hasRunIds ? { runsPerHour: runStarts * hourScale } : {}),
         ...(actionCount > 0 ? { eTokPerAction: eTokSum / actionCount } : {}),
+        ...(pendingQuiet > 0 ? { quietBefore: pendingQuiet } : {}),
       });
+      pendingQuiet = 0;
     }
   }
 
   const rows = buildStehRows(windows, hasActionTelemetry);
 
-  // Compute smooth trailing 2-minute instantaneous rate on the latest segment.
   const latestSeg = segments.at(-1)!;
   const latestAt = latestSeg.at(-1)!.at;
-  const trailingStart = Math.max(latestSeg[0]!.at, latestAt - STEH_WINDOW_MS);
+  const trailingStart = Math.max(latestSeg[0]!.at, latestAt - pacing.windowMs);
   const trailingCalls = latestSeg.filter((c) => c.at >= trailingStart);
   const trailingSpanMs = Math.max(
     STEH_INSTANT_MIN_SPAN_MS,
-    Math.min(STEH_WINDOW_MS, latestAt - latestSeg[0]!.at)
+    Math.min(pacing.windowMs, latestAt - latestSeg[0]!.at)
   );
   const instantaneousRate =
     trailingCalls.reduce((sum, c) => sum + c.eTok, 0) *
     (3_600_000 / trailingSpanMs);
 
-  const overall = dutyCycleSteh(
-    windows,
-    hasActionTelemetry,
-    (window) => window.eTokPerHour
-  );
+  const overall = onlineWeightedSteh(windows, hasActionTelemetry);
   const activePool = hasActionTelemetry
-    ? windows.filter((w) => w.actionsPerHour >= STEH_STANDBY_FLOOR_PER_HOUR)
+    ? windows.filter((w) => w.actionsPerHour > 0)
     : windows;
+
+  const liveCacheKnown = calls.some(
+    (c) => c.cacheReadTokens !== undefined || c.cacheMissTokens !== undefined
+  );
+  let liveHit = 0;
+  let liveInput = 0;
+  if (liveCacheKnown) {
+    for (const c of calls) {
+      if (c.inputTokens !== undefined && c.inputTokens > 0) {
+        liveHit += c.cacheReadTokens ?? 0;
+        liveInput += c.inputTokens;
+      }
+    }
+  }
 
   return {
     available: true,
@@ -1221,11 +1429,15 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
           ),
         }),
     confidence:
-      overall.activeCount >= 10 && overall.hasAllRegimes
+      overall.activeCount >= STEH_STANDARD_MIN_ACTIVE_WINDOWS
         ? "standard"
         : "provisional",
     activeWindows: overall.activeCount,
-    standbyWindows: overall.standbyCount,
+    nonActionWindows: overall.nonActionCount,
+    quietWindows: overall.quietCount,
+    standbyWindows: overall.nonActionCount + overall.quietCount,
+    windowMs: pacing.windowMs,
+    onlineMs,
     ...(activePool.length === 0
       ? {}
       : {
@@ -1234,6 +1446,9 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
           ),
         }),
     ...stehDerivedMetrics(windows, hasActionTelemetry),
+    ...(liveCacheKnown && liveInput > 0
+      ? { cacheHitRate: liveHit / liveInput }
+      : {}),
     weights,
     rows,
   };

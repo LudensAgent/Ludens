@@ -689,7 +689,8 @@ export function SessionPage({
     const oldestLiveAt = live.modelCalls[0]!.at;
     const stale =
       persistedSteh?.tailWindowStartAt === undefined ||
-      oldestLiveAt > persistedSteh.tailWindowStartAt + 120_000;
+      oldestLiveAt >
+        persistedSteh.tailWindowStartAt + (persistedSteh.windowMs ?? 120_000);
     if (!stale) return;
     const now = Date.now();
     if (now - lastStehResyncAtRef.current < 60_000) return;
@@ -699,8 +700,10 @@ export function SessionPage({
     snapshot.events.length,
     live.modelCalls,
     persistedSteh?.tailWindowStartAt,
+    persistedSteh?.windowMs,
     detail.reload,
   ]);
+  const stehDriverPacing = detail.data?.effectiveDriver ?? detail.data?.spec?.driver;
   const steh = useMemo(
     () =>
       stehSummary({
@@ -710,6 +713,7 @@ export function SessionPage({
         pausedIntervals: state?.pausedIntervals,
         offlineIntervals: state?.offlineIntervals,
         persistedSteh,
+        driverPacing: stehDriverPacing,
       }),
     [
       live.modelCalls,
@@ -718,6 +722,7 @@ export function SessionPage({
       state?.pausedIntervals,
       state?.offlineIntervals,
       persistedSteh,
+      stehDriverPacing,
     ]
   );
   const sessionCostSummary = useMemo(() => {
@@ -1608,6 +1613,7 @@ export function SessionPage({
           live={live}
           state={state}
           persistedSteh={persistedSteh}
+          driverPacing={stehDriverPacing}
           developerMode={developerMode}
           onRefresh={() => detail.reload()}
         />
@@ -1676,6 +1682,7 @@ export function SessionPage({
             executions={executions}
             state={state}
             persistedSteh={persistedSteh}
+            driverPacing={stehDriverPacing}
           />
         ) : (
           <section className="panel">

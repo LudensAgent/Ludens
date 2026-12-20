@@ -273,7 +273,8 @@ export function OverviewPage() {
     const oldestLiveAt = live.modelCalls[0]!.at;
     const stale =
       persistedSteh?.tailWindowStartAt === undefined ||
-      oldestLiveAt > persistedSteh.tailWindowStartAt + 120_000;
+      oldestLiveAt >
+        persistedSteh.tailWindowStartAt + (persistedSteh.windowMs ?? 120_000);
     if (!stale) return;
     const now = Date.now();
     if (now - lastStehResyncAtRef.current < 60_000) return;
@@ -283,8 +284,10 @@ export function OverviewPage() {
     snapshot.events.length,
     live.modelCalls,
     persistedSteh?.tailWindowStartAt,
+    persistedSteh?.windowMs,
     detail.reload,
   ]);
+  const stehDriverPacing = detail.data?.effectiveDriver ?? detail.data?.spec?.driver;
   const steh = useMemo(
     () =>
       stehSummary({
@@ -295,6 +298,7 @@ export function OverviewPage() {
         pausedIntervals: state?.pausedIntervals,
         offlineIntervals: state?.offlineIntervals,
         persistedSteh,
+        driverPacing: stehDriverPacing,
       }),
     [
       live.modelCalls,
@@ -304,6 +308,7 @@ export function OverviewPage() {
       state?.pausedIntervals,
       state?.offlineIntervals,
       persistedSteh,
+      stehDriverPacing,
     ]
   );
   const limits = detail.data?.limits ?? null;
@@ -948,6 +953,9 @@ export function OverviewPage() {
             {(steh.steaKiloETokPerAction !== undefined ||
               steh.callsPerHourIqm !== undefined ||
               steh.avgRunLength !== undefined ||
+              steh.nonActionMegaETokPerHour !== undefined ||
+              steh.actionQuality?.stepsPerDispatch !== undefined ||
+              steh.subagent !== undefined ||
               steh.epochBalance !== undefined) && (
               <div
                 className={styles.metricInline}
@@ -966,6 +974,28 @@ export function OverviewPage() {
                 {steh.avgRunLength !== undefined && (
                   <span className="mono muted" style={{ fontSize: 12 }}>
                     AvgRL {steh.avgRunLength.toFixed(1)}
+                  </span>
+                )}
+                {steh.nonActionMegaETokPerHour !== undefined && (
+                  <span className="mono muted" style={{ fontSize: 12 }}>
+                    {tr("无动作", "Idle/Think")} {steh.nonActionMegaETokPerHour.toFixed(2)} M/h
+                  </span>
+                )}
+                {steh.actionQuality?.stepsPerDispatch !== undefined &&
+                  steh.actionQuality.stepsPerDispatch > 1 && (
+                    <span className="mono muted" style={{ fontSize: 12 }}>
+                      {tr("批步", "Steps/disp")} {steh.actionQuality.stepsPerDispatch.toFixed(1)}
+                    </span>
+                  )}
+                {steh.actionQuality?.rejectRate !== undefined &&
+                  steh.actionQuality.rejectRate > 0 && (
+                    <span className="mono muted" style={{ fontSize: 12 }}>
+                      {tr("拒/败", "Reject")} {(steh.actionQuality.rejectRate * 100).toFixed(1)}%
+                    </span>
+                  )}
+                {steh.subagent !== undefined && steh.subagent.eTokShare > 0 && (
+                  <span className="mono muted" style={{ fontSize: 12 }}>
+                    {tr("子代理", "Subagent")} {(steh.subagent.eTokShare * 100).toFixed(1)}%
                   </span>
                 )}
                 {steh.epochBalance !== undefined && (

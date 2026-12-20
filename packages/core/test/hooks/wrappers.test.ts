@@ -288,6 +288,7 @@ test("tool wrapper records one batch duration and preserves calls/results", asyn
     failed: 1,
     cancelled: 0,
   });
+  assert.equal("actionSummary" in after, false);
 
   const snapshot = metrics.snapshot();
   assert.equal(snapshot.byKind.tool_batch.calls, 1);
@@ -808,5 +809,67 @@ test("wrapper options are validated", () => {
       TypeError,
       item.name
     );
+  }
+});
+
+test("tool wrapper summarizes action dispatches, sequence step units, and rejections", async () => {
+  const cases: readonly {
+    readonly name: string;
+    readonly calls: ToolCall[];
+    readonly results: ToolResult[];
+    readonly expected: Record<string, number> | undefined;
+  }[] = [
+    {
+      name: "omits actionSummary for read-only batches",
+      calls: [{ id: "c1", name: "resource__query", arguments: {} }],
+      results: [{ callId: "c1", status: "completed", content: "ok" }],
+      expected: undefined,
+    },
+    {
+      name: "counts duplicate skill__execute calls without Set deduplication",
+      calls: [
+        { id: "c1", name: "skill__execute", arguments: {} },
+        { id: "c2", name: "skill__execute", arguments: {} },
+        { id: "c3", name: "skill__queue_next", arguments: {} },
+      ],
+      results: [
+        { callId: "c1", status: "completed", content: "ok" },
+        { callId: "c2", status: "running", content: "started" },
+        { callId: "c3", status: "completed", content: "queued" },
+      ],
+      expected: { dispatches: 3, units: 3, rejected: 0 },
+    },
+    {
+      name: "counts skill__sequence step units and excludes failed or cancelled calls",
+      calls: [
+        {
+          id: "c1",
+          name: "skill__sequence",
+          arguments: { steps: [{}, {}, {}, {}, {}, {}] },
+        },
+        { id: "c2", name: "skill__sequence", arguments: { steps: [] } },
+        { id: "c3", name: "skill__execute", arguments: {} },
+        { id: "c4", name: "skill__execute", arguments: {} },
+      ],
+      results: [
+        { callId: "c1", status: "running", content: "started" },
+        { callId: "c2", status: "completed", content: "fallback 1" },
+        { callId: "c3", status: "failed", content: "denied" },
+        { callId: "c4", status: "cancelled", content: "aborted" },
+      ],
+      expected: { dispatches: 4, units: 7, rejected: 1 },
+    },
+  ];
+
+  for (const testCase of cases) {
+    const { hooks, metrics, received } = await captureContext();
+    const wrapped = wrapToolDispatcher(
+      { async dispatch() { return testCase.results; } },
+      { hooks, metrics, generateId: ids() }
+    );
+    await wrapped.dispatch(testCase.calls, toolContext());
+    await hooks.flush({ deadlineAt: Date.now() + 1_000 });
+    const after = received[1]?.payload as Record<string, unknown>;
+    assert.deepEqual(after.actionSummary, testCase.expected, testCase.name);
   }
 });

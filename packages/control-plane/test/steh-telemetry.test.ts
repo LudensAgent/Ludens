@@ -32,6 +32,7 @@ import { createSessionRoutes } from "@ludensagent/control-plane/session-routes";
 import {
   createSessionStehStore,
   DEFAULT_STEH_PRICING_WEIGHTS,
+  resolveStehPacing,
   resolveStehPricingWeights,
   type SessionStehReadInput,
 } from "@ludensagent/control-plane/steh-telemetry";
@@ -182,14 +183,22 @@ describe("session STEH telemetry store", () => {
           callsPerHour: slice.length * scale,
           ...(count > 0 ? { eTokPerAction: tokens / count } : {}),
           breakdown: meanBreakdownOf(slice),
+          rawTokens: { cacheHit: 0, cacheMiss: tokens, output: 0 },
         });
       }
       return windows;
     });
+    const totalVisibleTokens = visibleCalls.reduce((sum, c) => sum + c.eTok, 0);
+    const totalVisibleActions = visibleActions.reduce((sum, a) => sum + a.count, 0);
+    const totalOnlineMs = segments.reduce((sum, [start, end]) => sum + (end - start), 0);
     const expected = {
       firstAtMs: time(0),
       latestSegmentStartAt: time(775_001),
       tailWindowStartAt: time(1_015_001),
+      windowMs: 120_000,
+      tailSlackMs: 15_000,
+      maxGapMs: 120_000,
+      onlineMs: totalOnlineMs,
       sealedWindows,
       tailCalls: visibleCalls
         .filter((c) => c.at >= time(919_999.5))
@@ -199,6 +208,14 @@ describe("session STEH telemetry store", () => {
         .map(({ at, count, op }) => ({ at, count, operationId: op })),
       weights: { hit: 0.1, miss: 1.0, out: 1.5 },
       breakdown: meanBreakdownOf(visibleCalls),
+      rawTokens: { cacheHit: 0, cacheMiss: totalVisibleTokens, output: 0 },
+      actionQuality: {
+        dispatches: totalVisibleActions,
+        units: totalVisibleActions,
+        rejected: 0,
+        stepsPerDispatch: 1,
+        rejectRate: 0,
+      },
     };
     const store = createSessionStehStore({ dataDir: dir });
     for (const [label, pausedIntervals, offlineIntervals] of [
@@ -242,6 +259,10 @@ describe("session STEH telemetry store", () => {
       firstAtMs: 0,
       latestSegmentStartAt: 0,
       tailWindowStartAt: 120_000,
+      windowMs: 120_000,
+      tailSlackMs: 15_000,
+      maxGapMs: 120_000,
+      onlineMs: 120_000,
       sealedWindows: [
         {
           endAt: 119_999, actionsPerHour: 60, eTokPerHour: 3_000, eTokPerCall: 100,
@@ -249,6 +270,7 @@ describe("session STEH telemetry store", () => {
           breakdown: {
             hitBase: 0, hitGrowth: 0, missBreak: 100, missDelta: 0, missTail: 0, out: 0,
           },
+          rawTokens: { cacheHit: 0, cacheMiss: 100, output: 0 },
         },
       ],
       tailCalls: [
@@ -259,6 +281,14 @@ describe("session STEH telemetry store", () => {
       weights: { hit: 0.1, miss: 1.0, out: 1.5 },
       breakdown: {
         hitBase: 0, hitGrowth: 0, missBreak: 50, missDelta: 50, missTail: 50, out: 0,
+      },
+      rawTokens: { cacheHit: 0, cacheMiss: 300, output: 0 },
+      actionQuality: {
+        dispatches: 3,
+        units: 3,
+        rejected: 0,
+        stepsPerDispatch: 1,
+        rejectRate: 0,
       },
     };
     Reflect.set(first, "firstAtMs", -1);
@@ -332,11 +362,12 @@ describe("session STEH telemetry store", () => {
         breakdown: {
           hitBase: 0, hitGrowth: 0, missBreak: 50, missDelta: 0, missTail: 25, out: 0,
         },
+        rawTokens: { cacheHit: 0, cacheMiss: 150, output: 0 },
       },
     ], "a late observer event updates its historical window");
   });
 
-  it("skips an empty window without carrying its actions into the next window", async (test) => {
+  it("tracks a quiet online window without carrying its actions into the next window", async (test) => {
     const dir = await mkdtemp(join(tmpdir(), "ludens-steh-gap-"));
     test.after(() => rm(dir, { recursive: true, force: true }));
     const store = createSessionStehStore({ dataDir: dir });
@@ -366,6 +397,7 @@ describe("session STEH telemetry store", () => {
         breakdown: {
           hitBase: 0, hitGrowth: 0, missBreak: 50, missDelta: 0, missTail: 50, out: 0,
         },
+        rawTokens: { cacheHit: 0, cacheMiss: 200, output: 0 },
       },
       {
         endAt: 239_999, actionsPerHour: 30, eTokPerHour: 3_000, eTokPerCall: 100,
@@ -373,8 +405,12 @@ describe("session STEH telemetry store", () => {
         breakdown: {
           hitBase: 0, hitGrowth: 0, missBreak: 0, missDelta: 0, missTail: 100, out: 0,
         },
+        rawTokens: { cacheHit: 0, cacheMiss: 100, output: 0 },
+        quietBefore: 1,
       },
     ]);
+    assert.equal(summary.quietWindows, 1);
+    assert.equal(summary.onlineMs, 360_000);
     assert.equal(summary.tailWindowStartAt, 240_000);
     assert.deepEqual(summary.tailCalls, [
       { at: 120_000, eTok: 100, inputTokens: 100 },
@@ -1490,5 +1526,465 @@ describe("session STEH telemetry v2 pricing and decomposition", () => {
       model: "deepseek-flash",
     });
     approx(detail.steh?.tailCalls[0]?.eTok ?? -1, 0.02 * 800 + 200 + 4.0 * 50, "flash weighted eTok");
+  });
+});
+
+describe("session STEH telemetry v2.1 pace adaptation, peak/off-peak invariance, and isolation", () => {
+  it("normalizes peak/off-peak pricing overrides strictly to miss=1.0 and matches built-in model profiles", () => {
+    const cases: readonly {
+      readonly label: string;
+      readonly model?: string;
+      readonly override?: Partial<StehPricingWeightsView>;
+      readonly expected: StehPricingWeightsView;
+    }[] = [
+      {
+        label: "peak tariff override normalizes to identical relative ratios as off-peak",
+        model: "deepseek-flash",
+        override: { hit: 0.04, miss: 2.0, out: 8.0 },
+        expected: { hit: 0.02, miss: 1.0, out: 4.0, model: "deepseek-flash" },
+      },
+      {
+        label: "off-peak tariff override yields the exact same normalized weights",
+        model: "deepseek-flash",
+        override: { hit: 0.02, miss: 1.0, out: 4.0 },
+        expected: { hit: 0.02, miss: 1.0, out: 4.0, model: "deepseek-flash" },
+      },
+      {
+        label: "miss-only tariff scaling preserves normalized profile ratios",
+        model: "deepseek-flash",
+        override: { miss: 2.0 },
+        expected: { hit: 0.02, miss: 1.0, out: 4.0, model: "deepseek-flash" },
+      },
+      {
+        label: "deepseek-v4-pro profile",
+        model: "deepseek-v4-pro",
+        expected: { hit: 0.16 / 4.8, miss: 1.0, out: 3.0, model: "deepseek-v4-pro" },
+      },
+      {
+        label: "gpt-6 profile",
+        model: "gpt-6.2-sol",
+        expected: { hit: 0.1, miss: 1.0, out: 4.0, model: "gpt-6.2-sol" },
+      },
+      {
+        label: "claude-sonnet profile",
+        model: "claude-sonnet-5.5",
+        expected: { hit: 0.1, miss: 1.0, out: 5.0, model: "claude-sonnet-5.5" },
+      },
+      {
+        label: "gemini-4 profile",
+        model: "gemini-4-neon",
+        expected: { hit: 0.12, miss: 1.0, out: 4.0, model: "gemini-4-neon" },
+      },
+    ];
+    for (const testCase of cases) {
+      assert.deepEqual(
+        resolveStehPricingWeights(testCase.model, testCase.override),
+        testCase.expected,
+        testCase.label
+      );
+    }
+  });
+
+  it("derives windowMs, tailSlackMs, and maxGapMs cleanly from effective driver pacing", () => {
+    const cases: readonly {
+      readonly label: string;
+      readonly hint?: Parameters<typeof resolveStehPacing>[0];
+      readonly expected: ReturnType<typeof resolveStehPacing>;
+    }[] = [
+      {
+        label: "omitted pacing keeps legacy 120s/15s/120s defaults",
+        hint: undefined,
+        expected: { windowMs: 120_000, tailSlackMs: 15_000, maxGapMs: 120_000 },
+      },
+      {
+        label: "fast real-time game (Minecraft defaults)",
+        hint: {
+          idleHeartbeatSeconds: 30,
+          maxIdleHeartbeatSeconds: 120,
+          activeWorkspaceFollowupSeconds: 20,
+          maxScheduleWakeupSeconds: 180,
+        },
+        expected: { windowMs: 120_000, tailSlackMs: 15_000, maxGapMs: 270_000 },
+      },
+      {
+        label: "slow grand-strategy game (Stellaris defaults)",
+        hint: {
+          idleHeartbeatSeconds: 90,
+          maxIdleHeartbeatSeconds: 600,
+          activeWorkspaceFollowupSeconds: 0,
+          maxScheduleWakeupSeconds: 600,
+        },
+        expected: { windowMs: 300_000, tailSlackMs: 30_000, maxGapMs: 900_000 },
+      },
+      {
+        label: "pure event-driven / turn-based game (zero heartbeat)",
+        hint: {
+          idleHeartbeatSeconds: 0,
+          maxIdleHeartbeatSeconds: 0,
+        },
+        expected: { windowMs: 300_000, tailSlackMs: 30_000, maxGapMs: 600_000 },
+      },
+      {
+        label: "extreme maxIdleHeartbeatSeconds clamps maxGapMs at 30 minutes",
+        hint: {
+          idleHeartbeatSeconds: 120,
+          maxIdleHeartbeatSeconds: 3_600,
+        },
+        expected: { windowMs: 300_000, tailSlackMs: 30_000, maxGapMs: 1_800_000 },
+      },
+    ];
+    for (const testCase of cases) {
+      assert.deepEqual(resolveStehPacing(testCase.hint), testCase.expected, testCase.label);
+    }
+  });
+
+  it("keeps slow-paced sessions intact across 4-minute inter-run waits and tracks quiet windows", async (test) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-steh-v21-paced-"));
+    test.after(() => rm(dir, { recursive: true, force: true }));
+    const store = createSessionStehStore({ dataDir: dir });
+    const sessionKey = "stellaris-pace";
+    const stellarisPacing = {
+      idleHeartbeatSeconds: 90,
+      maxIdleHeartbeatSeconds: 600,
+      activeWorkspaceFollowupSeconds: 0,
+      maxScheduleWakeupSeconds: 600,
+    };
+
+    // Calls at 0s, 240s (4m gap), 840s (10m gap -> 1 quiet 5m window [300s..600s]), 900s
+    const callTimes = [0, 240_000, 840_000, 900_000];
+    for (let i = 0; i < callTimes.length; i += 1) {
+      store.recordObserverEvent({
+        sessionKey,
+        event: {
+          kind: "model:after",
+          at: callTimes[i]!,
+          operationId: `mc-${i}`,
+          runId: `run-${i}`,
+          scope: "main",
+          payload: {
+            model: "deepseek-flash",
+            outcome: {
+              outcome: "success",
+              value: {
+                usage: {
+                  inputTokens: 10_000 + i * 500,
+                  cacheReadTokens: i === 0 ? 0 : 9_500 + (i - 1) * 500,
+                  outputTokens: 200,
+                },
+              },
+            },
+          },
+        },
+      });
+    }
+    // One 6-step skill__sequence at 10s, one rejected batch at 250s, one 4-step sequence at 850s.
+    store.recordObserverEvent({
+      sessionKey,
+      event: {
+        kind: "tool:batch_after",
+        at: 10_000,
+        operationId: "tb-1",
+        scope: "main",
+        payload: {
+          callCount: 1,
+          durationMs: 15,
+          statusCounts: { running: 1 },
+          actionSummary: { dispatches: 1, units: 6, rejected: 0 },
+        },
+      },
+    });
+    store.recordObserverEvent({
+      sessionKey,
+      event: {
+        kind: "tool:batch_after",
+        at: 250_000,
+        operationId: "tb-2",
+        scope: "main",
+        payload: {
+          callCount: 1,
+          durationMs: 5,
+          statusCounts: { failed: 1 },
+          actionSummary: { dispatches: 1, units: 0, rejected: 1 },
+        },
+      },
+    });
+    store.recordObserverEvent({
+      sessionKey,
+      event: {
+        kind: "tool:batch_after",
+        at: 850_000,
+        operationId: "tb-3",
+        scope: "main",
+        payload: {
+          callCount: 1,
+          durationMs: 20,
+          statusCounts: { running: 1 },
+          actionSummary: { dispatches: 1, units: 4, rejected: 0 },
+        },
+      },
+    });
+    await store.flush();
+
+    const summary = await store.readSummary({
+      sessionKey,
+      model: "deepseek-flash",
+      driverPacing: stellarisPacing,
+    });
+    // Under legacy 120s gap, every single call would be split into an orphan segment with 0 windows!
+    // Under v2.1 paced mode (windowMs=300s, maxGapMs=900s), all 4 calls stay one contiguous segment.
+    assert.equal(summary.windowMs, 300_000);
+    assert.equal(summary.maxGapMs, 900_000);
+    assert.equal(summary.onlineMs, 900_000);
+    assert.equal(summary.quietWindows, 1);
+    assert.equal(summary.sealedWindows.length, 2);
+    // Window 1 [0..300s): 2 calls, 6 accepted units (rejected batch contributes 0) -> 6 * 12 = 72 actions/h.
+    assert.equal(summary.sealedWindows[0]!.actionsPerHour, 72);
+    assert.equal(summary.sealedWindows[0]!.callsPerHour, 24);
+    // Window 2 [600s..900s): 1 call (840s), 4 accepted units -> 4 * 12 = 48 actions/h, preceded by 1 quiet window.
+    assert.equal(summary.sealedWindows[1]!.actionsPerHour, 48);
+    assert.equal(summary.sealedWindows[1]!.quietBefore, 1);
+    assert.deepEqual(summary.actionQuality, {
+      dispatches: 3,
+      units: 10,
+      rejected: 1,
+      stepsPerDispatch: 5,
+      rejectRate: 0.3333,
+    });
+
+    // Reload from disk with fresh store to verify JSONL persistence of d/r/sc fields.
+    const reloaded = await createSessionStehStore({ dataDir: dir }).readSummary({
+      sessionKey,
+      model: "deepseek-flash",
+      driverPacing: stellarisPacing,
+    });
+    assert.deepEqual(reloaded, summary);
+
+    // Changing driverPacing invalidates summaryCache cleanly.
+    const fastView = await store.readSummary({
+      sessionKey,
+      model: "deepseek-flash",
+    });
+    assert.equal(fastView.windowMs, 120_000);
+    assert.equal(fastView.sealedWindows.length, 0);
+  });
+
+  it("isolates subagent calls from main-loop epochs and reports subagent eTokShare", async (test) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-steh-v21-subagent-"));
+    test.after(() => rm(dir, { recursive: true, force: true }));
+    const store = createSessionStehStore({ dataDir: dir });
+    const sessionKey = "subagent-iso";
+
+    // Two steady main-loop calls (10,000 -> 10,500) interrupted by a small subagent call (2,000).
+    // Without isolation, the 2,000-token subagent call would trigger a fake eviction (din = -8,000)!
+    store.recordObserverEvent({
+      sessionKey,
+      event: {
+        kind: "model:after",
+        at: 0,
+        operationId: "m1",
+        scope: "main",
+        payload: {
+          outcome: {
+            outcome: "success",
+            value: { usage: { inputTokens: 10_000, cacheReadTokens: 8_000, outputTokens: 100 } },
+          },
+        },
+      },
+    });
+    store.recordObserverEvent({
+      sessionKey,
+      event: {
+        kind: "model:after",
+        at: 30_000,
+        operationId: "s1",
+        scope: "subagent",
+        payload: {
+          outcome: {
+            outcome: "success",
+            value: { usage: { inputTokens: 2_000, cacheReadTokens: 0, outputTokens: 500 } },
+          },
+        },
+      },
+    });
+    store.recordObserverEvent({
+      sessionKey,
+      event: {
+        kind: "tool:batch_after",
+        at: 35_000,
+        operationId: "tb-sub",
+        scope: "subagent",
+        payload: {
+          actionSummary: { dispatches: 1, units: 1, rejected: 0 },
+        },
+      },
+    });
+    store.recordObserverEvent({
+      sessionKey,
+      event: {
+        kind: "model:after",
+        at: 60_000,
+        operationId: "m2",
+        scope: "main",
+        payload: {
+          outcome: {
+            outcome: "success",
+            value: { usage: { inputTokens: 10_500, cacheReadTokens: 10_000, outputTokens: 100 } },
+          },
+        },
+      },
+    });
+    await store.flush();
+
+    const summary = await store.readSummary({ sessionKey, model: "deepseek-flash" });
+    // Main loop has 2 calls and NO eviction epoch!
+    assert.equal(summary.tailCalls.length, 2);
+    assert.equal(summary.epochBalance, undefined);
+    assert.equal(summary.actionQuality, undefined, "subagent action batches are ignored");
+    assert.deepEqual(summary.rawTokens, {
+      cacheHit: 18_000,
+      cacheMiss: 2_500,
+      output: 200,
+    });
+    // Main eTok = (0.02*8000 + 2000 + 4*100) + (0.02*10000 + 500 + 4*100) = 2560 + 1100 = 3660
+    // Subagent eTok = 0.02*0 + 2000 + 4*500 = 4000
+    assert.ok(summary.subagent !== undefined);
+    assert.equal(summary.subagent.calls, 1);
+    approx(summary.subagent.totalETok, 4_000, "subagent totalETok");
+    approx(summary.subagent.eTokShare, 4_000 / 7_660, "subagent eTokShare");
+    assert.deepEqual(summary.subagent.rawTokens, {
+      cacheHit: 0,
+      cacheMiss: 2_000,
+      output: 500,
+    });
+    assert.equal(summary.subagent.latestAt, 30_000);
+  });
+
+  it("handles subagent-only sessions, empty/malformed action summaries, and zero-count persisted actions cleanly", async (test) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-steh-v21-edges-"));
+    test.after(() => rm(dir, { recursive: true, force: true }));
+    const sessionKey = "edges";
+    const sessionDir = join(dir, "sessions", sessionKey);
+    await mkdir(sessionDir, { recursive: true });
+    // Seed one subagent call (to exercise subagent-only model fallback & empty latestSeg),
+    // one persisted zero-count action line (must be ignored), and one explicit sc="m" line ignored by sid filter.
+    await writeFile(
+      join(sessionDir, "steh-telemetry.jsonl"),
+      [
+        JSON.stringify({ v: 1, kind: "action", at: 1_000, n: 0 }),
+        JSON.stringify({ v: 1, kind: "call", at: 2_000, in: 1_000, hit: 500, out: 100, sc: "s", model: "deepseek-flash", op: "sub-only" }),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const store = createSessionStehStore({ dataDir: dir });
+
+    // Subagent tool:batch_before must be ignored without queuing pendingBatches.
+    store.recordObserverEvent({
+      sessionKey,
+      event: {
+        kind: "tool:batch_before",
+        at: 2_500,
+        operationId: "tb-sub-before",
+        scope: "subagent",
+        payload: { toolNames: ["skill__execute"] },
+      },
+    });
+    // Zero-count actionSummary must be ignored without writing an action record.
+    store.recordObserverEvent({
+      sessionKey,
+      event: {
+        kind: "tool:batch_after",
+        at: 3_000,
+        operationId: "tb-zero",
+        scope: "main",
+        payload: { actionSummary: { dispatches: 0, units: 0, rejected: 0 } },
+      },
+    });
+    // Malformed actionSummary falls back cleanly to legacy toolNames counting.
+    store.recordObserverEvent({
+      sessionKey,
+      event: {
+        kind: "tool:batch_after",
+        at: 3_500,
+        operationId: "tb-malformed-summary",
+        scope: "main",
+        payload: {
+          actionSummary: { dispatches: -1, units: 1, rejected: 0 },
+          toolNames: ["resource__read"],
+        },
+      },
+    });
+    await store.flush();
+
+    const summary = await store.readSummary({ sessionKey });
+    assert.equal(summary.firstAtMs, undefined);
+    assert.deepEqual(summary.sealedWindows, []);
+    assert.deepEqual(summary.tailActions, []);
+    assert.deepEqual(summary.weights, {
+      hit: 0.02,
+      miss: 1.0,
+      out: 4.0,
+      model: "deepseek-flash",
+    });
+    assert.equal(summary.subagent?.calls, 1);
+    assert.equal(summary.subagent?.eTokShare, 1);
+  });
+
+  it("forwards effectiveDriver into steh.readSummary from GET /sessions/:sessionKey", async (test) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-steh-v21-route-pacing-"));
+    test.after(() => rm(dir, { recursive: true, force: true }));
+    const seen: SessionStehReadInput[] = [];
+    const steh = {
+      recordObserverEvent: () => undefined,
+      flush: async () => undefined,
+      clear: () => undefined,
+      readSummary: async (input: SessionStehReadInput) => {
+        seen.push(input);
+        return { firstAtMs: 0, sealedWindows: [], tailCalls: [], tailActions: [] };
+      },
+    } as unknown as Parameters<typeof createSessionRoutes>[0]["steh"];
+    const effective = {
+      idleHeartbeatSeconds: 90,
+      maxIdleHeartbeatSeconds: 600,
+      activeWorkspaceFollowupSeconds: 0,
+      maxScheduleWakeupSeconds: 600,
+    };
+    const routes = createSessionRoutes({
+      service: {
+        get: async () => ({
+          sessionKey: "stellaris", phase: "running", coreSessionId: "core",
+          packageId: "pkg", profileId: "prof", worldKey: "w1",
+          memoryPartition: "shared", createdAt: 0, updatedAt: 0,
+          pausedIntervals: [], offlineIntervals: [],
+        }),
+        spec: async () =>
+          ({ profileId: "prof", limits: { maxRunsPerHour: 120 } }) as unknown as SessionSpec,
+        effectiveDriver: async () => effective,
+        driverPort: async () => null,
+      } as unknown as Parameters<typeof createSessionRoutes>[0]["service"],
+      driver: { status: () => null } as unknown as Parameters<typeof createSessionRoutes>[0]["driver"],
+      stores: {
+        profiles: { get: async () => null },
+      } as unknown as Parameters<typeof createSessionRoutes>[0]["stores"],
+      catalog: new Map() as unknown as Parameters<typeof createSessionRoutes>[0]["catalog"],
+      dataDir: dir,
+      steh,
+    });
+    const route = routes.find(
+      (candidate) => candidate.method === "GET" && candidate.path === "/api/v1/sessions/:sessionKey"
+    );
+    assert.ok(route);
+    await route.handler({
+      method: "GET",
+      pathname: "/api/v1/sessions/stellaris",
+      params: { sessionKey: "stellaris" },
+      url: new URL("http://localhost/api/v1/sessions/stellaris"),
+      headers: {},
+      rawBody: "",
+      body: undefined,
+      actor: "test",
+      requestId: "req_pacing",
+    });
+    assert.equal(seen.length, 1);
+    assert.deepEqual(seen[0]!.driverPacing, effective);
   });
 });

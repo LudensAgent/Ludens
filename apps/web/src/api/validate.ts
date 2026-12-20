@@ -77,9 +77,12 @@ import type {
   SkillRefView,
   SkillSummaryView,
   StandingOrderView,
+  StehActionQualityView,
   StehETokBreakdownView,
   StehEpochBalanceView,
   StehPricingWeightsView,
+  StehRawTokensView,
+  StehSubagentUsageView,
   StreamTicketResponse,
   TimeIntervalView,
   TokenUsageBucketMinutesView,
@@ -1728,6 +1731,75 @@ function parseStehBreakdown(
   };
 }
 
+function parseStehRawTokens(
+  value: unknown,
+  path: string
+): StehRawTokensView {
+  const entry = object(value, path);
+  const cacheHit = number(entry["cacheHit"], `${path}.cacheHit`);
+  const cacheMiss = number(entry["cacheMiss"], `${path}.cacheMiss`);
+  const output = number(entry["output"], `${path}.output`);
+  if (cacheHit < 0) fail(`${path}.cacheHit`, "a non-negative finite number");
+  if (cacheMiss < 0) fail(`${path}.cacheMiss`, "a non-negative finite number");
+  if (output < 0) fail(`${path}.output`, "a non-negative finite number");
+  return { cacheHit, cacheMiss, output };
+}
+
+function parseStehActionQuality(
+  value: unknown,
+  path: string
+): StehActionQualityView {
+  const entry = object(value, path);
+  const dispatches = number(entry["dispatches"], `${path}.dispatches`);
+  const units = number(entry["units"], `${path}.units`);
+  const rejected = number(entry["rejected"], `${path}.rejected`);
+  if (dispatches < 0) fail(`${path}.dispatches`, "a non-negative finite number");
+  if (units < 0) fail(`${path}.units`, "a non-negative finite number");
+  if (rejected < 0) fail(`${path}.rejected`, "a non-negative finite number");
+  return {
+    dispatches,
+    units,
+    rejected,
+    ...(entry["stepsPerDispatch"] === undefined
+      ? {}
+      : {
+          stepsPerDispatch: number(
+            entry["stepsPerDispatch"],
+            `${path}.stepsPerDispatch`
+          ),
+        }),
+    ...(entry["rejectRate"] === undefined
+      ? {}
+      : {
+          rejectRate: number(entry["rejectRate"], `${path}.rejectRate`),
+        }),
+  };
+}
+
+function parseStehSubagentUsage(
+  value: unknown,
+  path: string
+): StehSubagentUsageView {
+  const entry = object(value, path);
+  const calls = number(entry["calls"], `${path}.calls`);
+  const totalETok = number(entry["totalETok"], `${path}.totalETok`);
+  const eTokShare = number(entry["eTokShare"], `${path}.eTokShare`);
+  if (calls < 0) fail(`${path}.calls`, "a non-negative finite number");
+  if (totalETok < 0) fail(`${path}.totalETok`, "a non-negative finite number");
+  if (eTokShare < 0 || eTokShare > 1) {
+    fail(`${path}.eTokShare`, "a finite number in [0, 1]");
+  }
+  return {
+    calls,
+    totalETok,
+    eTokShare,
+    rawTokens: parseStehRawTokens(entry["rawTokens"], `${path}.rawTokens`),
+    ...(entry["latestAt"] === undefined
+      ? {}
+      : { latestAt: number(entry["latestAt"], `${path}.latestAt`) }),
+  };
+}
+
 const STEH_BALANCE_ZONES = [
   "under_cached",
   "balanced",
@@ -1937,6 +2009,51 @@ export function parseSessionDetail(value: unknown): SessionDetailView {
                       "session.steh.tailWindowStartAt"
                     ),
                   }),
+              ...(steh["windowMs"] === undefined
+                ? {}
+                : {
+                    windowMs: (() => {
+                      const val = number(steh["windowMs"], "session.steh.windowMs");
+                      if (val <= 0) fail("session.steh.windowMs", "a positive finite number");
+                      return val;
+                    })(),
+                  }),
+              ...(steh["tailSlackMs"] === undefined
+                ? {}
+                : {
+                    tailSlackMs: (() => {
+                      const val = number(steh["tailSlackMs"], "session.steh.tailSlackMs");
+                      if (val < 0) fail("session.steh.tailSlackMs", "a non-negative finite number");
+                      return val;
+                    })(),
+                  }),
+              ...(steh["maxGapMs"] === undefined
+                ? {}
+                : {
+                    maxGapMs: (() => {
+                      const val = number(steh["maxGapMs"], "session.steh.maxGapMs");
+                      if (val <= 0) fail("session.steh.maxGapMs", "a positive finite number");
+                      return val;
+                    })(),
+                  }),
+              ...(steh["quietWindows"] === undefined
+                ? {}
+                : {
+                    quietWindows: (() => {
+                      const val = number(steh["quietWindows"], "session.steh.quietWindows");
+                      if (val < 0) fail("session.steh.quietWindows", "a non-negative finite number");
+                      return val;
+                    })(),
+                  }),
+              ...(steh["onlineMs"] === undefined
+                ? {}
+                : {
+                    onlineMs: (() => {
+                      const val = number(steh["onlineMs"], "session.steh.onlineMs");
+                      if (val < 0) fail("session.steh.onlineMs", "a non-negative finite number");
+                      return val;
+                    })(),
+                  }),
               sealedWindows: array(
                 steh["sealedWindows"],
                 "session.steh.sealedWindows"
@@ -1987,6 +2104,31 @@ export function parseSessionDetail(value: unknown): SessionDetailView {
                           w["breakdown"],
                           `session.steh.sealedWindows[${index}].breakdown`
                         ),
+                      }),
+                  ...(w["rawTokens"] === undefined
+                    ? {}
+                    : {
+                        rawTokens: parseStehRawTokens(
+                          w["rawTokens"],
+                          `session.steh.sealedWindows[${index}].rawTokens`
+                        ),
+                      }),
+                  ...(w["quietBefore"] === undefined
+                    ? {}
+                    : {
+                        quietBefore: (() => {
+                          const val = number(
+                            w["quietBefore"],
+                            `session.steh.sealedWindows[${index}].quietBefore`
+                          );
+                          if (val < 0) {
+                            fail(
+                              `session.steh.sealedWindows[${index}].quietBefore`,
+                              "a non-negative finite number"
+                            );
+                          }
+                          return val;
+                        })(),
                       }),
                 };
               }),
@@ -2055,6 +2197,40 @@ export function parseSessionDetail(value: unknown): SessionDetailView {
                 return {
                   at: number(a["at"], `session.steh.tailActions[${index}].at`),
                   count: number(a["count"], `session.steh.tailActions[${index}].count`),
+                  ...(a["dispatches"] === undefined
+                    ? {}
+                    : {
+                        dispatches: (() => {
+                          const val = number(
+                            a["dispatches"],
+                            `session.steh.tailActions[${index}].dispatches`
+                          );
+                          if (val < 0) {
+                            fail(
+                              `session.steh.tailActions[${index}].dispatches`,
+                              "a non-negative finite number"
+                            );
+                          }
+                          return val;
+                        })(),
+                      }),
+                  ...(a["rejected"] === undefined
+                    ? {}
+                    : {
+                        rejected: (() => {
+                          const val = number(
+                            a["rejected"],
+                            `session.steh.tailActions[${index}].rejected`
+                          );
+                          if (val < 0) {
+                            fail(
+                              `session.steh.tailActions[${index}].rejected`,
+                              "a non-negative finite number"
+                            );
+                          }
+                          return val;
+                        })(),
+                      }),
                   ...(a["operationId"] === undefined
                     ? {}
                     : {
@@ -2079,6 +2255,30 @@ export function parseSessionDetail(value: unknown): SessionDetailView {
                     breakdown: parseStehBreakdown(
                       steh["breakdown"],
                       "session.steh.breakdown"
+                    ),
+                  }),
+              ...(steh["rawTokens"] === undefined
+                ? {}
+                : {
+                    rawTokens: parseStehRawTokens(
+                      steh["rawTokens"],
+                      "session.steh.rawTokens"
+                    ),
+                  }),
+              ...(steh["actionQuality"] === undefined
+                ? {}
+                : {
+                    actionQuality: parseStehActionQuality(
+                      steh["actionQuality"],
+                      "session.steh.actionQuality"
+                    ),
+                  }),
+              ...(steh["subagent"] === undefined
+                ? {}
+                : {
+                    subagent: parseStehSubagentUsage(
+                      steh["subagent"],
+                      "session.steh.subagent"
                     ),
                   }),
               ...(steh["epochBalance"] === undefined

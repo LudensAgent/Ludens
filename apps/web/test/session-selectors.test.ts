@@ -1142,7 +1142,10 @@ describe("stehSummary real-time estimation", () => {
       available: false,
       confidence: "provisional",
       activeWindows: 0,
+      nonActionWindows: 0,
+      quietWindows: 0,
       standbyWindows: 0,
+      windowMs: 120_000,
       rows: [],
     });
   });
@@ -1274,16 +1277,20 @@ describe("stehSummary real-time estimation", () => {
     expect(result.averageMegaETokPerHour).toBe(0.6);
     expect(result.eTokPerCallIqm).toBe(4750);
 
-    // Pure standby window (< 90 actions/h, including 0-action SSE stream) is excluded from G_active and average STEH
+    // Zero-action online window with model calls still reports its real online burn rate,
+    // while activeWindows stays 0 and STEA stays undefined.
     const pureStandby = stehSummary({
       modelCalls: liveCalls.slice(0, 4),
       toolBatches: [],
     });
+    expect(pureStandby.nonActionWindows).toBe(1);
     expect(pureStandby.standbyWindows).toBe(1);
     expect(pureStandby.activeWindows).toBe(0);
-    expect(pureStandby.averageMegaETokPerHour).toBeUndefined();
+    expect(pureStandby.averageMegaETokPerHour).toBe(0.76);
+    expect(pureStandby.nonActionMegaETokPerHour).toBe(0.76);
+    expect(pureStandby.steaKiloETokPerAction).toBeUndefined();
     expect(pureStandby.eTokPerCallIqm).toBeUndefined();
-    expect(pureStandby.rows[0]?.secondary).toBeUndefined();
+    expect(pureStandby.rows[0]?.secondary).toBe(0.76);
 
     // No-action-telemetry fallback (neither toolBatches nor executions supplied)
     const noActionTelemetry = stehSummary({ modelCalls: liveCalls.slice(0, 4) });
@@ -1292,70 +1299,69 @@ describe("stehSummary real-time estimation", () => {
   });
 
   it.each([
-    // Window rates are 0.6, 1.2, and 6 M ETok/h. With ten windows the global IQM averages the middle six.
-    { cruise: 5, normal: 4, burst: 1, rate: 0.99, confidence: "provisional" }, // Burst uses 0.9.
-    { cruise: 4, normal: 4, burst: 2, rate: 1.01, confidence: "provisional" }, // Burst uses 1.0.
-    { cruise: 1, normal: 5, burst: 4, rate: 2.56, confidence: "provisional" }, // Cruise uses 2.8.
-    { cruise: 4, normal: 2, burst: 4, rate: 2.78, confidence: "provisional" }, // Normal uses 2.6.
-    { cruise: 3, normal: 3, burst: 3, rate: 2.01, confidence: "provisional" },
-    { cruise: 4, normal: 3, burst: 3, rate: 2.01, confidence: "standard" },
-    // With three qualifying regimes, their contributions are 0.15 + 0.66 + 1.20.
-    { cruise: 74, normal: 73, burst: 3, standby: 1, rate: 2.01, confidence: "standard" },
-    // At 151 active windows the middle 77 rates include 38 Cruise and 39 Normal.
-    // Burst contributes 0.2 × (22.8 + 46.8) / 77, giving 0.99 after rounding.
-    { cruise: 75, normal: 73, burst: 3, rate: 0.99, confidence: "provisional" },
-    // At 500 active windows the middle 250 rates split equally between 0.6 and 1.2.
-    // Three Burst windows contribute 0.18 via the fallback, for 0.15 + 0.66 + 0.18 = 0.99.
-    { cruise: 250, normal: 247, burst: 3, rate: 0.99, confidence: "provisional" },
-    // Ten Burst windows meet the 2% minimum and contribute 1.20 in place of 0.18.
-    { cruise: 250, normal: 240, burst: 10, rate: 2.01, confidence: "standard" },
-  ])("reports $rate and $confidence for cruise=$cruise, normal=$normal, burst=$burst", ({
-    cruise, normal, burst, standby = 0, rate, confidence,
+    // Window rates: low=0.6, mid=1.2, high=6.0 M ETok/h, nonAction=0.3 M ETok/h (0 actions).
+    // Under v2.1 online-weighted IQM:
+    //   STEH = (N_active * IQM(active) + N_nonAction * IQM(nonAction)) / (N_active + N_nonAction + N_quiet)
+    // Confidence becomes "standard" once activeWindows >= 10 regardless of game pace.
+    // (9 * 0.84 + 1 * 0.30) / 10 = 0.786 -> 0.79
+    { low: 5, mid: 4, high: 0, nonAction: 1, rate: 0.79, confidence: "provisional", nonActionRate: 0.3 },
+    { low: 4, mid: 4, high: 2, nonAction: 0, rate: 1.0, confidence: "standard", nonActionRate: undefined },
+    // (10 * 2.80 + 2 * 0.30) / 12 = 2.383 -> 2.38
+    { low: 1, mid: 5, high: 4, nonAction: 2, rate: 2.38, confidence: "standard", nonActionRate: 0.3 },
+    // 9 values [0.6×3, 1.2×3, 6.0×3]: q1=2, q3=7 -> slice [0.6, 1.2, 1.2, 1.2, 6.0] -> mean 2.04.
+    { low: 3, mid: 3, high: 3, nonAction: 0, rate: 2.04, confidence: "provisional", nonActionRate: undefined },
+    // (10 * 1.80 + 1 * 0.30) / 11 = 1.6636 -> 1.66
+    { low: 4, mid: 3, high: 3, nonAction: 1, rate: 1.66, confidence: "standard", nonActionRate: 0.3 },
+    // Slow-paced game (only 1 action per 2-min window = 30 actions/h): still active, never misclassified as standby!
+    { low: 10, mid: 0, high: 0, nonAction: 0, rate: 0.6, confidence: "standard", nonActionRate: undefined, lowActions: 1 },
+  ])("computes online-weighted IQM $rate ($confidence) and non-action rate for low=$low, mid=$mid, high=$high, nonAction=$nonAction", ({
+    low, mid, high, nonAction, rate, confidence, nonActionRate, lowActions = 4,
   }) => {
     const windows = [
-      { count: cruise, actions: 4, inputTokens: 20_000 },
-      { count: normal, actions: 12, inputTokens: 40_000 },
-      { count: burst, actions: 30, inputTokens: 200_000 },
-      { count: standby, actions: 1, inputTokens: 10_000 },
-    ].flatMap((regime) => Array.from({ length: regime.count }, () => regime));
+      { count: low, actions: lowActions, inputTokens: 20_000 },
+      { count: mid, actions: 12, inputTokens: 40_000 },
+      { count: high, actions: 30, inputTokens: 200_000 },
+      { count: nonAction, actions: 0, inputTokens: 10_000 },
+    ].flatMap((group) => Array.from({ length: group.count }, () => group));
     const modelCalls = windows.map(({ inputTokens }, i) => ({
       id: i + 1, at: i * 120_000, inputTokens, paired: true,
     }));
-    // A call on the next boundary completes the last full window.
     modelCalls.push({ id: windows.length + 1, at: windows.length * 120_000, inputTokens: 1, paired: true });
-    const toolBatches = windows.map(({ actions }, i) => ({
-      id: i + 1, at: i * 120_000, phase: "after" as const, paired: true,
-      toolNames: Array.from({ length: actions }, () => "skill__execute"),
-    }));
+    const toolBatches = windows.flatMap(({ actions }, i) =>
+      actions === 0
+        ? []
+        : [{
+            id: i + 1, at: i * 120_000, phase: "after" as const, paired: true,
+            toolNames: Array.from({ length: actions }, () => "skill__execute"),
+          }]
+    );
     const summary = stehSummary({ modelCalls, toolBatches });
-    expect(summary.activeWindows).toBe(cruise + normal + burst);
-    expect(summary.standbyWindows).toBe(standby);
+    expect(summary.activeWindows).toBe(low + mid + high);
+    expect(summary.nonActionWindows).toBe(nonAction);
+    expect(summary.standbyWindows).toBe(nonAction);
     expect(summary.averageMegaETokPerHour).toBe(rate);
+    expect(summary.nonActionMegaETokPerHour).toBe(nonActionRate);
     expect(summary.confidence).toBe(confidence);
   });
 
-  it("reaches standard confidence across >=10 active windows covering cruise, normal, and burst with IQM outlier trimming", () => {
-    // 12 contiguous 2-minute windows (0 .. 1,430,000 ms):
-    // - Windows 0..3: Cruise (4 actions/2m = 120/h), with extreme outliers in w0 (low) and w3 (high) trimmed by IQM!
-    // - Windows 4..7: Normal (12 actions/2m = 360/h, within the 270..450/h band)
-    // - Windows 8..11: Burst (30 actions/2m = 900/h > 450/h)
-    // - Window 12 (after >120s gap at 1,600,000..1,715,000): Standby (1 action/2m = 31.3/h < 90/h), excluded from G_active
+  it("reaches standard confidence across >=10 active windows with IQM outlier trimming and separates zero-action windows", () => {
+    // 12 active 2-minute windows with extreme low/high outliers trimmed by IQM,
+    // plus 1 zero-action window after a >120s gap classified as non-action overhead.
     const calls: LiveModelCall[] = [];
     const batches: LiveToolBatch[] = [];
     let id = 1;
 
     const windowConfigs = [
-      // Cruise (4 windows -> IQM trims index 0 and index 3, averaging middle 2: 4,000 ETok/call * 4 calls * 30 = 0.48 M/h)
+      // Sorted active rates (M/h): 0.12, 0.24, 0.36, 0.48, 0.48, 0.72, 0.72, 0.96, 0.96, 4.80, 6.00, 7.20
+      // IQM middle 6 (indices 3..8): (0.48 + 0.48 + 0.72 + 0.72 + 0.96 + 0.96) / 6 = 0.72 M/h!
       { actions: 4, input: 1_000 },
       { actions: 4, input: 4_000 },
       { actions: 4, input: 4_000 },
       { actions: 4, input: 50_000 },
-      // Normal (4 windows -> 6,000 * 4 * 30 = 0.72 M/h)
       { actions: 12, input: 2_000 },
       { actions: 12, input: 6_000 },
       { actions: 12, input: 6_000 },
       { actions: 12, input: 40_000 },
-      // Burst (4 windows -> 8,000 * 4 * 30 = 0.96 M/h)
       { actions: 30, input: 3_000 },
       { actions: 30, input: 8_000 },
       { actions: 30, input: 8_000 },
@@ -1381,7 +1387,7 @@ describe("stehSummary real-time estimation", () => {
       });
     });
 
-    // Separate standby segment after >120s gap (1,435,000 -> 1,600,000 = 165s gap)
+    // Separate zero-action cognitive/idle segment after >120s gap (1,435,000 -> 1,600,000 = 165s gap)
     for (const offset of [0, 60_000, 115_000]) {
       calls.push({
         id: id++,
@@ -1390,21 +1396,17 @@ describe("stehSummary real-time estimation", () => {
         paired: true,
       });
     }
-    batches.push({
-      id: 99,
-      at: 1_610_000,
-      phase: "after",
-      toolNames: ["skill__sequence"],
-      paired: true,
-    });
 
     const summary = stehSummary({ modelCalls: calls, toolBatches: batches });
     expect(summary.available).toBe(true);
     expect(summary.confidence).toBe("standard");
     expect(summary.activeWindows).toBe(12);
+    expect(summary.nonActionWindows).toBe(1);
     expect(summary.standbyWindows).toBe(1);
-    // Expected duty-cycle STEH: 0.25 * 0.48 + 0.55 * 0.72 + 0.20 * 0.96 = 0.12 + 0.396 + 0.192 = 0.708 -> 0.71 M ETok/h
-    expect(summary.averageMegaETokPerHour).toBe(0.71);
+    // Active IQM = 0.72 M/h (12w); non-action = 3 * 90k * (3600/115) = 8.452 M/h (1w)
+    // Online-weighted STEH = (12 * 0.72 + 1 * 8.452174) / 13 = 1.3148 -> 1.31 M/h
+    expect(summary.averageMegaETokPerHour).toBe(1.31);
+    expect(summary.nonActionMegaETokPerHour).toBe(8.45);
   });
 
   it("prevents fake 30x spikes on SSE since=0 replay bursts via trace hydration, server occurredAt, and untrusted burst filtering", () => {
@@ -1642,9 +1644,10 @@ describe("stehSummary real-time estimation", () => {
     expect(summary.available).toBe(true);
     expect(summary.confidence).toBe("standard");
     expect(summary.activeWindows).toBe(151);
-    expect(summary.averageMegaETokPerHour).toBe(0.71);
+    // 50 @ 0.48, 50 @ 0.72, 50 @ 0.96, 1 @ 0.751 -> IQM middle 77 windows sit around 0.72 M ETok/h
+    expect(summary.averageMegaETokPerHour).toBe(0.72);
     expect(summary.rows.length).toBeLessThanOrEqual(120);
-    expect(summary.rows.at(-1)?.secondary).toBe(0.71);
+    expect(summary.rows.at(-1)?.secondary).toBe(0.72);
 
     // If a live pause excludes all tail calls, sealed historical average STEH still renders cleanly
     const pausedTail = stehSummary({
@@ -1661,61 +1664,112 @@ describe("stehSummary real-time estimation", () => {
     });
     expect(pausedTail.available).toBe(true);
     expect(pausedTail.activeWindows).toBe(150);
-    expect(pausedTail.averageMegaETokPerHour).toBe(0.71);
+    expect(pausedTail.averageMegaETokPerHour).toBe(0.72);
     expect(pausedTail.instantaneousMegaETokPerHour).toBeUndefined();
   });
 
-  it.each([
-    { label: "cruise 120/h, normal 360/h, burst 600/h", cruise: 4, normal: 12, burst: 20 },
-    { label: "cruise at the 270/h cap", cruise: 9, normal: 12, burst: 20 },
-    { label: "normal from 300/h", cruise: 4, normal: 10, burst: 20 },
-    { label: "normal at the 450/h cap", cruise: 4, normal: 15, burst: 20 },
-    { label: "burst from 480/h", cruise: 4, normal: 12, burst: 16 },
-  ])(
-    "classifies STEH-RT-v2 regimes with $label",
-    ({ cruise, normal, burst }) => {
-      const regimes = [
-        { count: 4, actions: cruise, inputTokens: 4_000 },
-        { count: 4, actions: normal, inputTokens: 7_000 },
-        { count: 4, actions: burst, inputTokens: 10_000 },
-      ];
-      const calls: LiveModelCall[] = [];
-      const batches: LiveToolBatch[] = [];
-      let id = 1;
-      let windowIndex = 0;
-      regimes.forEach((regime) => {
-        for (let index = 0; index < regime.count; index += 1) {
-          const base = windowIndex * 120_000;
-          for (const offset of [0, 35_000, 75_000, 115_000]) {
-            calls.push({
-              id: id++,
-              at: base + offset,
-              inputTokens: regime.inputTokens,
-              paired: true,
-            });
-          }
-          batches.push({
-            id: windowIndex + 1,
-            at: base + 10_000,
-            phase: "after",
-            toolNames: Array.from(
-              { length: regime.actions },
-              () => "skill__execute"
-            ),
-            paired: true,
-          });
-          windowIndex += 1;
-        }
-      });
-      calls.push({ id: id, at: windowIndex * 120_000, inputTokens: 1, paired: true });
+  it("adapts windowing and gap tolerance to slow-paced games, respects actionSummary units, and isolates subagent live calls", () => {
+    // Stellaris-style paced driver: 90s idleHeartbeat, 600s maxIdle -> 5m window (300s), 900s maxGap.
+    const driverPacing = {
+      idleHeartbeatSeconds: 90,
+      maxIdleHeartbeatSeconds: 600,
+      activeWorkspaceFollowupSeconds: 0,
+      maxScheduleWakeupSeconds: 600,
+    };
+    // Calls every 4 minutes (240s > old 120s maxGap!), plus one subagent call that must be ignored.
+    const modelCalls: LiveModelCall[] = [
+      { id: 1, at: 0, serverTimestamp: true, scope: "main", inputTokens: 10_000, cacheReadTokens: 8_000, outputTokens: 200, model: "deepseek-flash", paired: true },
+      { id: 2, at: 60_000, serverTimestamp: true, scope: "subagent", inputTokens: 500_000, cacheReadTokens: 0, outputTokens: 5_000, model: "deepseek-flash", paired: true },
+      { id: 3, at: 240_000, serverTimestamp: true, scope: "main", inputTokens: 10_000, cacheReadTokens: 8_000, outputTokens: 200, model: "deepseek-flash", paired: true },
+      { id: 4, at: 360_000, serverTimestamp: true, scope: "main", inputTokens: 10_000, cacheReadTokens: 8_000, outputTokens: 200, model: "deepseek-flash", paired: true },
+      { id: 5, at: 600_000, serverTimestamp: true, scope: "main", inputTokens: 10_000, cacheReadTokens: 8_000, outputTokens: 200, model: "deepseek-flash", paired: true },
+    ];
+    // Window 1 [0..300s): 2 main calls, one 6-step skill__sequence -> eTok = 2 * (0.02*8000 + 2000 + 4*200) = 5,920 -> 5,920 * 12 = 71,040 ETok/h, STEA = 5,920 / 6 = 986.7 -> 0.99 k/act
+    // Window 2 [300s..600s): 1 main call, one 3-step sequence -> eTok = 2,960 -> 35,520 ETok/h, STEA = 2,960 / 3 = 986.7 -> 0.99 k/act
+    const toolBatches: LiveToolBatch[] = [
+      {
+        id: 1,
+        at: 10_000,
+        serverTimestamp: true,
+        phase: "after",
+        scope: "main",
+        toolNames: ["skill__sequence"],
+        actionSummary: { dispatches: 1, units: 6, rejected: 0 },
+        paired: true,
+      },
+      {
+        id: 2,
+        at: 65_000,
+        serverTimestamp: true,
+        phase: "after",
+        scope: "subagent",
+        toolNames: ["skill__execute"],
+        actionSummary: { dispatches: 1, units: 1, rejected: 0 },
+        paired: true,
+      },
+      {
+        id: 3,
+        at: 370_000,
+        serverTimestamp: true,
+        phase: "after",
+        scope: "main",
+        toolNames: ["skill__sequence"],
+        actionSummary: { dispatches: 1, units: 3, rejected: 0 },
+        paired: true,
+      },
+    ];
 
-      const summary = stehSummary({ modelCalls: calls, toolBatches: batches });
-      expect(summary.activeWindows).toBe(12);
-      // 0.25 * 0.48 + 0.55 * 0.84 + 0.20 * 1.20 = 0.822 -> 0.82 M ETok/h
-      expect(summary.averageMegaETokPerHour).toBe(0.82);
-      expect(summary.confidence).toBe("standard");
-    }
-  );
+    const summary = stehSummary({ modelCalls, toolBatches, driverPacing });
+    expect(summary.available).toBe(true);
+    expect(summary.windowMs).toBe(300_000);
+    expect(summary.activeWindows).toBe(2);
+    expect(summary.nonActionWindows).toBe(0);
+    expect(summary.averageMegaETokPerHour).toBe(0.05); // (71,040 + 35,520) / 2 = 53,280 -> 0.05 M/h
+    expect(summary.steaKiloETokPerAction).toBe(0.99);
+    expect(summary.cacheHitRate).toBeCloseTo(0.8, 6);
+  });
+
+  it("weights active, non-action, and quiet online windows into true 1h expenditure for cross-game comparison", () => {
+    // 1-hour Stellaris session = 12 five-minute online windows:
+    // - 4 active windows @ 0.48 M/h (40k ETok, 4 actions => 10 k/act)
+    // - 4 non-action windows @ 0.18 M/h (15k ETok, 0 actions)
+    // - 4 quiet online windows (0 calls, 0 ETok, represented via quietBefore)
+    // True 1h online STEH = (4*0.48 + 4*0.18 + 4*0) / 12 = 0.22 M/h; STEA = 10.00 k/act.
+    const sealedWindows = [
+      { endAt: 299_999, actionsPerHour: 48, eTokPerHour: 480_000, eTokPerCall: 10_000, eTokPerAction: 10_000 },
+      { endAt: 599_999, actionsPerHour: 0, eTokPerHour: 180_000, eTokPerCall: 7_500 },
+      { endAt: 1_199_999, actionsPerHour: 48, eTokPerHour: 480_000, eTokPerCall: 10_000, eTokPerAction: 10_000, quietBefore: 1 },
+      { endAt: 1_499_999, actionsPerHour: 0, eTokPerHour: 180_000, eTokPerCall: 7_500 },
+      { endAt: 2_099_999, actionsPerHour: 48, eTokPerHour: 480_000, eTokPerCall: 10_000, eTokPerAction: 10_000, quietBefore: 1 },
+      { endAt: 2_399_999, actionsPerHour: 0, eTokPerHour: 180_000, eTokPerCall: 7_500 },
+      { endAt: 2_999_999, actionsPerHour: 48, eTokPerHour: 480_000, eTokPerCall: 10_000, eTokPerAction: 10_000, quietBefore: 1 },
+      { endAt: 3_599_999, actionsPerHour: 0, eTokPerHour: 180_000, eTokPerCall: 7_500, quietBefore: 1 },
+    ];
+    const summary = stehSummary({
+      persistedSteh: {
+        firstAtMs: 0,
+        latestSegmentStartAt: 0,
+        tailWindowStartAt: 3_600_000,
+        windowMs: 300_000,
+        tailSlackMs: 30_000,
+        maxGapMs: 900_000,
+        quietWindows: 4,
+        onlineMs: 3_600_000,
+        sealedWindows,
+        tailCalls: [],
+        tailActions: [],
+      },
+      modelCalls: [],
+    });
+    expect(summary.activeWindows).toBe(4);
+    expect(summary.nonActionWindows).toBe(4);
+    expect(summary.quietWindows).toBe(4);
+    expect(summary.standbyWindows).toBe(8);
+    expect(summary.averageMegaETokPerHour).toBe(0.22);
+    expect(summary.nonActionMegaETokPerHour).toBe(0.18);
+    expect(summary.steaKiloETokPerAction).toBe(10);
+    expect(summary.rows.at(-1)?.secondary).toBe(0.22);
+  });
 
   it("derives STEA, call/run cadence, and passes through weights, breakdown, and epoch balance", () => {
     const sealedWindows = Array.from({ length: 6 }, (_, index) => ({

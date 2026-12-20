@@ -1,12 +1,14 @@
 /**
- * Session-lifetime STEH telemetry persistence and pre-windowed projection.
+ * Session-lifetime STEH v2.1 telemetry persistence and pre-windowed projection.
  *
  * Records provider-reported token usage facts (`model:after`) and game-agnostic
- * action dispatch counts (`tool:batch_before` / `tool:batch_after`) as compact
- * append-only JSONL under `<dataDir>/sessions/<sessionKey>/steh-telemetry.jsonl`,
- * independent of `debug.llmTrace`. Sealed 2-minute windows are pre-aggregated on
- * read while open trailing segment samples are returned so the operator console
- * can merge live SSE frames without losing early Session history.
+ * action dispatch/step counts (`tool:batch_before` / `tool:batch_after`) as
+ * compact append-only JSONL under `<dataDir>/sessions/<sessionKey>/steh-telemetry.jsonl`,
+ * independent of `debug.llmTrace`. Windows adapt cleanly to the Session's
+ * effective driver pace, pricing weights normalize strictly to `miss === 1.0`
+ * for peak/off-peak invariance, physical token totals are preserved alongside
+ * weighted ETok breakdowns, and subagent calls are isolated from main-loop
+ * cache/epoch tracking.
  *
  * Pure read/write observability: write failures never affect runtime execution,
  * prompts, or gameplay decisions.
@@ -18,10 +20,13 @@ import { join } from "node:path";
 import type { SessionObserverEvent } from "@ludensagent/composition/session-runtime";
 import type {
   SessionStehTelemetryView,
+  StehActionQualityView,
   StehETokBreakdownView,
   StehEpochBalanceView,
   StehPricingWeightsView,
+  StehRawTokensView,
   StehSealedWindowView,
+  StehSubagentUsageView,
   StehTailActionView,
   StehTailCallView,
   TimeIntervalView,
@@ -34,9 +39,12 @@ const STEH_ACTION_TOOLS: ReadonlySet<string> = new Set([
   "skill__sequence",
   "skill__queue_next",
 ]);
-const STEH_WINDOW_MS = 120_000;
-const STEH_TAIL_SLACK_MS = 15_000;
-const STEH_MAX_GAP_MS = 120_000;
+const STEH_FAST_WINDOW_MS = 120_000;
+const STEH_FAST_TAIL_SLACK_MS = 15_000;
+const STEH_PACED_WINDOW_MS = 300_000;
+const STEH_PACED_TAIL_SLACK_MS = 30_000;
+const STEH_MIN_GAP_MS = 120_000;
+const STEH_MAX_GAP_CEILING_MS = 1_800_000;
 const STEH_EPOCH_RESET_DROP_TOKENS = 1_500;
 const MAX_PENDING_BATCHES = 64;
 
@@ -49,54 +57,151 @@ export const DEFAULT_STEH_PRICING_WEIGHTS: StehPricingWeightsView = Object.freez
   out: 1.5,
 });
 
-/** DeepSeek V4.1 Flash public price ratio ¥0.04 / ¥2.00 / ¥8.00. */
-const DEEPSEEK_FLASH_WEIGHTS = Object.freeze({
-  hit: 0.02,
-  miss: 1.0,
-  out: 4.0,
-});
-
-const DEEPSEEK_FLASH_PREFIXES = ["deepseek-flash", "deepseek-v4.1-flash"];
+interface PricingProfileEntry {
+  readonly prefixes: readonly string[];
+  readonly weights: Readonly<{ hit: number; miss: number; out: number }>;
+}
 
 /**
- * Resolves model-aware pricing weights, then applies valid caller overrides.
- * `model` is normalized only for matching; the returned label is preserved.
+ * Built-in model ratio profiles, all anchored at `miss === 1.0` so uniform
+ * peak/off-peak tariff discounts leave ETok strictly invariant.
+ */
+const MODEL_PRICING_PROFILES: readonly PricingProfileEntry[] = [
+  {
+    // DeepSeek Flash: ¥0.04/¥2.00/¥8.00 (peak) and ¥0.02/¥1.00/¥4.00 (off-peak)
+    prefixes: ["deepseek-flash", "deepseek-v4.1-flash", "deepseek-v4-flash"],
+    weights: Object.freeze({ hit: 0.02, miss: 1.0, out: 4.0 }),
+  },
+  {
+    // DeepSeek V4 Pro: ¥0.16 / ¥4.80 / ¥14.40
+    prefixes: ["deepseek-v4-pro", "deepseek-pro"],
+    weights: Object.freeze({ hit: 0.16 / 4.8, miss: 1.0, out: 3.0 }),
+  },
+  {
+    // OpenAI GPT-6.2 Sol: $0.25 / $2.50 / $10.00
+    prefixes: ["gpt-6.2-sol", "gpt-6"],
+    weights: Object.freeze({ hit: 0.1, miss: 1.0, out: 4.0 }),
+  },
+  {
+    // Anthropic Claude Sonnet / Opus: $0.30 / $3.00 / $15.00
+    prefixes: ["claude-sonnet", "claude-opus"],
+    weights: Object.freeze({ hit: 0.1, miss: 1.0, out: 5.0 }),
+  },
+  {
+    // Google Gemini 4 Neon: $0.15 / $1.25 / $5.00
+    prefixes: ["gemini-4"],
+    weights: Object.freeze({ hit: 0.12, miss: 1.0, out: 4.0 }),
+  },
+];
+
+/**
+ * Resolves model-aware pricing weights normalized strictly to `miss === 1.0`,
+ * then applies valid caller overrides (normalizing overridden `hit`/`out` by
+ * `override.miss` when supplied so raw peak/off-peak prices yield identical
+ * relative weights). `model` is normalized only for matching; the returned
+ * label is preserved.
  */
 export function resolveStehPricingWeights(
   model?: string,
   override?: Partial<StehPricingWeightsView>
 ): StehPricingWeightsView {
   const normalized = model?.trim().toLowerCase() ?? "";
-  const profile = DEEPSEEK_FLASH_PREFIXES.some((prefix) =>
-    normalized.startsWith(prefix)
-  )
-    ? DEEPSEEK_FLASH_WEIGHTS
-    : DEFAULT_STEH_PRICING_WEIGHTS;
+  const matched = MODEL_PRICING_PROFILES.find((entry) =>
+    entry.prefixes.some((prefix) => normalized.startsWith(prefix))
+  );
+  const profile = matched?.weights ?? DEFAULT_STEH_PRICING_WEIGHTS;
   const validOverride = override ?? {};
+  const hasValidMiss =
+    typeof validOverride.miss === "number" &&
+    Number.isFinite(validOverride.miss) &&
+    validOverride.miss > 0;
+  const missScale = hasValidMiss ? validOverride.miss! : 1.0;
   const hit =
     typeof validOverride.hit === "number" &&
     Number.isFinite(validOverride.hit) &&
     validOverride.hit >= 0
-      ? validOverride.hit
+      ? validOverride.hit / missScale
       : profile.hit;
-  const miss =
-    typeof validOverride.miss === "number" &&
-    Number.isFinite(validOverride.miss) &&
-    validOverride.miss > 0
-      ? validOverride.miss
-      : profile.miss;
   const out =
     typeof validOverride.out === "number" &&
     Number.isFinite(validOverride.out) &&
     validOverride.out >= 0
-      ? validOverride.out
+      ? validOverride.out / missScale
       : profile.out;
   const label = normalized.length > 0 && model !== undefined ? { model } : {};
-  return { hit, miss, out, ...label };
+  return { hit, miss: 1.0, out, ...label };
+}
+
+/** Subset of effective driver timing fields used to adapt STEH windowing to game pace. */
+export interface StehDriverPacingHint {
+  readonly idleHeartbeatSeconds?: number;
+  readonly maxIdleHeartbeatSeconds?: number;
+  readonly activeWorkspaceFollowupSeconds?: number;
+  readonly maxScheduleWakeupSeconds?: number;
+}
+
+export interface StehPacingConfig {
+  readonly windowMs: number;
+  readonly tailSlackMs: number;
+  readonly maxGapMs: number;
+}
+
+/**
+ * Derives pace-adapted windowing and online-segment gap bounds from the
+ * Session's effective driver configuration without game-specific branching.
+ * Omitting `driverPacing` preserves the legacy 120s/15s/120s defaults.
+ */
+export function resolveStehPacing(
+  driverPacing?: StehDriverPacingHint
+): StehPacingConfig {
+  if (driverPacing === undefined) {
+    return {
+      windowMs: STEH_FAST_WINDOW_MS,
+      tailSlackMs: STEH_FAST_TAIL_SLACK_MS,
+      maxGapMs: STEH_MIN_GAP_MS,
+    };
+  }
+  const idle = finiteNonNegative(driverPacing.idleHeartbeatSeconds)
+    ? driverPacing.idleHeartbeatSeconds
+    : undefined;
+  const maxIdle = finiteNonNegative(driverPacing.maxIdleHeartbeatSeconds)
+    ? driverPacing.maxIdleHeartbeatSeconds
+    : undefined;
+  const followup = finiteNonNegative(driverPacing.activeWorkspaceFollowupSeconds)
+    ? driverPacing.activeWorkspaceFollowupSeconds
+    : undefined;
+  const maxWakeup = finiteNonNegative(driverPacing.maxScheduleWakeupSeconds)
+    ? driverPacing.maxScheduleWakeupSeconds
+    : undefined;
+
+  const isPaced =
+    (idle !== undefined && idle > 60) ||
+    (idle === 0 && (maxIdle === undefined || maxIdle === 0)) ||
+    (followup === 0 && (maxIdle ?? 0) >= 300);
+
+  const windowMs = isPaced ? STEH_PACED_WINDOW_MS : STEH_FAST_WINDOW_MS;
+  const tailSlackMs = isPaced
+    ? STEH_PACED_TAIL_SLACK_MS
+    : STEH_FAST_TAIL_SLACK_MS;
+
+  const maxWaitSec = Math.max(idle ?? 0, maxIdle ?? 0, maxWakeup ?? 0);
+  const rawGapMs =
+    maxWaitSec > 0
+      ? Math.max(windowMs * 2, Math.round(maxWaitSec * 1_500))
+      : Math.max(windowMs * 2, 600_000);
+  const maxGapMs = Math.min(
+    STEH_MAX_GAP_CEILING_MS,
+    Math.max(STEH_MIN_GAP_MS, rawGapMs)
+  );
+  return { windowMs, tailSlackMs, maxGapMs };
 }
 
 function weightsKey(weights: StehPricingWeightsView): string {
   return `${weights.hit}:${weights.miss}:${weights.out}:${weights.model ?? ""}`;
+}
+
+function pacingCacheKey(pacing: StehPacingConfig): string {
+  return `${pacing.windowMs}:${pacing.tailSlackMs}:${pacing.maxGapMs}`;
 }
 
 interface PersistedCallRecord {
@@ -113,13 +218,20 @@ interface PersistedCallRecord {
   readonly rid?: string;
   /** Provider model label captured from `model:after`. */
   readonly model?: string;
+  /** Execution scope: `"m"` (default/omitted) for main loop, `"s"` for subagent. */
+  readonly sc?: "m" | "s";
 }
 
 interface PersistedActionRecord {
   readonly v: 1;
   readonly kind: "action";
   readonly at: number;
+  /** Effective accepted action step units (`skill__sequence` counts its steps). */
   readonly n: number;
+  /** Raw action-tool dispatch count when distinct from `n`. */
+  readonly d?: number;
+  /** Action-tool calls rejected or failed during dispatch. */
+  readonly r?: number;
   readonly sid?: string;
   readonly op?: string;
 }
@@ -136,6 +248,7 @@ interface SessionTelemetryState {
     readonly coreSessionId: string | undefined;
     readonly excludedKey: string;
     readonly weightsKey: string;
+    readonly pacingKey: string;
     readonly summary: SessionStehTelemetryView;
   };
   readonly seenCallOps: Set<string>;
@@ -163,6 +276,8 @@ export interface SessionStehReadInput {
   readonly model?: string;
   /** Caller overrides applied on top of the resolved model profile. */
   readonly pricingWeights?: Partial<StehPricingWeightsView>;
+  /** Effective driver pacing used to select window size and online gap tolerance. */
+  readonly driverPacing?: StehDriverPacingHint;
 }
 
 export interface SessionStehStore {
@@ -391,6 +506,66 @@ function meanBreakdown(
   };
 }
 
+function sumRawTokens(calls: readonly PersistedCallRecord[]): StehRawTokensView {
+  let cacheHit = 0;
+  let cacheMiss = 0;
+  let output = 0;
+  for (const call of calls) {
+    cacheHit += call.hit ?? 0;
+    cacheMiss += missTokensOf(call);
+    output += call.out ?? 0;
+  }
+  return { cacheHit, cacheMiss, output };
+}
+
+function summarizeActionQuality(
+  actions: readonly PersistedActionRecord[]
+): StehActionQualityView | undefined {
+  if (actions.length === 0) return undefined;
+  let dispatches = 0;
+  let units = 0;
+  let rejected = 0;
+  for (const action of actions) {
+    dispatches += action.d ?? action.n;
+    units += action.n;
+    rejected += action.r ?? 0;
+  }
+  if (dispatches <= 0 && units <= 0 && rejected <= 0) return undefined;
+  const accepted = Math.max(0, dispatches - rejected);
+  return {
+    dispatches,
+    units,
+    rejected,
+    ...(accepted > 0 && units > 0
+      ? { stepsPerDispatch: Number((units / accepted).toFixed(2)) }
+      : {}),
+    ...(dispatches > 0
+      ? { rejectRate: Number((rejected / dispatches).toFixed(4)) }
+      : {}),
+  };
+}
+
+function parseActionSummary(
+  value: unknown
+): { readonly dispatches: number; readonly units: number; readonly rejected: number } | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const dispatches = value["dispatches"];
+  const units = value["units"];
+  const rejected = value["rejected"];
+  if (
+    !finiteNonNegative(dispatches) ||
+    !finiteNonNegative(units) ||
+    !finiteNonNegative(rejected)
+  ) {
+    return undefined;
+  }
+  return {
+    dispatches: Math.trunc(dispatches),
+    units: Math.trunc(units),
+    rejected: Math.trunc(rejected),
+  };
+}
+
 function parsePersistedLine(line: string): PersistedStehRecord | null {
   const trimmed = line.trim();
   if (trimmed.length === 0) return null;
@@ -412,6 +587,8 @@ function parsePersistedLine(line: string): PersistedStehRecord | null {
   const op = typeof parsed["op"] === "string" ? parsed["op"] : undefined;
   const rid = nonEmptyString(parsed["rid"]) ? parsed["rid"] : undefined;
   const model = nonEmptyString(parsed["model"]) ? parsed["model"] : undefined;
+  const sc =
+    parsed["sc"] === "s" ? "s" : parsed["sc"] === "m" ? "m" : undefined;
   if (
     parsed["kind"] === "call" &&
     typeof parsed["in"] === "number" &&
@@ -430,19 +607,23 @@ function parsePersistedLine(line: string): PersistedStehRecord | null {
       ...(op === undefined ? {} : { op }),
       ...(rid === undefined ? {} : { rid }),
       ...(model === undefined ? {} : { model }),
+      ...(sc === undefined ? {} : { sc }),
     };
   }
-  if (
-    parsed["kind"] === "action" &&
-    typeof parsed["n"] === "number" &&
-    Number.isFinite(parsed["n"]) &&
-    parsed["n"] > 0
-  ) {
+  if (parsed["kind"] === "action" && finiteNonNegative(parsed["n"])) {
+    const n = parsed["n"];
+    const d = finiteNonNegative(parsed["d"]) ? parsed["d"] : undefined;
+    const r = finiteNonNegative(parsed["r"]) ? parsed["r"] : undefined;
+    if (n <= 0 && (d === undefined || d <= 0) && (r === undefined || r <= 0)) {
+      return null;
+    }
     return {
       v: 1,
       kind: "action",
       at: parsed["at"],
-      n: parsed["n"],
+      n,
+      ...(d === undefined ? {} : { d }),
+      ...(r === undefined ? {} : { r }),
       ...(sid === undefined ? {} : { sid }),
       ...(op === undefined ? {} : { op }),
     };
@@ -577,6 +758,9 @@ export function createSessionStehStore(
       const payload = isPlainRecord(event.payload) ? event.payload : {};
 
       if (event.kind === "tool:batch_before") {
+        if (event.scope === "subagent") {
+          return;
+        }
         const count = countActionTools(payload["toolNames"]);
         state.pendingBatches.push({
           ...(event.operationId === undefined ? {} : { op: event.operationId }),
@@ -589,6 +773,9 @@ export function createSessionStehStore(
       }
 
       if (event.kind === "tool:batch_after") {
+        if (event.scope === "subagent") {
+          return;
+        }
         const opKey = event.operationId ?? event.eventId;
         const dedupKey =
           opKey === undefined ? undefined : opDedupKey(opKey, coreSessionId);
@@ -612,6 +799,28 @@ export function createSessionStehStore(
             matchedCount = state.pendingBatches[fifoIdx]!.count;
             state.pendingBatches.splice(fifoIdx, 1);
           }
+        }
+        const summary = parseActionSummary(payload["actionSummary"]);
+        if (summary !== undefined) {
+          if (summary.dispatches <= 0 && summary.units <= 0 && summary.rejected <= 0) {
+            return;
+          }
+          if (dedupKey !== undefined) {
+            state.seenActionOps.add(dedupKey);
+          }
+          enqueueRecord(sessionKey, state, {
+            v: 1,
+            kind: "action",
+            at: event.at,
+            n: summary.units,
+            ...(summary.dispatches !== summary.units
+              ? { d: summary.dispatches }
+              : {}),
+            ...(summary.rejected > 0 ? { r: summary.rejected } : {}),
+            ...(coreSessionId === undefined ? {} : { sid: coreSessionId }),
+            ...(opKey === undefined ? {} : { op: opKey }),
+          });
+          return;
         }
         const count = matchedCount ?? countActionTools(payload["toolNames"]);
         if (count <= 0) {
@@ -663,6 +872,7 @@ export function createSessionStehStore(
         const miss = usage?.["cacheMissTokens"];
         const rid = nonEmptyString(event.runId) ? event.runId : undefined;
         const model = modelLabelFrom(payload, value);
+        const sc = event.scope === "subagent" ? ("s" as const) : undefined;
         enqueueRecord(sessionKey, state, {
           v: 1,
           kind: "call",
@@ -675,6 +885,7 @@ export function createSessionStehStore(
           ...(opKey === undefined ? {} : { op: opKey }),
           ...(rid === undefined ? {} : { rid }),
           ...(model === undefined ? {} : { model }),
+          ...(sc === undefined ? {} : { sc }),
         });
       }
     },
@@ -686,6 +897,7 @@ export function createSessionStehStore(
       offlineIntervals,
       model,
       pricingWeights,
+      driverPacing,
     }) {
       if (!SESSION_KEY_RE.test(sessionKey)) {
         return { sealedWindows: [], tailCalls: [], tailActions: [] };
@@ -702,6 +914,7 @@ export function createSessionStehStore(
 
       let recordedModel: string | undefined;
       if (model === undefined) {
+        let subagentFallbackModel: string | undefined;
         for (let i = state.records.length - 1; i >= 0; i--) {
           const record = state.records[i]!;
           if (
@@ -709,16 +922,24 @@ export function createSessionStehStore(
             (coreSessionId === undefined || record.sid === coreSessionId) &&
             record.model !== undefined
           ) {
-            recordedModel = record.model;
-            break;
+            if (record.sc !== "s") {
+              recordedModel = record.model;
+              break;
+            }
+            if (subagentFallbackModel === undefined) {
+              subagentFallbackModel = record.model;
+            }
           }
         }
+        recordedModel ??= subagentFallbackModel;
       }
       const weights = resolveStehPricingWeights(
         model ?? recordedModel,
         pricingWeights
       );
       const pricingKey = weightsKey(weights);
+      const pacing = resolveStehPacing(driverPacing);
+      const pacingKey = pacingCacheKey(pacing);
 
       const excluded = [
         ...(pausedIntervals ?? []),
@@ -733,13 +954,15 @@ export function createSessionStehStore(
         cached.revision === state.revision &&
         cached.coreSessionId === coreSessionId &&
         cached.excludedKey === excludedKey &&
-        cached.weightsKey === pricingKey
+        cached.weightsKey === pricingKey &&
+        cached.pacingKey === pacingKey
       ) {
         return cached.summary;
       }
       const cacheSummary = (summary: SessionStehTelemetryView) => {
         for (const win of summary.sealedWindows) {
           if (win.breakdown !== undefined) Object.freeze(win.breakdown);
+          if (win.rawTokens !== undefined) Object.freeze(win.rawTokens);
           Object.freeze(win);
         }
         Object.freeze(summary.sealedWindows);
@@ -749,12 +972,19 @@ export function createSessionStehStore(
         }
         if (summary.weights !== undefined) Object.freeze(summary.weights);
         if (summary.breakdown !== undefined) Object.freeze(summary.breakdown);
+        if (summary.rawTokens !== undefined) Object.freeze(summary.rawTokens);
+        if (summary.actionQuality !== undefined) Object.freeze(summary.actionQuality);
+        if (summary.subagent !== undefined) {
+          Object.freeze(summary.subagent.rawTokens);
+          Object.freeze(summary.subagent);
+        }
         if (summary.epochBalance !== undefined) Object.freeze(summary.epochBalance);
         state.summaryCache = {
           revision: state.revision,
           coreSessionId,
           excludedKey,
           weightsKey: pricingKey,
+          pacingKey,
           summary: Object.freeze(summary),
         };
         return summary;
@@ -771,6 +1001,7 @@ export function createSessionStehStore(
       }
 
       const segments: PersistedCallRecord[][] = [];
+      const subagentCalls: PersistedCallRecord[] = [];
       const actions: PersistedActionRecord[] = [];
       const metrics = new Map<PersistedCallRecord, StehCallMetrics>();
       const epochs: StehEpoch[] = [];
@@ -792,6 +1023,10 @@ export function createSessionStehStore(
           actions.push(record);
           continue;
         }
+        if (record.sc === "s") {
+          subagentCalls.push(record);
+          continue;
+        }
         const call = record;
         // Both calls survived exclusion. A gap separates them if the last interval
         // we passed started after the previous call.
@@ -806,7 +1041,7 @@ export function createSessionStehStore(
           prev.sid !== call.sid;
         const startsSegment =
           prev === undefined ||
-          call.at - prev.at > STEH_MAX_GAP_MS ||
+          call.at - prev.at > pacing.maxGapMs ||
           crossedExcluded ||
           crossedRestart;
         let previousInSegment: PersistedCallRecord | undefined;
@@ -837,24 +1072,51 @@ export function createSessionStehStore(
         prev = call;
       }
 
+      const buildSubagentSummary = (mainETok: number): StehSubagentUsageView | undefined => {
+        if (subagentCalls.length === 0) return undefined;
+        const totalETok = subagentCalls.reduce(
+          (sum, call) => sum + computeEquivalentTokens(call, weights),
+          0
+        );
+        const combined = mainETok + totalETok;
+        return {
+          calls: subagentCalls.length,
+          totalETok,
+          eTokShare: combined > 0 ? totalETok / combined : 0,
+          rawTokens: sumRawTokens(subagentCalls),
+          latestAt: subagentCalls.at(-1)!.at,
+        };
+      };
+
       const latestSeg = segments.at(-1);
       if (latestSeg === undefined) {
-        return cacheSummary({ sealedWindows: [], tailCalls: [], tailActions: [] });
+        const subagent = buildSubagentSummary(0);
+        return cacheSummary({
+          sealedWindows: [],
+          tailCalls: [],
+          tailActions: [],
+          ...(subagent === undefined ? {} : { weights, subagent }),
+        });
       }
 
       const sealedWindows: StehSealedWindowView[] = [];
+      let quietWindows = 0;
+      let onlineMs = 0;
       let actionIdx = 0;
       let t = 0;
       for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
         const segment = segments[segIdx]!;
+        const startAt = segment[0]!.at;
         const endAt = segment.at(-1)!.at;
+        onlineMs += Math.max(0, endAt - startAt);
         const nextSegStartAt = segments[segIdx + 1]?.[0].at ?? Infinity;
         const sealThrough =
-          segment === latestSeg ? endAt : endAt + STEH_TAIL_SLACK_MS;
+          segment === latestSeg ? endAt : endAt + pacing.tailSlackMs;
         let callIdx = 0;
-        t = segment[0]!.at;
-        while (t + STEH_WINDOW_MS <= sealThrough) {
-          const windowEnd = t + STEH_WINDOW_MS;
+        let pendingQuiet = 0;
+        t = startAt;
+        while (t + pacing.windowMs <= sealThrough) {
+          const windowEnd = t + pacing.windowMs;
           const firstCallIdx = callIdx;
           while (callIdx < segment.length && segment[callIdx]!.at < windowEnd) {
             callIdx++;
@@ -863,9 +1125,11 @@ export function createSessionStehStore(
           if (slice.length === 0) {
             const steps = Math.max(
               1,
-              Math.floor((segment[callIdx]!.at - t) / STEH_WINDOW_MS)
+              Math.floor((segment[callIdx]!.at - t) / pacing.windowMs)
             );
-            t += steps * STEH_WINDOW_MS;
+            quietWindows += steps;
+            pendingQuiet += steps;
+            t += steps * pacing.windowMs;
             continue;
           }
           // Clamping at a restart keeps consecutive action ranges disjoint, even with tail slack.
@@ -879,10 +1143,10 @@ export function createSessionStehStore(
           }
           const spanMs =
             segment === latestSeg
-              ? STEH_WINDOW_MS
+              ? pacing.windowMs
               : Math.min(
-                  STEH_WINDOW_MS,
-                  Math.max(STEH_WINDOW_MS - STEH_TAIL_SLACK_MS, endAt - t)
+                  pacing.windowMs,
+                  Math.max(pacing.windowMs - pacing.tailSlackMs, endAt - t)
                 );
           const hourScale = 3_600_000 / spanMs;
           const windowMetrics = slice.map((item) => metrics.get(item)!);
@@ -903,7 +1167,10 @@ export function createSessionStehStore(
             ...(hasRunIds ? { runsPerHour: runStarts * hourScale } : {}),
             ...(actionCount > 0 ? { eTokPerAction: eTokSum / actionCount } : {}),
             breakdown: meanBreakdown(windowMetrics),
+            rawTokens: sumRawTokens(slice),
+            ...(pendingQuiet > 0 ? { quietBefore: pendingQuiet } : {}),
           });
+          pendingQuiet = 0;
           t = windowEnd;
         }
       }
@@ -913,7 +1180,7 @@ export function createSessionStehStore(
       const tailWindowStartAt = t;
       const tailCallsCutoff = Math.min(
         tailWindowStartAt,
-        latestSegEndAt - STEH_WINDOW_MS
+        latestSegEndAt - pacing.windowMs
       );
       let tailCallIdx = latestSeg.length;
       while (tailCallIdx > 0 && latestSeg[tailCallIdx - 1]!.at >= tailCallsCutoff) {
@@ -939,22 +1206,35 @@ export function createSessionStehStore(
         .map((a) => ({
           at: a.at,
           count: a.n,
+          ...(a.d === undefined ? {} : { dispatches: a.d }),
+          ...(a.r === undefined ? {} : { rejected: a.r }),
           ...(a.op === undefined ? {} : { operationId: a.op }),
         }));
 
-      const allMetrics = segments.flatMap((segment) =>
-        segment.map((call) => metrics.get(call)!)
-      );
+      const allMainCalls = segments.flat();
+      const allMetrics = allMainCalls.map((call) => metrics.get(call)!);
+      const mainTotalETok = allMetrics.reduce((sum, item) => sum + item.eTok, 0);
+      const rawTokens = sumRawTokens(allMainCalls);
+      const actionQuality = summarizeActionQuality(actions);
+      const subagent = buildSubagentSummary(mainTotalETok);
       const epochBalance = computeEpochBalance(epochs, metrics, weights);
       return cacheSummary({
         firstAtMs: segments[0]![0]!.at,
         latestSegmentStartAt,
         tailWindowStartAt,
+        windowMs: pacing.windowMs,
+        tailSlackMs: pacing.tailSlackMs,
+        maxGapMs: pacing.maxGapMs,
+        ...(quietWindows > 0 ? { quietWindows } : {}),
+        onlineMs,
         sealedWindows,
         tailCalls,
         tailActions,
         weights,
         breakdown: meanBreakdown(allMetrics),
+        rawTokens,
+        ...(actionQuality === undefined ? {} : { actionQuality }),
+        ...(subagent === undefined ? {} : { subagent }),
         ...(epochBalance === undefined ? {} : { epochBalance }),
       });
     },

@@ -596,4 +596,63 @@ describe("session live model", () => {
     });
     expect(model.malformedEvents).toBe(2);
   });
+
+  it("captures execution scope on model calls and actionSummary on tool batches", () => {
+    const model = reduce([
+      frame(1, "model.call", {
+        phase: "before",
+        model: "deepseek-flash",
+        operationId: "mc-sub",
+        scope: "subagent",
+        ttftMs: null,
+      }),
+      frame(2, "model.call", {
+        phase: "after",
+        model: "deepseek-flash",
+        operationId: "mc-sub",
+        scope: "subagent",
+        outcome: {
+          outcome: "success",
+          value: { usage: { inputTokens: 1_200, outputTokens: 80 } },
+        },
+        ttftMs: null,
+      }),
+      frame(3, "tool.batch", {
+        phase: "before",
+        operationId: "tb-seq",
+        scope: "main",
+        callCount: 1,
+        toolNames: ["skill__sequence"],
+      }),
+      frame(4, "tool.batch", {
+        phase: "after",
+        operationId: "tb-seq",
+        scope: "main",
+        durationMs: 18,
+        statusCounts: { running: 1 },
+        actionSummary: { dispatches: 1, units: 6, rejected: 0 },
+      }),
+      frame(5, "tool.batch", {
+        phase: "after",
+        operationId: "tb-bad-summary",
+        scope: "invalid",
+        actionSummary: { dispatches: -1, units: 1, rejected: 0 },
+      }),
+    ]);
+
+    expect(model.modelCalls[0]).toMatchObject({
+      operationId: "mc-sub",
+      scope: "subagent",
+      paired: true,
+      inputTokens: 1_200,
+    });
+    expect(model.toolBatches[0]).toMatchObject({
+      operationId: "tb-seq",
+      scope: "main",
+      paired: true,
+      actionSummary: { dispatches: 1, units: 6, rejected: 0 },
+    });
+    expect(model.toolBatches[1]?.scope).toBeUndefined();
+    expect(model.toolBatches[1]?.actionSummary).toBeUndefined();
+  });
 });

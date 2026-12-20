@@ -154,7 +154,7 @@ export const LLM_PRICING_PRESETS: readonly LlmPricingPreset[] = [
 ];
 
 const PRICING_STORAGE_KEY = "ludens.console.llmPricing.v1";
-const STEH_WINDOWS_PER_HOUR = 30; // 120s sealed window => 30 windows/hour
+const DEFAULT_STEH_WINDOW_MS = 120_000;
 
 export function defaultPricingForModel(modelHint?: string): LlmPricingConfig {
   const normalized = (modelHint ?? "").toLowerCase();
@@ -244,6 +244,11 @@ interface ExtendedStehWindow {
     readonly missTail?: number;
     readonly out?: number;
   };
+  readonly rawTokens?: {
+    readonly cacheHit: number;
+    readonly cacheMiss: number;
+    readonly output: number;
+  };
 }
 
 interface ExtendedStehTailCall {
@@ -311,15 +316,21 @@ export function extractSessionTokenTotals(
 ): SessionTokenTotals {
   const steh = (persistedSteh ?? undefined) as ExtendedStehTelemetry | undefined;
   const hitWeight =
-    typeof steh?.weights?.hit === "number" && steh.weights.hit > 0
+    typeof steh?.weights?.hit === "number" &&
+    Number.isFinite(steh.weights.hit) &&
+    steh.weights.hit >= 0
       ? steh.weights.hit
       : 0.1;
   const missWeight =
-    typeof steh?.weights?.miss === "number" && steh.weights.miss > 0
+    typeof steh?.weights?.miss === "number" &&
+    Number.isFinite(steh.weights.miss) &&
+    steh.weights.miss > 0
       ? steh.weights.miss
       : 1.0;
   const outWeight =
-    typeof steh?.weights?.out === "number" && steh.weights.out > 0
+    typeof steh?.weights?.out === "number" &&
+    Number.isFinite(steh.weights.out) &&
+    steh.weights.out >= 0
       ? steh.weights.out
       : 1.5;
 
@@ -338,28 +349,59 @@ export function extractSessionTokenTotals(
   const windowCount = steh?.sealedWindows.length ?? 0;
 
   if (steh !== undefined) {
+    const windowMs =
+      typeof steh.windowMs === "number" &&
+      Number.isFinite(steh.windowMs) &&
+      steh.windowMs > 0
+        ? steh.windowMs
+        : DEFAULT_STEH_WINDOW_MS;
+    const windowsPerHour = 3_600_000 / windowMs;
     for (const win of steh.sealedWindows) {
-      const winETok = (win.eTokPerHour || 0) / STEH_WINDOWS_PER_HOUR;
+      const winETok = (win.eTokPerHour || 0) / windowsPerHour;
       totalETok += winETok;
       const winCalls =
         typeof win.callsPerHour === "number" && Number.isFinite(win.callsPerHour)
-          ? win.callsPerHour / STEH_WINDOWS_PER_HOUR
+          ? win.callsPerHour / windowsPerHour
           : win.eTokPerCall > 0
             ? winETok / win.eTokPerCall
             : 0;
       callCount += winCalls;
 
-      const b = win.breakdown;
-      if (b !== undefined && winCalls > 0) {
+      if (win.rawTokens !== undefined) {
         hasPersistedBreakdown = true;
         hasAnyCacheInfo = true;
-        const hitETokPerCall = (b.hitBase ?? 0) + (b.hitGrowth ?? 0);
-        const missETokPerCall = (b.missBreak ?? 0) + (b.missDelta ?? 0) + (b.missTail ?? 0);
-        const outETokPerCall = b.out ?? 0;
-        cacheHitTokens += (hitETokPerCall / hitWeight) * winCalls;
-        cacheMissTokens += (missETokPerCall / missWeight) * winCalls;
-        outputTokens += (outETokPerCall / outWeight) * winCalls;
+        cacheHitTokens += win.rawTokens.cacheHit;
+        cacheMissTokens += win.rawTokens.cacheMiss;
+        outputTokens += win.rawTokens.output;
+      } else {
+        const b = win.breakdown;
+        if (b !== undefined && winCalls > 0) {
+          hasPersistedBreakdown = true;
+          hasAnyCacheInfo = true;
+          const hitETokPerCall = (b.hitBase ?? 0) + (b.hitGrowth ?? 0);
+          const missETokPerCall =
+            (b.missBreak ?? 0) + (b.missDelta ?? 0) + (b.missTail ?? 0);
+          const outETokPerCall = b.out ?? 0;
+          if (hitWeight > 0) {
+            cacheHitTokens += (hitETokPerCall / hitWeight) * winCalls;
+          }
+          if (missWeight > 0) {
+            cacheMissTokens += (missETokPerCall / missWeight) * winCalls;
+          }
+          if (outWeight > 0) {
+            outputTokens += (outETokPerCall / outWeight) * winCalls;
+          }
+        }
       }
+    }
+    if (steh.subagent !== undefined) {
+      hasPersistedBreakdown = true;
+      hasAnyCacheInfo = true;
+      callCount += steh.subagent.calls;
+      totalETok += steh.subagent.totalETok;
+      cacheHitTokens += steh.subagent.rawTokens.cacheHit;
+      cacheMissTokens += steh.subagent.rawTokens.cacheMiss;
+      outputTokens += steh.subagent.rawTokens.output;
     }
   }
 
@@ -399,10 +441,12 @@ export function extractSessionTokenTotals(
     }
   }
 
-  // Merge deduplicated live SSE calls that happened after persisted snapshot.
+  // Merge deduplicated live SSE calls that happened after persisted snapshot
+  // (including persisted subagent calls via `subagent.latestAt`).
   const latestPersistedAt = Math.max(
     steh?.sealedWindows[steh.sealedWindows.length - 1]?.endAt ?? 0,
-    steh?.tailCalls[steh.tailCalls.length - 1]?.at ?? 0
+    steh?.tailCalls[steh.tailCalls.length - 1]?.at ?? 0,
+    steh?.subagent?.latestAt ?? 0
   );
 
   for (const call of liveModelCalls) {

@@ -22,6 +22,7 @@ import type {
   HookEventName,
   HookManager,
   HookPayloadMap,
+  ToolBatchActionSummary,
 } from "@ludensagent/core/hooks/types.ts";
 import type {
   MetricsCollector,
@@ -580,6 +581,42 @@ function executionCounts(results: readonly ToolResult[]): ExecutionCounts {
   return { rejected, executed, reasons };
 }
 
+const ACTION_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "skill__execute",
+  "skill__sequence",
+  "skill__queue_next",
+]);
+
+function summarizeActionBatch(
+  calls: readonly ToolCall[],
+  results: readonly ToolResult[]
+): ToolBatchActionSummary | undefined {
+  const resultByCallId = new Map(
+    results.map((result) => [result.callId, result])
+  );
+  let dispatches = 0;
+  let units = 0;
+  let rejected = 0;
+  for (const call of calls) {
+    if (!ACTION_TOOL_NAMES.has(call.name)) {
+      continue;
+    }
+    dispatches += 1;
+    const result = resultByCallId.get(call.id);
+    if (result?.status === "completed" || result?.status === "running") {
+      if (call.name === "skill__sequence") {
+        const steps = call.arguments["steps"];
+        units += Array.isArray(steps) && steps.length > 0 ? steps.length : 1;
+      } else {
+        units += 1;
+      }
+    } else if (result?.status === "failed") {
+      rejected += 1;
+    }
+  }
+  return dispatches > 0 ? { dispatches, units, rejected } : undefined;
+}
+
 function toolNames(calls: readonly ToolCall[]): string[] {
   return [...new Set(calls.map((call) => call.name))]
     .sort()
@@ -629,10 +666,12 @@ export function wrapToolDispatcher(
         const durationMs = Math.max(0, safeNow(telemetry) - startedAt);
         const counts = statusCounts(results);
         const execution = executionCounts(results);
+        const actionSummary = summarizeActionBatch(calls, results);
         emitHook(telemetry, "tool:batch_after", target, {
           callCount: calls.length,
           durationMs,
           statusCounts: counts,
+          ...(actionSummary === undefined ? {} : { actionSummary }),
         });
         recordFact(telemetry, target, {
           kind: "tool_batch",

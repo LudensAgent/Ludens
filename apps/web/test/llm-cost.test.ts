@@ -224,6 +224,66 @@ describe("llm-cost helpers", () => {
     expect(etokCost.savedByCache).toBe(0);
   });
 
+  it("uses v2.1 paced windowMs, direct rawTokens (even when hitWeight=0), and folds subagent totals", () => {
+    const steh = {
+      windowMs: 300_000, // 5-minute windows => 12 windows/hour
+      sealedWindows: [
+        {
+          endAt: 300_000,
+          actionsPerHour: 48,
+          callsPerHour: 24, // 2 calls in 5m window
+          eTokPerHour: 120_000, // 10,000 ETok in 5m window
+          eTokPerCall: 5_000,
+          rawTokens: { cacheHit: 40_000, cacheMiss: 4_000, output: 1_500 },
+        },
+      ],
+      tailCalls: [],
+      tailActions: [],
+      weights: { hit: 0, miss: 1, out: 4, model: "local-free-cache" },
+      subagent: {
+        calls: 1,
+        totalETok: 3_000,
+        eTokShare: 0.23,
+        rawTokens: { cacheHit: 2_000, cacheMiss: 1_000, output: 500 },
+        latestAt: 350_000,
+      },
+    };
+    const liveCalls: LiveModelCall[] = [
+      // Already folded into persisted steh.subagent (at <= subagent.latestAt): must NOT double-count!
+      {
+        id: 10,
+        at: 350_000,
+        paired: true,
+        scope: "subagent",
+        operationId: "sub-persisted",
+        inputTokens: 3_000,
+        cacheReadTokens: 2_000,
+        cacheMissTokens: 1_000,
+        outputTokens: 500,
+      },
+      // Newer live subagent call strictly after subagent.latestAt: must merge once.
+      {
+        id: 11,
+        at: 360_000,
+        paired: true,
+        scope: "subagent",
+        operationId: "sub-newer",
+        inputTokens: 1_000,
+        cacheReadTokens: 0,
+        cacheMissTokens: 1_000,
+        outputTokens: 100,
+      },
+    ];
+    const totals = extractSessionTokenTotals(steh as never, liveCalls);
+    expect(totals.source).toBe("persisted_exact");
+    expect(totals.callCount).toBe(4); // 2 main + 1 persisted subagent + 1 newer live subagent
+    expect(totals.cacheHitTokens).toBe(42_000);
+    expect(totals.cacheMissTokens).toBe(6_000);
+    expect(totals.outputTokens).toBe(2_100);
+    expect(totals.totalETok).toBe(14_400); // 10,000 + 3,000 + (0*0 + 1*1000 + 4*100)
+    expect(totals.hitRate).toBeCloseTo(42_000 / 48_000, 6);
+  });
+
   it("formats currencies and compact token counts cleanly", () => {
     expect(formatCurrency(0, "CNY")).toBe("¥0.00");
     expect(formatCurrency(-5, "CNY")).toBe("¥0.00");

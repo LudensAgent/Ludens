@@ -59,6 +59,7 @@ export interface LiveModelCall {
   readonly runId?: string;
   readonly turnId?: string;
   readonly operationId?: string;
+  readonly scope?: "main" | "subagent";
   readonly messageCount?: number;
   readonly toolCount?: number;
   readonly durationMs?: number;
@@ -103,10 +104,16 @@ export interface LiveToolBatch {
   readonly runId?: string;
   readonly turnId?: string;
   readonly operationId?: string;
+  readonly scope?: "main" | "subagent";
   readonly callCount?: number;
   readonly toolNames: readonly string[];
   readonly durationMs?: number;
   readonly statusCounts?: Readonly<Record<string, number>>;
+  readonly actionSummary?: {
+    readonly dispatches: number;
+    readonly units: number;
+    readonly rejected: number;
+  };
   readonly paired: boolean;
 }
 
@@ -337,6 +344,9 @@ function applyModelCall(model: SessionLiveModel, event: StreamEvent, data: unkno
   const runId = str(entry["runId"]);
   const turnId = str(entry["turnId"]);
   const operationId = str(entry["operationId"]);
+  const rawScope = str(entry["scope"]);
+  const scope =
+    rawScope === "main" || rawScope === "subagent" ? rawScope : undefined;
   const occurredAt = num(entry["occurredAt"]);
   const call: LiveModelCall = {
     id: event.id,
@@ -346,6 +356,7 @@ function applyModelCall(model: SessionLiveModel, event: StreamEvent, data: unkno
     ...(runId === undefined ? {} : { runId }),
     ...(turnId === undefined ? {} : { turnId }),
     ...(operationId === undefined ? {} : { operationId }),
+    ...(scope === undefined ? {} : { scope }),
     ...(num(entry["messageCount"]) === undefined
       ? {}
       : { messageCount: num(entry["messageCount"]) }),
@@ -436,6 +447,7 @@ function applyModelCall(model: SessionLiveModel, event: StreamEvent, data: unkno
     ...(call.operationId === undefined
       ? {}
       : { operationId: call.operationId }),
+    ...(call.scope === undefined ? {} : { scope: call.scope }),
     ...(call.durationMs === undefined ? {} : { durationMs: call.durationMs }),
     ...(call.finishReason === undefined ? {} : { finishReason: call.finishReason }),
     ...(call.inputTokens === undefined ? {} : { inputTokens: call.inputTokens }),
@@ -677,6 +689,9 @@ export function applySessionEvent(
       const runId = str(entry["runId"]);
       const turnId = str(entry["turnId"]);
       const operationId = str(entry["operationId"]);
+      const rawScope = str(entry["scope"]);
+      const scope =
+        rawScope === "main" || rawScope === "subagent" ? rawScope : undefined;
       const occurredAt = num(entry["occurredAt"]);
       const callCount = num(entry["callCount"]);
       const durationMs = num(entry["durationMs"]);
@@ -694,6 +709,26 @@ export function applySessionEvent(
                   : []
               )
             );
+      const rawActionSummary = record(entry["actionSummary"]);
+      const actionDispatches =
+        rawActionSummary === null ? undefined : num(rawActionSummary["dispatches"]);
+      const actionUnits =
+        rawActionSummary === null ? undefined : num(rawActionSummary["units"]);
+      const actionRejected =
+        rawActionSummary === null ? undefined : num(rawActionSummary["rejected"]);
+      const actionSummary =
+        actionDispatches !== undefined &&
+        actionUnits !== undefined &&
+        actionRejected !== undefined &&
+        actionDispatches >= 0 &&
+        actionUnits >= 0 &&
+        actionRejected >= 0
+          ? {
+              dispatches: Math.trunc(actionDispatches),
+              units: Math.trunc(actionUnits),
+              rejected: Math.trunc(actionRejected),
+            }
+          : undefined;
       const batch: LiveToolBatch = {
         id: event.id,
         at: occurredAt ?? event.at,
@@ -702,12 +737,14 @@ export function applySessionEvent(
         ...(runId === undefined ? {} : { runId }),
         ...(turnId === undefined ? {} : { turnId }),
         ...(operationId === undefined ? {} : { operationId }),
+        ...(scope === undefined ? {} : { scope }),
         ...(callCount === undefined ? {} : { callCount }),
         toolNames,
         ...(durationMs === undefined ? {} : { durationMs }),
         ...(statusCounts === undefined || Object.keys(statusCounts).length === 0
           ? {}
           : { statusCounts }),
+        ...(actionSummary === undefined ? {} : { actionSummary }),
         paired: phase === "after",
       };
       if (phase === "before") {
@@ -745,10 +782,12 @@ export function applySessionEvent(
         ...(batch.runId === undefined ? {} : { runId: batch.runId }),
         ...(batch.turnId === undefined ? {} : { turnId: batch.turnId }),
         ...(batch.operationId === undefined ? {} : { operationId: batch.operationId }),
+        ...(batch.scope === undefined ? {} : { scope: batch.scope }),
         ...(batch.callCount === undefined ? {} : { callCount: batch.callCount }),
         ...(batch.toolNames.length === 0 ? {} : { toolNames: batch.toolNames }),
         ...(batch.durationMs === undefined ? {} : { durationMs: batch.durationMs }),
         ...(batch.statusCounts === undefined ? {} : { statusCounts: batch.statusCounts }),
+        ...(batch.actionSummary === undefined ? {} : { actionSummary: batch.actionSummary }),
         paired: true,
       };
       return { ...model, toolBatches: next };

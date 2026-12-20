@@ -1774,15 +1774,15 @@ describe("overview", () => {
 
     await render(<SessionPage sessionKey="alpha" />, services);
     expect(container.textContent).toContain("平均 / 瞬时 STEH");
-    expect(container.textContent).toContain("0.71 M/h");
+    expect(container.textContent).toContain("0.72 M/h");
     expect(container.textContent).toContain("创建至今 12 活跃窗 (正式)");
 
     await render(<SessionPage sessionKey="alpha" tab="llm" />, services);
     expect(container.textContent).toContain("创建至今平均 STEH");
-    expect(container.textContent).toContain("0.71 M/h");
+    expect(container.textContent).toContain("0.72 M/h");
 
     await render(<OverviewPage />, services);
-    expect(container.textContent).toContain("平均 0.71 M/h");
+    expect(container.textContent).toContain("平均 0.72 M/h");
   });
 
   it("renders STEA and CBI diagnostics from v2.0 telemetry in the LLM panel and Overview", async () => {
@@ -1836,7 +1836,7 @@ describe("overview", () => {
 
     await render(<SessionPage sessionKey="alpha" tab="llm" />, services);
     expect(container.textContent).toContain("STEA (单动作)");
-    expect(container.textContent).toContain("5.90 k/act");
+    expect(container.textContent).toContain("6.00 k/act");
     expect(container.textContent).toContain("缓存平衡 CBI");
     expect(container.textContent).toContain("1.25 (平衡)");
 
@@ -1849,7 +1849,7 @@ describe("overview", () => {
       stehTab!.click();
     });
     await flush();
-    expect(container.textContent).toContain("STEA 5.90 k/act");
+    expect(container.textContent).toContain("STEA 6.00 k/act");
     expect(container.textContent).toContain("Calls/h 140");
     expect(container.textContent).toContain("AvgRL 9.3");
     expect(container.textContent).toContain("CBI 1.25");

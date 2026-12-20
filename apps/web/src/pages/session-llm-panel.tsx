@@ -16,6 +16,7 @@ import {
   statusTone,
   stehSummary,
   tokenSummary,
+  type StehDriverPacingInput,
 } from "@ludensagent/web/pages/session-selectors";
 import type { SessionLiveModel } from "@ludensagent/web/stream/session-model";
 import { Badge, CopyButton, EmptyState, ErrorNote, JsonBlock } from "@ludensagent/web/ui";
@@ -389,6 +390,7 @@ export function SessionLlmPanel({
   executions,
   state,
   persistedSteh,
+  driverPacing,
 }: {
   readonly live: SessionLiveModel;
   readonly sessionKey: string;
@@ -397,6 +399,7 @@ export function SessionLlmPanel({
   readonly executions?: readonly { readonly startedAt?: number }[];
   readonly state?: SessionStateView;
   readonly persistedSteh?: SessionStehTelemetryView;
+  readonly driverPacing?: StehDriverPacingInput | null;
 }) {
   const locale = useLocale();
   const { api } = useConsole();
@@ -461,6 +464,7 @@ export function SessionLlmPanel({
         pausedIntervals: state?.pausedIntervals,
         offlineIntervals: state?.offlineIntervals,
         persistedSteh,
+        driverPacing,
       }),
     [
       live.modelCalls,
@@ -470,6 +474,7 @@ export function SessionLlmPanel({
       state?.pausedIntervals,
       state?.offlineIntervals,
       persistedSteh,
+      driverPacing,
     ]
   );
   const activeSummary = filtered.find((item) => item.callId === activeCallId);
@@ -585,16 +590,50 @@ export function SessionLlmPanel({
                 {tr(
                   `${steh.activeWindows} 活跃窗`,
                   `${steh.activeWindows} active ${steh.activeWindows === 1 ? "window" : "windows"}`
-                )}
+                )}{" "}
+                ({Math.round(steh.windowMs / 60_000)}m)
               </Badge>
             )}
           </div>
-          {steh.eTokPerCallIqm !== undefined && steh.eTokPerCallIqm > 0 && (
+          {(steh.eTokPerCallIqm !== undefined && steh.eTokPerCallIqm > 0 ||
+            steh.nonActionMegaETokPerHour !== undefined ||
+            steh.subagent !== undefined) && (
             <span className="mono muted" style={{ fontSize: 12 }}>
-              {tr(
-                `单步 IQM ${steh.eTokPerCallIqm.toLocaleString("zh-CN")} ETok`,
-                `Per-call IQM ${steh.eTokPerCallIqm.toLocaleString("en")} ETok`
-              )}
+              {[
+                ...(steh.eTokPerCallIqm !== undefined && steh.eTokPerCallIqm > 0
+                  ? [
+                      tr(
+                        `单步 IQM ${steh.eTokPerCallIqm.toLocaleString("zh-CN")} ETok`,
+                        `Per-call IQM ${steh.eTokPerCallIqm.toLocaleString("en")} ETok`
+                      ),
+                    ]
+                  : []),
+                ...(steh.nonActionMegaETokPerHour !== undefined
+                  ? [
+                      tr(
+                        `无动作 ${steh.nonActionMegaETokPerHour.toFixed(2)} M/h (${steh.nonActionWindows}窗)`,
+                        `Non-action ${steh.nonActionMegaETokPerHour.toFixed(2)} M/h (${steh.nonActionWindows}w)`
+                      ),
+                    ]
+                  : []),
+                ...(steh.actionQuality?.stepsPerDispatch !== undefined &&
+                steh.actionQuality.stepsPerDispatch > 1
+                  ? [
+                      tr(
+                        `批步 ${steh.actionQuality.stepsPerDispatch.toFixed(1)}`,
+                        `Steps/disp ${steh.actionQuality.stepsPerDispatch.toFixed(1)}`
+                      ),
+                    ]
+                  : []),
+                ...(steh.subagent !== undefined && steh.subagent.eTokShare > 0
+                  ? [
+                      tr(
+                        `子代理 ${(steh.subagent.eTokShare * 100).toFixed(1)}%`,
+                        `Subagent ${(steh.subagent.eTokShare * 100).toFixed(1)}%`
+                      ),
+                    ]
+                  : []),
+              ].join(" · ")}
             </span>
           )}
         </div>

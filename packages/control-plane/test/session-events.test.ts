@@ -279,4 +279,47 @@ describe("session event projection", () => {
     projector.close();
     assert.deepEqual(unsubscribed, ["first", "second", "first"]);
   });
+
+  it("forwards execution scope and tool batch actionSummary into SSE projections", () => {
+    const hub = createEventHub();
+    let listener: ((event: SessionObserverEvent) => void) | undefined;
+    const projector = createSessionEventProjector({ hub });
+    projector.observe("s-scope", {
+      subscribe(next) {
+        listener = next;
+        return () => undefined;
+      },
+      history: () => [],
+    });
+
+    listener?.({
+      kind: "model:after",
+      at: 100,
+      scope: "subagent",
+      operationId: "mc-sub",
+      payload: { model: "deepseek-flash" },
+    });
+    listener?.({
+      kind: "tool:batch_after",
+      at: 200,
+      scope: "main",
+      operationId: "tb-seq",
+      payload: {
+        callCount: 1,
+        durationMs: 12,
+        statusCounts: { running: 1 },
+        actionSummary: { dispatches: 1, units: 5, rejected: 0 },
+      },
+    });
+
+    const events = hub.history({ sessionKey: "s-scope" });
+    assert.equal(events.length, 2);
+    assert.equal((events[0]!.data as Record<string, unknown>)["scope"], "subagent");
+    assert.deepEqual(
+      (events[1]!.data as Record<string, unknown>)["actionSummary"],
+      { dispatches: 1, units: 5, rejected: 0 }
+    );
+    assert.equal((events[1]!.data as Record<string, unknown>)["scope"], "main");
+    projector.close();
+  });
 });

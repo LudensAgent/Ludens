@@ -36,7 +36,11 @@ import {
   type LlmPricingConfig,
   type TokenUsageRangeKey,
 } from "@ludensagent/web/pages/llm-cost";
-import { compactRunId, stehSummary } from "@ludensagent/web/pages/session-selectors";
+import {
+  compactRunId,
+  stehSummary,
+  type StehDriverPacingInput,
+} from "@ludensagent/web/pages/session-selectors";
 import type { SessionLiveModel } from "@ludensagent/web/stream/session-model";
 import { Badge, EmptyState } from "@ludensagent/web/ui";
 import styles from "./sessions.module.css";
@@ -48,6 +52,7 @@ export function SessionUsagePanel({
   live,
   state,
   persistedSteh,
+  driverPacing,
   modelHint,
   developerMode = false,
   onRefresh,
@@ -56,6 +61,7 @@ export function SessionUsagePanel({
   readonly live: SessionLiveModel;
   readonly state?: SessionStateView;
   readonly persistedSteh?: SessionStehTelemetryView;
+  readonly driverPacing?: StehDriverPacingInput | null;
   readonly modelHint?: string;
   readonly developerMode?: boolean;
   readonly onRefresh?: () => void;
@@ -117,8 +123,16 @@ export function SessionUsagePanel({
         pausedIntervals: state?.pausedIntervals,
         offlineIntervals: state?.offlineIntervals,
         persistedSteh,
+        driverPacing,
       }),
-    [live.modelCalls, live.toolBatches, state?.pausedIntervals, state?.offlineIntervals, persistedSteh]
+    [
+      live.modelCalls,
+      live.toolBatches,
+      state?.pausedIntervals,
+      state?.offlineIntervals,
+      persistedSteh,
+      driverPacing,
+    ]
   );
 
   const [pricing, setPricing] = useState<LlmPricingConfig>(() =>
