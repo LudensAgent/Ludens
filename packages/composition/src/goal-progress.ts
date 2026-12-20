@@ -347,6 +347,11 @@ export interface GoalProgressTrackerOptions {
     reason: MacroRetrospectiveReason
   ) => boolean;
   /**
+   * Optional read-only predicate reporting whether `RetrospectiveCoordinator`
+   * currently holds any enabled pending adapter retrospective proposal.
+   */
+  readonly hasPendingExternalMacroRetrospective?: () => boolean;
+  /**
    * Optional checkpoint hook invoked whenever a stage-count or online-duration
    * checkpoint passes commitment shielding, allowing adapter-defined domain
    * retrospective evaluators to inspect the read-only approach ledger fact.
@@ -2554,6 +2559,10 @@ export function createGoalProgressTracker(
       });
     }
   };
+  const hasPendingMacroRetrospective = (): boolean =>
+    (approach?.pendingMacroRetrospectiveReasons.length ?? 0) > 0 ||
+    options.hasPendingExternalMacroRetrospective?.() === true;
+
   const peekMacroRetrospective: GoalProgressTracker["peekMacroRetrospective"] = (now, offline, paused) => {
     if (!approach?.pendingMacroRetrospectiveReasons.length) return undefined;
     return { triggerReasons: [...approach.pendingMacroRetrospectiveReasons], approachLedger: readApproachLedger(now, offline, paused)! };
@@ -3407,7 +3416,10 @@ export function createGoalProgressTracker(
     peekMacroRetrospective,
     noteAffectMilestoneStalled() {
       if (!approach) return false;
-      if (observedRuns > affectCoveredThroughRun || approach.pendingMacroRetrospectiveReasons.length) {
+      if (options.isMacroRetrospectiveReasonEnabled?.("milestone_stalled") === false) {
+        return false;
+      }
+      if (observedRuns > affectCoveredThroughRun || hasPendingMacroRetrospective()) {
         addReviewReason(approach, "milestone_stalled");
       }
       return true;
@@ -3693,7 +3705,7 @@ export function createGoalProgressTracker(
         if (verifiedCount === 0 && rememberedCount === 0) return undefined;
         const strategicBoundary = activeWorkspace === undefined || activeWorkspace.lifecycle !== "open" ||
           activeWorkspace.horizon === "project";
-        if (!strategicBoundary && !approach?.pendingMacroRetrospectiveReasons.length) return undefined;
+        if (!strategicBoundary && !hasPendingMacroRetrospective()) return undefined;
         const base = `Storage distribution fact: ${verifiedCount} verified container(s), ` +
           `${rememberedCount} unverified remembered container(s)`;
         const declared = [...new Set([

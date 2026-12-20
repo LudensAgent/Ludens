@@ -123,6 +123,8 @@ function observableModule(
     readonly resourceMetrics?: import("@ludensagent/core/context-state").ResourceMetricCatalog;
     readonly moduleOverrides?: Partial<GameAdapterModule>;
     readonly bindRetrospectiveHook?: GameAdapterHost["bindRetrospectiveHook"];
+    readonly spatialFacts?: GameAdapterHost["spatialFacts"];
+    readonly omitInitialDimension?: boolean;
   } = {}
 ): GameAdapterModule {
   return {
@@ -142,19 +144,35 @@ function observableModule(
           ) {
             return options.bindRetrospectiveHook;
           }
+          if (
+            property === "spatialFacts" &&
+            options.spatialFacts !== undefined
+          ) {
+            return options.spatialFacts;
+          }
           if (property === "eventSource" && options.eventSource) return options.eventSource;
           if (property === "eventSource" && options.stripEventSource === true) {
             return undefined;
           }
           if (
             property === "readEnvironmentIdentity" &&
-            (options.corruptEnvironmentFacts === true || options.resourceMetrics !== undefined)
+            (options.corruptEnvironmentFacts === true ||
+              options.resourceMetrics !== undefined ||
+              options.omitInitialDimension === true)
           ) {
-            return async () => ({
-              ...(await target.readEnvironmentIdentity()),
-              ...(options.corruptEnvironmentFacts === true ? { gameId: "other-game" } : {}),
-              ...(options.resourceMetrics === undefined ? {} : { resourceMetrics: options.resourceMetrics }),
-            });
+            return async () => {
+              const base = await target.readEnvironmentIdentity();
+              const next = {
+                ...base,
+                ...(options.corruptEnvironmentFacts === true ? { gameId: "other-game" } : {}),
+                ...(options.resourceMetrics === undefined ? {} : { resourceMetrics: options.resourceMetrics }),
+              };
+              if (options.omitInitialDimension === true) {
+                const { dimension: _dropped, ...withoutDimension } = next;
+                return withoutDimension;
+              }
+              return next;
+            };
           }
           if (property === "openLease") {
             return (binding: Parameters<GameAdapterHost["openLease"]>[0]) => {
@@ -256,6 +274,8 @@ async function fixture(
     readonly resourceMetrics?: import("@ludensagent/core/context-state").ResourceMetricCatalog;
     readonly moduleOverrides?: Partial<GameAdapterModule>;
     readonly bindRetrospectiveHook?: GameAdapterHost["bindRetrospectiveHook"];
+    readonly spatialFacts?: GameAdapterHost["spatialFacts"];
+    readonly omitInitialDimension?: boolean;
   } = {}
 ): Promise<Fixture> {
   const dir = await mkdtemp(join(tmpdir(), "ludens-service-"));
@@ -316,6 +336,12 @@ async function fixture(
       ...(options.bindRetrospectiveHook === undefined
         ? {}
         : { bindRetrospectiveHook: options.bindRetrospectiveHook }),
+      ...(options.spatialFacts === undefined
+        ? {}
+        : { spatialFacts: options.spatialFacts }),
+      ...(options.omitInitialDimension === undefined
+        ? {}
+        : { omitInitialDimension: options.omitInitialDimension }),
     }),
   ]);
   const stateStore = createPackageStateStore({
@@ -11028,5 +11054,193 @@ describe("Unified non-urgent completion escalation", () => {
         error instanceof SessionServiceError &&
         error.code === "invalid_configuration"
     );
+  });
+
+  it("passes spatialEnabled=true to evaluateRetrospectiveCheckpoint for lazy-binding spatial hosts with initially unknown dimension, and preserves affect stage_review when builtin.milestone_stalled is disabled", async (t) => {
+    const stubSpatialFacts: NonNullable<GameAdapterHost["spatialFacts"]> = {
+      describe: async () => ({ status: "unavailable", reason: "stub" } as never),
+      readWindow: async () => ({ status: "unavailable", reason: "stub" } as never),
+      validateRefs: async () => ({ status: "unavailable", reason: "stub" } as never),
+    };
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly withLazySpatial: boolean;
+      readonly expectedSpatialEnabled: boolean;
+    }> = [
+      {
+        label: "lazy-binding spatial host (dimension omitted before connect, spatialFacts + spatialFor present)",
+        withLazySpatial: true,
+        expectedSpatialEnabled: true,
+      },
+      {
+        label: "non-spatial host (no spatialFacts, no spatialFor)",
+        withLazySpatial: false,
+        expectedSpatialEnabled: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      const observedSpatialEnabled: Array<boolean | undefined> = [];
+      const fx = await fixture({
+        omitInitialDimension: true,
+        ...(tc.withLazySpatial ? { spatialFacts: stubSpatialFacts } : {}),
+        moduleOverrides: {
+          retrospectiveItems: [
+            {
+              id: "adapter.high_commute_ratio",
+              label: "High commute ratio",
+              description: "Spatial commute check.",
+              defaultEnabled: true,
+            },
+          ],
+          ...(tc.withLazySpatial
+            ? {
+                spatialFor: ({ dimension }) => {
+                  // Mirrors Minecraft's lazy binding: undefined before spawn!
+                  if (dimension === undefined) return undefined;
+                  const frameRef = {
+                    providerId: "test",
+                    resourceType: "spatial-frame",
+                    resourceId: "frame",
+                    revision: "1.0.0",
+                  };
+                  return {
+                    space: {
+                      spaceId: dimension,
+                      representation: "voxel-3d",
+                      frameRef,
+                    },
+                    target: {
+                      kind: "metric-window",
+                      bounds: {
+                        kind: "bounds-3d" as const,
+                        frameRef,
+                        min: [-16, 0, -16] as [number, number, number],
+                        max: [16, 64, 16] as [number, number, number],
+                      },
+                    },
+                    sourceProviderId: "test",
+                  };
+                },
+              }
+            : {}),
+          evaluateRetrospectiveCheckpoint: (ctx) => {
+            observedSpatialEnabled.push(ctx.spatialEnabled);
+            return ctx.spatialEnabled === false
+              ? []
+              : [
+                  {
+                    itemId: "adapter.high_commute_ratio",
+                    reason: "high_commute_ratio",
+                  },
+                ];
+          },
+        },
+      });
+      t.after(() => fx.cleanup());
+      await seedProfile(fx);
+
+      const key = tc.withLazySpatial ? "session-lazy-spatial" : "session-non-spatial";
+      await fx.service.createSession(spec({ sessionKey: key }));
+      const { coreSessionId: sessionId } = await fx.service.start(key);
+      assert.ok(sessionId);
+      const store = createWorkingContextStore({
+        clock: () => fx.now.value,
+        persistence: createFileWorkingContextPersistence({
+          dataDir: join(fx.dataDir, "sessions", key, "workspace"),
+        }),
+      });
+      const parent = await store.create({
+        sessionId,
+        horizon: "project",
+        summary: "Explore",
+        milestones: ["Reach target"],
+      });
+      const stage = await store.create({
+        sessionId,
+        horizon: "stage",
+        parentWorkspaceId: parent.workspaceId,
+        goalKind: "gathering",
+        summary: "Long stage",
+        checklist: ["Work"],
+      });
+      await fx.service.recordRunFinished(key);
+      fx.now.value += 45 * 60_000;
+      await fx.service.recordRunFinished(key);
+      assert.ok(observedSpatialEnabled.length >= 1, tc.label);
+      assert.equal(observedSpatialEnabled.at(-1), tc.expectedSpatialEnabled, tc.label);
+      assert.deepEqual(
+        fx.service.peekMacroRetrospective?.(key)?.triggerReasons,
+        tc.expectedSpatialEnabled ? ["high_commute_ratio"] : undefined,
+        tc.label
+      );
+      await store.update({
+        sessionId,
+        workspaceId: stage.workspaceId,
+        expectedRevision: stage.revision,
+        lifecycle: "closed",
+        checklistOps: [{ op: "mark_done", id: stage.checklist![0]!.id }],
+        operationId: "close-stage",
+      });
+    }
+
+    // Disabling builtin.milestone_stalled must not swallow affect's stage_review escalation.
+    const disabledFx = await fixture({
+      modelFor: () => alternatingWorldStatusModel({ calls: 0 }),
+    });
+    t.after(() => disabledFx.cleanup());
+    await seedProfile(disabledFx);
+    const key = "session-affect-disabled-retro";
+    await disabledFx.service.createSession(
+      spec({
+        sessionKey: key,
+        affect: { enabled: true, reviewCooldownRuns: 1 },
+        retrospective: { items: { "builtin.milestone_stalled": false } },
+      })
+    );
+    const { coreSessionId: sessionId } = await disabledFx.service.start(key);
+    assert.ok(sessionId);
+    const port = await disabledFx.service.driverPort(key);
+    assert.ok(port);
+    const store = createWorkingContextStore({
+      clock: () => disabledFx.now.value,
+      persistence: createFileWorkingContextPersistence({
+        dataDir: join(disabledFx.dataDir, "sessions", key, "workspace"),
+      }),
+    });
+    const parent = await store.create({
+      sessionId,
+      horizon: "project",
+      summary: "Survey",
+      milestones: ["Verify"],
+    });
+    for (let index = 1; index <= 6; index += 1) {
+      const stage = await store.create({
+        sessionId,
+        horizon: "stage",
+        parentWorkspaceId: parent.workspaceId,
+        summary: `Measure ${index}`,
+        checklist: ["Record"],
+      });
+      if (index === 1) {
+        await port.runtime.run({ trigger: { type: "user_input", content: "Observe." } });
+      }
+      await disabledFx.service.recordRunFinished(key);
+      await store.update({
+        sessionId,
+        workspaceId: stage.workspaceId,
+        expectedRevision: stage.revision,
+        lifecycle: "closed",
+        checklistOps: [{ op: "mark_done", id: stage.checklist![0]!.id }],
+        operationId: `close-${index}`,
+      });
+      await disabledFx.service.recordRunFinished(key);
+    }
+    const stageReviews = disabledFx.service
+      .drainSignals(key)
+      .filter((s) => s.source === "stage_review")
+      .map((s) => JSON.parse(s.summary).triggers);
+    assert.deepEqual(stageReviews, [["milestone_stalled"]]);
+    assert.equal(disabledFx.service.peekMacroRetrospective?.(key), undefined);
   });
 });

@@ -334,12 +334,19 @@ describe("RetrospectiveCoordinator", () => {
     );
     assert.equal(coordMin.peek(now), undefined, "gated by minIntervalMs");
     assert.equal(coordMin.consume(now), undefined, "gated by minIntervalMs");
+    assert.equal(
+      coordMin.hasPendingProposals(),
+      true,
+      "hasPendingProposals still reports queued proposal while minIntervalMs defers delivery"
+    );
     now = 7_000;
     assert.deepEqual(coordMin.peek(now)?.triggerReasons, ["r2"]);
   });
 
-  it("evaluates adapter checkpoints, isolates evaluator throws, advances ledger baseline on consume, and clears on approach reset", () => {
+  it("evaluates adapter checkpoints, refreshes deferred checkpoint facts in place, isolates evaluator throws, advances ledger baseline on consume, and clears on approach reset", () => {
     let now = 5_000;
+    let dirtyCount = 0;
+    let reportedRatio = 0.5;
     const { source, state } = makeLedgerSource();
     const coord = createRetrospectiveCoordinator({
       adapterItems: [CHECKPOINT_ITEM],
@@ -349,7 +356,7 @@ describe("RetrospectiveCoordinator", () => {
             {
               itemId: CHECKPOINT_ITEM.id,
               reason: "high_rework_ratio",
-              facts: { ratio: 0.5, spatialEnabled: ctx.spatialEnabled },
+              facts: { ratio: reportedRatio, spatialEnabled: ctx.spatialEnabled },
             },
           ];
         }
@@ -357,6 +364,9 @@ describe("RetrospectiveCoordinator", () => {
       },
       clock: () => now,
       ledgerSource: source,
+      onDirty: () => {
+        dirtyCount += 1;
+      },
     });
 
     const ctx: RetrospectiveCheckpointContext = {
@@ -366,10 +376,35 @@ describe("RetrospectiveCoordinator", () => {
       spatialEnabled: true,
       approachLedger: source.readApproachLedger!(now)!,
     };
+    assert.equal(coord.hasPendingProposals(), false);
     assert.equal(coord.evaluateCheckpoint(ctx), 1);
+    assert.equal(coord.hasPendingProposals(), true);
+    const dirtyAfterEnqueue = dirtyCount;
     const pending = coord.peek(now);
     assert.deepEqual(pending?.triggerReasons, ["high_rework_ratio"]);
     assert.equal(pending?.triggerProposals?.[0]?.checkpointScoped, true);
+    assert.deepEqual(pending?.triggerProposals?.[0]?.facts, {
+      ratio: 0.5,
+      spatialEnabled: true,
+    });
+
+    // Re-evaluating with identical facts is a clean no-op (no duplicate, no dirty mark).
+    assert.equal(coord.evaluateCheckpoint({ ...ctx, at: now + 1_000 }), 0);
+    assert.equal(dirtyCount, dirtyAfterEnqueue);
+    assert.equal(coord.peek(now + 1_000)?.triggerProposals?.length, 1);
+
+    // Re-evaluating with fresher checkpoint facts updates the pending entry in place.
+    reportedRatio = 0.68;
+    now = 9_000;
+    assert.equal(coord.evaluateCheckpoint({ ...ctx, at: now }), 0);
+    assert.equal(dirtyCount, dirtyAfterEnqueue + 1);
+    const refreshed = coord.peek(now);
+    assert.equal(refreshed?.triggerProposals?.length, 1);
+    assert.deepEqual(refreshed?.triggerProposals?.[0]?.facts, {
+      ratio: 0.68,
+      spatialEnabled: true,
+    });
+    assert.equal(refreshed?.triggerProposals?.[0]?.proposedAt, 9_000);
 
     // Approach reset clears checkpoint-scoped proposals while keeping async hook proposals.
     const asyncItem: RetrospectiveItemDescriptor = {
@@ -433,6 +468,8 @@ describe("RetrospectiveCoordinator", () => {
       sessionKey: "retro-e2e",
       isMacroRetrospectiveReasonEnabled: (reason) =>
         coordinator.isBuiltInReasonEnabled(reason),
+      hasPendingExternalMacroRetrospective: () =>
+        coordinator.hasPendingProposals(),
       onMacroRetrospectiveCheckpoint: (checkpoint) => {
         coordinator.evaluateCheckpoint({ ...checkpoint, spatialEnabled: true });
       },
@@ -461,13 +498,33 @@ describe("RetrospectiveCoordinator", () => {
       },
     });
 
-    tracker.observeWorld({ workspace: stage, parentProject: project, at: 0 });
+    const storageLedger = {
+      storageComplete: true,
+      verifiedContainers: new Map([
+        ["chest@0,64,0", { counts: new Map([["minecraft:coal", 16]]) }],
+      ]),
+      rememberedContainerKeys: new Set<string>(),
+      verifiedStorageCounts: new Map([["minecraft:coal", 16]]),
+      carriedCounts: new Map<string, number>(),
+    };
+    tracker.observeWorld({
+      workspace: stage,
+      parentProject: project,
+      at: 0,
+      worldLedger: storageLedger,
+    });
+    assert.equal(
+      tracker.runtimeFacts(0)?.storageSummaryFact,
+      undefined,
+      "active stage stays quiet without any pending retrospective"
+    );
     now = 45 * MINUTE;
     tracker.recordRun({
       workspace: stage,
       parentProject: project,
       at: now,
       hasToolCalls: true,
+      worldLedger: storageLedger,
     });
 
     // Core built-in stays silent; adapter checkpoint proposal fires via coordinator.
@@ -475,6 +532,11 @@ describe("RetrospectiveCoordinator", () => {
     assert.deepEqual(coordinator.peek(now)?.triggerReasons, [
       "high_rework_ratio",
     ]);
+    // Pending adapter checkpoint proposal still surfaces storageSummaryFact on an active stage.
+    assert.equal(
+      tracker.runtimeFacts(now)?.storageSummaryFact,
+      "Storage distribution fact: 1 verified container(s), 0 unverified remembered container(s)"
+    );
 
     // Export and reload both exploration ledger and retrospective state.
     const saved = JSON.parse(
@@ -505,6 +567,45 @@ describe("RetrospectiveCoordinator", () => {
       hasToolCalls: true,
     });
     assert.equal(coordinator.peek(now), undefined);
+
+    // Right after consuming (observedRuns === affectCoveredThroughRun), a pending external
+    // proposal still lets noteAffectMilestoneStalled() merge milestone_stalled into the review.
+    const externalPendingTracker = createGoalProgressTracker({
+      sessionKey: "retro-affect-merge",
+      hasPendingExternalMacroRetrospective: () => true,
+    });
+    externalPendingTracker.observeWorld({
+      workspace: stage,
+      parentProject: project,
+      at: 0,
+    });
+    externalPendingTracker.markMacroRetrospectiveConsumed(100);
+    externalPendingTracker.recordRun({
+      workspace: stage,
+      parentProject: project,
+      at: 200,
+      hasToolCalls: true,
+    });
+    assert.equal(externalPendingTracker.noteAffectMilestoneStalled(), true);
+    assert.deepEqual(
+      externalPendingTracker.peekMacroRetrospective(200)?.triggerReasons,
+      ["milestone_stalled"]
+    );
+
+    // When builtin.milestone_stalled is disabled, noteAffectMilestoneStalled() returns false
+    // so SessionService does not swallow the affect stage_review escalation.
+    const disabledMilestoneTracker = createGoalProgressTracker({
+      sessionKey: "retro-affect-disabled",
+      isMacroRetrospectiveReasonEnabled: (reason) =>
+        reason !== "milestone_stalled",
+    });
+    disabledMilestoneTracker.observeWorld({
+      workspace: stage,
+      parentProject: project,
+      at: 0,
+    });
+    assert.equal(disabledMilestoneTracker.noteAffectMilestoneStalled(), false);
+    assert.equal(disabledMilestoneTracker.peekMacroRetrospective(0), undefined);
   });
 
   it("disables all triggers when retrospective.enabled is false", () => {

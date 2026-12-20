@@ -3330,6 +3330,10 @@ export function createSessionService(
       let retrospective!: RetrospectiveCoordinator;
       let retrospectiveDirty = false;
       const builtInThresholds = effectiveRetrospectiveConfig?.builtInThresholds;
+      const spatialCapable =
+        spatial !== undefined ||
+        (host.spatialFacts !== undefined &&
+          moduleEntry.module.spatialFor !== undefined);
       const goalProgress = createGoalProgressTracker({
         sessionKey: record.sessionKey,
         ...initialExplorationLedger,
@@ -3350,10 +3354,12 @@ export function createSessionService(
             }),
         isMacroRetrospectiveReasonEnabled: (reason) =>
           retrospective.isBuiltInReasonEnabled(reason),
+        hasPendingExternalMacroRetrospective: () =>
+          retrospective.hasPendingProposals(),
         onMacroRetrospectiveCheckpoint: (checkpoint) => {
           retrospective.evaluateCheckpoint({
             ...checkpoint,
-            spatialEnabled: spatial !== undefined,
+            spatialEnabled: spatialCapable,
           });
         },
         onMacroRetrospectiveApproachReset: () => {

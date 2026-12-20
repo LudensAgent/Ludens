@@ -444,6 +444,12 @@ export interface RetrospectiveCoordinator {
   evaluateCheckpoint(context: RetrospectiveCheckpointContext): number;
   /** Clears pending checkpoint-scoped proposals after an approach reset or reaffirmation. */
   clearCheckpointProposals(): void;
+  /**
+   * Returns true when macro retrospectives are enabled and at least one enabled
+   * adapter proposal is currently queued (even if `minIntervalMs` temporarily
+   * delays delivery).
+   */
+  hasPendingProposals(): boolean;
   peek(
     now?: number,
     offlineIntervals?: readonly RetrospectiveTimeInterval[],
@@ -531,6 +537,10 @@ export function createRetrospectiveCoordinator(
   const activeProposals = (): readonly PersistedRetrospectiveProposal[] =>
     pendingProposals.filter((proposal) => isItemEnabled(proposal.itemId));
 
+  const hasPendingProposals = (): boolean =>
+    isEnabled() &&
+    pendingProposals.some((proposal) => isItemEnabled(proposal.itemId));
+
   const isIntervalBlocked = (now: number): boolean =>
     minIntervalMs > 0 &&
     lastFiredAt !== undefined &&
@@ -559,15 +569,47 @@ export function createRetrospectiveCoordinator(
     const phase = isNonEmptyBoundedString(proposal.phase)
       ? proposal.phase.trim()
       : undefined;
-    if (
-      pendingProposals.some(
-        (existing) =>
-          existing.itemId === proposal.itemId && existing.phase === phase
-      )
-    ) {
+    const now = enqueueOptions?.now ?? clock();
+    const existingIndex = pendingProposals.findIndex(
+      (existing) =>
+        existing.itemId === proposal.itemId && existing.phase === phase
+    );
+    if (existingIndex >= 0) {
+      const existing = pendingProposals[existingIndex]!;
+      if (
+        enqueueOptions?.checkpointScoped === true &&
+        existing.checkpointScoped === true
+      ) {
+        const nextFacts = sanitizeFacts(proposal.facts);
+        const nextPreferredMode =
+          proposal.preferredMode === "deliberate" ||
+          proposal.preferredMode === "retrospective"
+            ? proposal.preferredMode
+            : undefined;
+        const changed =
+          existing.reason !== proposal.reason ||
+          existing.preferredMode !== nextPreferredMode ||
+          JSON.stringify(existing.facts) !== JSON.stringify(nextFacts);
+        if (changed) {
+          const updated: PersistedRetrospectiveProposal = {
+            itemId: existing.itemId,
+            reason: proposal.reason,
+            proposedAt: now,
+            ...(phase === undefined ? {} : { phase }),
+            ...(nextFacts === undefined ? {} : { facts: nextFacts }),
+            ...(nextPreferredMode === undefined
+              ? {}
+              : { preferredMode: nextPreferredMode }),
+            checkpointScoped: true,
+          };
+          pendingProposals = pendingProposals.map((entry, idx) =>
+            idx === existingIndex ? updated : entry
+          );
+          options.onDirty?.();
+        }
+      }
       return false;
     }
-    const now = enqueueOptions?.now ?? clock();
     const lastFired = lastFiredByItemId.get(proposal.itemId);
     if (lastFired !== undefined) {
       if (phase !== undefined && lastFired.phase === phase) {
@@ -850,6 +892,7 @@ export function createRetrospectiveCoordinator(
     handle: () => triggerHandle,
     evaluateCheckpoint,
     clearCheckpointProposals,
+    hasPendingProposals,
     peek,
     consume,
     exportState,
