@@ -639,3 +639,56 @@ test("resolveIrProgram binds an event-typed IR tree with inputs, branches and bo
     );
   }
 });
+
+test("resolver propagates sequence onError policy, aligns guarded when.onUnknown, and rejects invalid onError", async (t) => {
+  const fixture = await createClosureFixture();
+  t.after(() => fixture.registry.close());
+  const resolver = resolverFor(fixture);
+  const plan: SequencePlan = {
+    planId: "plan-continue",
+    onError: "continue",
+    steps: [
+      {
+        callId: "first",
+        ref: fixture.refs.base,
+        inputs: { target: { type: "literal", value: "oak" } },
+      },
+      {
+        callId: "second",
+        ref: fixture.refs.base,
+        inputs: { target: { type: "literal", value: "birch" } },
+        condition: {
+          op: "compare",
+          cmp: "eq",
+          left: { type: "ref", source: "call", callId: "first", path: ["result"] },
+          right: { type: "literal", value: "oak" },
+        },
+      },
+    ],
+  };
+  const resolved = await resolver.resolveSequence(plan, trustedEnv());
+  assertResolved(resolved, "continue sequence");
+  const rootNode = resolved.description.nodes.find((node) => node.ref.skillId === "plan-continue");
+  assert.equal(rootNode?.kind, "derived");
+  if (rootNode?.kind !== "derived") assert.fail("expected derived synthetic root");
+  assert.equal(rootNode.derived.kind, undefined);
+  if (rootNode.derived.kind === "js") assert.fail("expected IR derived root");
+  assert.equal(rootNode.derived.ir.root.type, "sequence");
+  if (rootNode.derived.ir.root.type !== "sequence") assert.fail("expected sequence root");
+  assert.equal(rootNode.derived.ir.root.onError, "continue");
+  assert.equal(rootNode.derived.ir.root.steps[1]?.type, "if");
+  if (rootNode.derived.ir.root.steps[1]?.type === "if") {
+    assert.equal(rootNode.derived.ir.root.steps[1].onUnknown, "continue");
+    assert.equal(rootNode.derived.ir.root.steps[1].onFalse, "stop");
+  }
+
+  expectFailure(
+    await resolver.resolveSequence(
+      { ...plan, planId: "plan-bad-on-error", onError: "retry" as never },
+      trustedEnv()
+    ),
+    "invalid",
+    "invalid_input",
+    "invalid onError"
+  );
+});

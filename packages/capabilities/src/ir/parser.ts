@@ -390,7 +390,7 @@ function parseNode(
   }
 
   if (type === "sequence") {
-    assertKnownKeys(object, ["type", "steps"], path);
+    assertKnownKeys(object, ["type", "steps", "onError"], path);
     const steps = readArray(object.steps, joinPath(path, "steps"));
     if (steps.length === 0) {
       throw failure("invalid_ir", joinPath(path, "steps"), "must not be empty");
@@ -400,6 +400,9 @@ function parseNode(
       steps: steps.map((step, index) =>
         parseNode(step, joinPath(joinPath(path, "steps"), index), depth + 1, state),
       ),
+      ...(object.onError === undefined
+        ? {}
+        : { onError: readStopMode(object.onError, joinPath(path, "onError")) }),
     };
   }
 

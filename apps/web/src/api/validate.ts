@@ -55,6 +55,7 @@ import type {
   SessionBlueprintsListView,
   SessionDetailView,
   SessionMigrationPlanView,
+  SessionRetrospectiveConfigView,
   SessionSpecView,
   SessionStateView,
   SkillActivityResponse,
@@ -1011,6 +1012,27 @@ function parseDriverConfig(
   path: string
 ): SessionSpecView["driver"] {
   const entry = object(value, path);
+  const modeDefaults =
+    entry["modeDefaults"] === undefined
+      ? undefined
+      : (() => {
+          const map = object(entry["modeDefaults"], `${path}.modeDefaults`);
+          const parsed: Record<string, "fast" | "deliberate"> = {};
+          for (const [key, mode] of Object.entries(map)) {
+            if (mode !== "fast" && mode !== "deliberate") {
+              fail(`${path}.modeDefaults.${key}`, '"fast" or "deliberate"');
+            }
+            parsed[key] = mode;
+          }
+          return parsed;
+        })();
+  const sequenceDefaultOnError =
+    entry["sequenceDefaultOnError"] === undefined
+      ? undefined
+      : entry["sequenceDefaultOnError"] === "stop" ||
+          entry["sequenceDefaultOnError"] === "continue"
+        ? entry["sequenceDefaultOnError"]
+        : fail(`${path}.sequenceDefaultOnError`, '"stop" or "continue"');
   return {
     ...(entry["idleHeartbeatSeconds"] === undefined
       ? {}
@@ -1028,6 +1050,47 @@ function parseDriverConfig(
             `${path}.maxIdleHeartbeatSeconds`
           ),
         }),
+    ...(entry["activeWorkspaceFollowupSeconds"] === undefined
+      ? {}
+      : {
+          activeWorkspaceFollowupSeconds: number(
+            entry["activeWorkspaceFollowupSeconds"],
+            `${path}.activeWorkspaceFollowupSeconds`
+          ),
+        }),
+    ...(entry["activeWorkspaceMaxIdleSeconds"] === undefined
+      ? {}
+      : {
+          activeWorkspaceMaxIdleSeconds: number(
+            entry["activeWorkspaceMaxIdleSeconds"],
+            `${path}.activeWorkspaceMaxIdleSeconds`
+          ),
+        }),
+    ...(entry["maxScheduleWakeupSeconds"] === undefined
+      ? {}
+      : {
+          maxScheduleWakeupSeconds: number(
+            entry["maxScheduleWakeupSeconds"],
+            `${path}.maxScheduleWakeupSeconds`
+          ),
+        }),
+    ...(entry["shortActionWaitMs"] === undefined
+      ? {}
+      : {
+          shortActionWaitMs: number(
+            entry["shortActionWaitMs"],
+            `${path}.shortActionWaitMs`
+          ),
+        }),
+    ...(entry["prePlanDelayMs"] === undefined
+      ? {}
+      : {
+          prePlanDelayMs: number(
+            entry["prePlanDelayMs"],
+            `${path}.prePlanDelayMs`
+          ),
+        }),
+    ...(modeDefaults === undefined ? {} : { modeDefaults }),
     ...(entry["reflexEnabled"] === undefined
       ? {}
       : {
@@ -1044,6 +1107,123 @@ function parseDriverConfig(
             `${path}.reflexCooldownSeconds`
           ),
         }),
+    ...(entry["skillDerivationEnabled"] === undefined
+      ? {}
+      : {
+          skillDerivationEnabled: boolean(
+            entry["skillDerivationEnabled"],
+            `${path}.skillDerivationEnabled`
+          ),
+        }),
+    ...(entry["idleWakeupEscalateConsecutive"] === undefined
+      ? {}
+      : {
+          idleWakeupEscalateConsecutive: number(
+            entry["idleWakeupEscalateConsecutive"],
+            `${path}.idleWakeupEscalateConsecutive`
+          ),
+        }),
+    ...(entry["idleWakeupEscalateWindowSeconds"] === undefined
+      ? {}
+      : {
+          idleWakeupEscalateWindowSeconds: number(
+            entry["idleWakeupEscalateWindowSeconds"],
+            `${path}.idleWakeupEscalateWindowSeconds`
+          ),
+        }),
+    ...(entry["emergencyFastRouting"] === undefined
+      ? {}
+      : {
+          emergencyFastRouting: boolean(
+            entry["emergencyFastRouting"],
+            `${path}.emergencyFastRouting`
+          ),
+        }),
+    ...(entry["hazardQuietMs"] === undefined
+      ? {}
+      : {
+          hazardQuietMs: number(
+            entry["hazardQuietMs"],
+            `${path}.hazardQuietMs`
+          ),
+        }),
+    ...(entry["hazardRecoveryFallbackMs"] === undefined
+      ? {}
+      : {
+          hazardRecoveryFallbackMs: number(
+            entry["hazardRecoveryFallbackMs"],
+            `${path}.hazardRecoveryFallbackMs`
+          ),
+        }),
+    ...(sequenceDefaultOnError === undefined ? {} : { sequenceDefaultOnError }),
+  };
+}
+
+function parseRetrospectiveConfig(
+  value: unknown,
+  path: string
+): SessionRetrospectiveConfigView {
+  const entry = object(value, path);
+  const builtInThresholds =
+    entry["builtInThresholds"] === undefined
+      ? undefined
+      : (() => {
+          const thresholds = object(
+            entry["builtInThresholds"],
+            `${path}.builtInThresholds`
+          );
+          return {
+            ...(thresholds["minOnlineMs"] === undefined
+              ? {}
+              : {
+                  minOnlineMs: number(
+                    thresholds["minOnlineMs"],
+                    `${path}.builtInThresholds.minOnlineMs`
+                  ),
+                }),
+            ...(thresholds["cooldownOnlineMs"] === undefined
+              ? {}
+              : {
+                  cooldownOnlineMs: number(
+                    thresholds["cooldownOnlineMs"],
+                    `${path}.builtInThresholds.cooldownOnlineMs`
+                  ),
+                }),
+            ...(thresholds["stageStalledMs"] === undefined
+              ? {}
+              : {
+                  stageStalledMs: number(
+                    thresholds["stageStalledMs"],
+                    `${path}.builtInThresholds.stageStalledMs`
+                  ),
+                }),
+          };
+        })();
+  const items =
+    entry["items"] === undefined
+      ? undefined
+      : (() => {
+          const map = object(entry["items"], `${path}.items`);
+          const parsed: Record<string, boolean> = {};
+          for (const [key, flag] of Object.entries(map)) {
+            parsed[key] = boolean(flag, `${path}.items.${key}`);
+          }
+          return parsed;
+        })();
+  return {
+    ...(entry["enabled"] === undefined
+      ? {}
+      : { enabled: boolean(entry["enabled"], `${path}.enabled`) }),
+    ...(items === undefined ? {} : { items }),
+    ...(entry["minIntervalMs"] === undefined
+      ? {}
+      : {
+          minIntervalMs: number(
+            entry["minIntervalMs"],
+            `${path}.minIntervalMs`
+          ),
+        }),
+    ...(builtInThresholds === undefined ? {} : { builtInThresholds }),
   };
 }
 
@@ -1462,6 +1642,14 @@ export function parseSessionSpec(
                   }),
             };
           })(),
+        }),
+    ...(entry["retrospective"] === undefined
+      ? {}
+      : {
+          retrospective: parseRetrospectiveConfig(
+            entry["retrospective"],
+            `${path}.retrospective`
+          ),
         }),
     ...(entry["memoryPartition"] === undefined
       ? {}

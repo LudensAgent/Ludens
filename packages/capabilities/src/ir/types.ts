@@ -77,6 +77,12 @@ export type SkillCondition =
 export interface SkillSequenceNode {
   readonly type: "sequence";
   readonly steps: readonly SkillIrNode[];
+  /**
+   * How this sequence reacts when a step fails or returns unknown.
+   * Defaults to `"stop"` for persisted derived-skill IR; `"continue"` runs
+   * remaining independent steps optimistically and reports all failures together.
+   */
+  readonly onError?: "continue" | "stop";
 }
 
 export interface SkillCallNode {

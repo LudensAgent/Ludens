@@ -202,6 +202,7 @@ export type SessionUpdateView = Partial<
     | "affect"
     | "actionThought"
     | "supervision"
+    | "retrospective"
   >
 >;
 

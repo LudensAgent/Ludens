@@ -2574,3 +2574,127 @@ test("multi-step sequence terminal summary bounds prior steps at 200 chars and a
     await runtime.shutdown();
   }
 });
+
+test("sequence with onError=continue runs remaining independent steps, aggregates succeeded/failed counts, and still halts on cancel or precondition stop", async () => {
+  // 1. Failing middle step does not halt subsequent independent step; terminal summary reports succeeded & failed.
+  let callIndex = 0;
+  const continueIr = document({
+    type: "sequence",
+    onError: "continue",
+    steps: [call("s1"), call("s2"), call("s3")],
+  });
+  const optimisticRun = await executeDerived(continueIr, {
+    adapterOptions: {
+      invoke: async (request) => {
+        callIndex += 1;
+        if (callIndex === 2) {
+          return {
+            operationId: request.operationId,
+            status: "failed",
+            summary: "s2 rejected",
+            observedAt: 1_000,
+            evidence: [],
+            consumedEffects: [],
+            effectsKnown: true,
+            error: { code: "step_failed", message: "s2 rejected" },
+          };
+        }
+        return {
+          ...completedResult(request.operationId),
+          summary: `s${callIndex} ok`,
+        };
+      },
+    },
+  });
+  const failedStatus = await waitForStatus(
+    optimisticRun.runtime,
+    optimisticRun.executionId,
+    "failed"
+  );
+  assert.equal(callIndex, 3);
+  assert.match(failedStatus?.summary ?? "", /succeeded \(2\/3\)/);
+  assert.match(failedStatus?.summary ?? "", /failed \(1\/3\)/);
+  await optimisticRun.runtime.shutdown();
+
+  // 2. Explicit precondition false (stop=true) still halts remaining steps even when onError=continue.
+  const stopIr = document({
+    type: "sequence",
+    onError: "continue",
+    steps: [
+      {
+        type: "if",
+        condition: {
+          op: "compare",
+          cmp: "eq",
+          left: literal(1),
+          right: literal(2),
+        },
+        then: call("c1"),
+        onFalse: "stop",
+        onUnknown: "continue",
+      },
+      call("c2"),
+    ],
+  });
+  const stoppedRun = await executeDerived(stopIr);
+  const stoppedStatus = await waitForStatus(
+    stoppedRun.runtime,
+    stoppedRun.executionId,
+    "completed"
+  );
+  assert.equal(stoppedStatus?.completeness, "complete");
+  assert.equal(stoppedRun.adapter.invocations.length, 0);
+  await stoppedRun.runtime.shutdown();
+
+  // 3. Cancellation halts immediately even when onError=continue (does not dispatch later steps).
+  let cancelDispatches = 0;
+  let enterStep1!: () => void;
+  const step1Entered = new Promise<void>((resolve) => {
+    enterStep1 = resolve;
+  });
+  let releaseStep1!: () => void;
+  const step1Gate = new Promise<void>((resolve) => {
+    releaseStep1 = resolve;
+  });
+  const cancelContinueIr = document({
+    type: "sequence",
+    onError: "continue",
+    steps: [call("s1"), call("s2")],
+  });
+  const cancelledRun = await executeDerived(cancelContinueIr, {
+    adapterOptions: {
+      invoke: async (request) => {
+        cancelDispatches += 1;
+        if (cancelDispatches === 1) {
+          enterStep1();
+          await step1Gate;
+          return {
+            operationId: request.operationId,
+            status: "cancelled",
+            summary: "cancelled during s1",
+            observedAt: 1_000,
+            evidence: [],
+            consumedEffects: [],
+            effectsKnown: true,
+          };
+        }
+        return completedResult(request.operationId);
+      },
+    },
+  });
+  await step1Entered;
+  const cancelResult = await cancelledRun.runtime.cancel(
+    cancelledRun.executionId,
+    { requestId: "cancel-continue-seq", reason: "operator cancel" }
+  );
+  assert.equal(cancelResult.kind, "requested");
+  releaseStep1();
+  const cancelledStatus = await waitForStatus(
+    cancelledRun.runtime,
+    cancelledRun.executionId,
+    "cancelled"
+  );
+  assert.equal(cancelledStatus?.status, "cancelled");
+  assert.equal(cancelDispatches, 1);
+  await cancelledRun.runtime.shutdown();
+});

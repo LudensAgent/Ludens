@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  ResponseValidationError,
   parseAuditPage,
   parseCatalogEntry,
   parseConnectionSchema,
@@ -305,14 +306,52 @@ describe("validator full paths", () => {
       driver: {
         idleHeartbeatSeconds: 1,
         maxIdleHeartbeatSeconds: 2,
+        activeWorkspaceFollowupSeconds: 0,
+        activeWorkspaceMaxIdleSeconds: 60,
+        maxScheduleWakeupSeconds: 300,
+        shortActionWaitMs: 6000,
+        prePlanDelayMs: 0,
+        modeDefaults: { scheduled: "deliberate", game_event: "fast" },
         reflexEnabled: true,
         reflexCooldownSeconds: 3,
+        skillDerivationEnabled: true,
+        idleWakeupEscalateConsecutive: 0,
+        idleWakeupEscalateWindowSeconds: 0,
+        emergencyFastRouting: false,
+        hazardQuietMs: 0,
+        hazardRecoveryFallbackMs: 0,
+        sequenceDefaultOnError: "continue",
+      },
+      retrospective: {
+        enabled: true,
+        items: { "builtin.stage_stalled": false, "adapter.custom": true },
+        minIntervalMs: 120000,
+        builtInThresholds: {
+          minOnlineMs: 1800000,
+          cooldownOnlineMs: 900000,
+          stageStalledMs: 600000,
+        },
       },
       memoryPartition: { kind: "shared", profileId: "alpha" },
       createdAt: "t",
       revision: 2,
     };
-    expect(parseSessionSpec(spec).brief?.note).toBe("n");
+    const parsedSpec = parseSessionSpec(spec);
+    expect(parsedSpec.brief?.note).toBe("n");
+    expect(parsedSpec.driver).toEqual(spec.driver);
+    expect(parsedSpec.retrospective).toEqual(spec.retrospective);
+    expect(() =>
+      parseSessionSpec({
+        ...spec,
+        driver: { ...spec.driver, sequenceDefaultOnError: "invalid" },
+      })
+    ).toThrow(ResponseValidationError);
+    expect(() =>
+      parseSessionSpec({
+        ...spec,
+        retrospective: { items: { "builtin.stage_stalled": "yes" } },
+      })
+    ).toThrow(ResponseValidationError);
 
     const detail = {
       state: {

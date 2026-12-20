@@ -1718,4 +1718,31 @@ describe("LLM trace routes", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("accepts retrospective and extended driver fields on PUT /api/v1/sessions/:sessionKey", async () => {
+    const receivedPatches: unknown[] = [];
+    const harness = build({
+      updateSession: (spec) => {
+        receivedPatches.push(spec);
+      },
+    });
+    const putRoute = harness.handler("PUT", "/api/v1/sessions/:sessionKey");
+    const payload = {
+      driver: {
+        idleHeartbeatSeconds: 30,
+        activeWorkspaceFollowupSeconds: 0,
+        sequenceDefaultOnError: "continue",
+      },
+      retrospective: {
+        enabled: true,
+        items: { "builtin.stage_stalled": false },
+        minIntervalMs: 60_000,
+      },
+    };
+    const resp = await putRoute.handler(
+      context(putRoute.params, { session: payload }, "PUT")
+    );
+    assert.equal(resp.status, 200);
+    assert.deepEqual(receivedPatches, [payload]);
+  });
 });

@@ -111,6 +111,11 @@ function makeSpec(
     limits: { maxRunsPerHour: 50, maxConsecutiveFailedRuns: 5 },
     grants: { allowedNamespaces: ["gridworld"] },
     driver: { idleHeartbeatSeconds: 60 },
+    retrospective: {
+      enabled: true,
+      items: { "builtin.stage_stalled": false },
+      minIntervalMs: 300_000,
+    },
   };
 }
 
@@ -362,6 +367,11 @@ describe("session backup, restore, clone & unidirectional migration", () => {
         host: "127.0.0.1",
         port: 25565,
         username: "Steve_v11",
+      });
+      assert.deepEqual(cloneSpec.retrospective, {
+        enabled: true,
+        items: { "builtin.stage_stalled": false },
+        minIntervalMs: 300_000,
       });
       // Mutating cloned spatial.sqlite does NOT affect source 1.0.0 spatial.sqlite.
       const cloneSpatial = join(

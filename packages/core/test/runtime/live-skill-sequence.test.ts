@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { textResponse, toolResponse } from "../agent/helpers.ts";
 import {
+  createControlledAdapter,
   createLiveComposition,
   createLiveSkillCatalog,
 } from "../fixtures/live-skill-composition.ts";
@@ -186,6 +187,148 @@ test("a false step precondition stops the remaining steps", async () => {
     ]);
     assert.equal(composition.adapter.invocations.length, 1);
     assert.equal(provider.requests.length, 2);
+  } finally {
+    await composition.shutdown();
+  }
+});
+
+test("skill__sequence honors session defaultSequenceOnError, per-call onError override, dynamic description, and invalid onError rejection", async () => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly defaultSequenceOnError?: "stop" | "continue";
+    readonly callOnError?: "stop" | "continue";
+    readonly expectedDispatches: number;
+    readonly expectedDefaultDescFragment: string;
+  }> = [
+    {
+      label: "default stop halts after first failure",
+      defaultSequenceOnError: undefined,
+      callOnError: undefined,
+      expectedDispatches: 1,
+      expectedDefaultDescFragment: "Defaults to onError: 'stop'",
+    },
+    {
+      label: "session default continue runs second step after first failure",
+      defaultSequenceOnError: "continue",
+      callOnError: undefined,
+      expectedDispatches: 2,
+      expectedDefaultDescFragment: "Defaults to onError: 'continue'",
+    },
+    {
+      label: "per-call stop overrides session default continue",
+      defaultSequenceOnError: "continue",
+      callOnError: "stop",
+      expectedDispatches: 1,
+      expectedDefaultDescFragment: "Defaults to onError: 'continue'",
+    },
+    {
+      label: "per-call continue overrides session default stop",
+      defaultSequenceOnError: "stop",
+      callOnError: "continue",
+      expectedDispatches: 2,
+      expectedDefaultDescFragment: "Defaults to onError: 'stop'",
+    },
+  ];
+
+  for (const tc of cases) {
+    const catalog = await createLiveSkillCatalog();
+    const provider = createQueuedProvider();
+    provider.push(
+      toolResponse([
+        toolCall("call_seq_policy", "skill__sequence", {
+          ...(tc.callOnError === undefined ? {} : { onError: tc.callOnError }),
+          steps: [
+            { id: "first", skill: catalog.baseRef, inputs: { target: "oak" } },
+            { id: "second", skill: catalog.baseRef, inputs: { target: "birch" } },
+          ],
+        }),
+      ]),
+      textResponse("done")
+    );
+    let dispatchCount = 0;
+    const composition = await createLiveComposition({
+      catalog,
+      provider,
+      shortActionWaitMs: 1_500,
+      ...(tc.defaultSequenceOnError === undefined
+        ? {}
+        : { defaultSequenceOnError: tc.defaultSequenceOnError }),
+      adapter: createControlledAdapter({
+        invoke: async (request) => {
+          dispatchCount += 1;
+          if (dispatchCount === 1) {
+            return {
+              operationId: request.operationId,
+              status: "failed",
+              summary: "first failed",
+              observedAt: 1_000,
+              evidence: [],
+              consumedEffects: [],
+              effectsKnown: true,
+              error: { code: "step_failed", message: "first failed" },
+            };
+          }
+          return {
+            operationId: request.operationId,
+            status: "completed",
+            summary: "second ok",
+            observedAt: 1_001,
+            evidence: [],
+            consumedEffects: [],
+            effectsKnown: true,
+            outputs: { result: "birch" },
+          };
+        },
+      }),
+    });
+    try {
+      const session = await composition.runtime.createSession({
+        worldSessionId: `world-seq-${tc.label}`,
+      });
+      await runWhenIdle(composition, {
+        trigger: { type: "user_input", content: "run two steps" },
+      });
+      const firstRequestTools = provider.requests[0]?.tools ?? [];
+      const seqTool = firstRequestTools.find((t) => t.name === "skill__sequence");
+      assert.ok(seqTool, `${tc.label}: skill__sequence tool present`);
+      assert.ok(
+        seqTool.description.includes(tc.expectedDefaultDescFragment),
+        `${tc.label}: description reflects active default (${seqTool.description})`
+      );
+      const result = await toolResult(composition, session.id, "call_seq_policy");
+      const executionId = metadataValue(result, "externalExecutionId");
+      assert.equal(typeof executionId, "string", tc.label);
+      await waitForTerminal(composition, executionId as string);
+      assert.equal(dispatchCount, tc.expectedDispatches, tc.label);
+    } finally {
+      await composition.shutdown();
+    }
+  }
+
+  // Invalid onError value is rejected before dispatch.
+  const catalog = await createLiveSkillCatalog();
+  const provider = createQueuedProvider();
+  provider.push(
+    toolResponse([
+      toolCall("call_seq_bad_onerror", "skill__sequence", {
+        onError: "retry",
+        steps: [{ id: "first", skill: catalog.baseRef, inputs: { target: "oak" } }],
+      }),
+    ]),
+    textResponse("done")
+  );
+  const composition = await createLiveComposition({ catalog, provider });
+  try {
+    const session = await composition.runtime.createSession({
+      worldSessionId: "world-seq-bad-onerror",
+    });
+    await runWhenIdle(composition, {
+      trigger: { type: "user_input", content: "bad onError" },
+    });
+    const result = await toolResult(composition, session.id, "call_seq_bad_onerror");
+    assert.equal(result.metadata?.toolResultStatus, "failed");
+    assert.match(result.content ?? "", /onError/);
+    assert.equal(composition.adapter.invocations.length, 0);
   } finally {
     await composition.shutdown();
   }

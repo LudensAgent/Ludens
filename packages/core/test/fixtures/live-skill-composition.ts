@@ -978,6 +978,8 @@ export interface LiveCompositionOptions {
    * immediate handoff used by most harness tests.
    */
   readonly shortActionWaitMs?: number;
+  /** Optional session default `onError` policy for `skill__sequence`. */
+  readonly defaultSequenceOnError?: "stop" | "continue";
   /** Wall clock. Recovery must use real time across processes. */
   readonly clock?: () => number;
   readonly provider?: FakeProvider;
@@ -1189,6 +1191,9 @@ export async function createLiveComposition(
           ...(options.shortActionWaitMs === undefined
             ? {}
             : { terminalWaitMs: options.shortActionWaitMs }),
+          ...(options.defaultSequenceOnError === undefined
+            ? {}
+            : { defaultSequenceOnError: options.defaultSequenceOnError }),
           clock,
         });
       },

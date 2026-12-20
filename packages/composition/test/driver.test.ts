@@ -4795,4 +4795,177 @@ describe("Session Driver", () => {
       await driver.stop("s-fast-drain");
     }
   });
+
+  it("honors effectiveDriver pacing (activeWorkspaceFollowupSeconds=0, activeWorkspaceMaxIdleSeconds) and conditional macro_retrospective note & preferredMode", async () => {
+    const scheduledDelays: number[] = [];
+    const seenGateModes: Array<string | undefined> = [];
+    const deliveredSignals: unknown[] = [];
+    let now = 10_000;
+    let pendingRetro:
+      | {
+          readonly triggerReasons: readonly string[];
+          readonly triggerProposals: ReadonlyArray<{
+            readonly itemId: string;
+            readonly reason: string;
+            readonly facts?: Readonly<Record<string, unknown>>;
+            readonly proposedAt: number;
+          }>;
+          readonly preferredMode?: "retrospective" | "deliberate";
+        }
+      | undefined;
+
+    const service = {
+      async get(sessionKey: string) {
+        return {
+          sessionKey,
+          phase: "running",
+          briefDelivered: true,
+        };
+      },
+      async spec() {
+        return {
+          limits: { maxRunsPerHour: 100, maxConsecutiveFailedRuns: 5 },
+          driver: {},
+        };
+      },
+      async effectiveDriver() {
+        return {
+          idleHeartbeatSeconds: 30,
+          maxIdleHeartbeatSeconds: 180,
+          activeWorkspaceFollowupSeconds: 0,
+          activeWorkspaceMaxIdleSeconds: 90,
+          maxScheduleWakeupSeconds: 120,
+          shortActionWaitMs: 6_000,
+          prePlanDelayMs: 0,
+          modeDefaults: {
+            scheduled: "deliberate" as const,
+            user_input: "deliberate" as const,
+            game_event: "fast" as const,
+            execution_completed: "fast" as const,
+            execution_failed: "deliberate" as const,
+          },
+          reflexEnabled: false,
+          reflexCooldownSeconds: 5,
+          skillDerivationEnabled: false,
+          idleWakeupEscalateConsecutive: 0,
+          idleWakeupEscalateWindowSeconds: 0,
+          emergencyFastRouting: false,
+          hazardQuietMs: 0,
+          hazardRecoveryFallbackMs: 0,
+          sequenceDefaultOnError: "continue" as const,
+        };
+      },
+      async driverPort() {
+        return {
+          sessionId: "ses-custom-driver",
+          observer: { subscribe: () => () => undefined },
+          drainSignals: () => [],
+          hasOpenWorkspace: async () => true,
+          runtime: {
+            async getSessionStatus() {
+              return { activeRun: undefined, openExecutionIds: [] };
+            },
+            async getPendingEventCount() {
+              return 0;
+            },
+            async run(input: { signals?: readonly unknown[] }) {
+              deliveredSignals.push(...(input.signals ?? []));
+              return { runId: "run-custom", status: "completed", endReason: "final_response" };
+            },
+          },
+        };
+      },
+      async openingRunInput() {
+        return null;
+      },
+      async markOpeningDelivered() {},
+      async recordRunFinished() {},
+      subscribeReflexTriggers() {
+        return () => undefined;
+      },
+      adapterHealth() {
+        return null;
+      },
+      peekMacroRetrospective() {
+        return pendingRetro;
+      },
+      consumeMacroRetrospective() {
+        if (!pendingRetro) return undefined;
+        const current = pendingRetro;
+        pendingRetro = undefined;
+        return {
+          ...current,
+          restore() {
+            pendingRetro = current;
+          },
+        };
+      },
+      async withMacroRetrospectiveGate<T>(
+        _key: string,
+        fn: () => Promise<T>,
+        preferredMode?: "retrospective" | "deliberate"
+      ) {
+        seenGateModes.push(preferredMode);
+        return fn();
+      },
+    };
+    const driver = createSessionDriver({
+      service: service as never,
+      wakeups: {
+        async read() {
+          return null;
+        },
+        async clear() {},
+        subscribe() {
+          return () => undefined;
+        },
+      } as never,
+      clock: () => now,
+      timer: {
+        schedule: (delayMs) => {
+          scheduledDelays.push(delayMs);
+          return () => undefined;
+        },
+      },
+    });
+    try {
+      await driver.start("s-custom-driver");
+      // With activeWorkspaceFollowupSeconds=0 and idleHeartbeatSeconds=30, open workspace
+      // must NOT schedule a 3s fast follow-up — it must wait for the 30s heartbeat.
+      assert.equal(scheduledDelays.at(-1), 30_000);
+
+      // Queue an adapter-only retrospective proposal (no approachLedger, preferredMode: "deliberate").
+      pendingRetro = {
+        triggerReasons: ["economic_deficit"],
+        triggerProposals: [
+          {
+            itemId: "adapter.economic_deficit",
+            reason: "economic_deficit",
+            facts: { balance: -15 },
+            proposedAt: now,
+          },
+        ],
+        preferredMode: "deliberate",
+      };
+      await driver.tick("s-custom-driver");
+      assert.deepEqual(seenGateModes, ["deliberate"]);
+      const retroSignal = deliveredSignals.find(
+        (s) => (s as { source?: string }).source === "macro_retrospective"
+      ) as { summary?: string } | undefined;
+      assert.ok(retroSignal?.summary, "macro_retrospective signal delivered");
+      const parsed = JSON.parse(retroSignal.summary) as {
+        triggerReasons: string[];
+        triggerProposals?: unknown[];
+        approachLedger?: unknown;
+        note: string;
+      };
+      assert.deepEqual(parsed.triggerReasons, ["economic_deficit"]);
+      assert.equal(parsed.approachLedger, undefined);
+      assert.equal(parsed.triggerProposals?.length, 1);
+      // Conditional note must omit Minecraft-specific durable/rework/spatial guidance when facts are absent.
+      assert.doesNotMatch(parsed.note, /durableDepletions|reworkAndUpkeepOnlineMs|exploredEnvelope/);
+    } finally {
+      await driver.stop("s-custom-driver");
+    }
+  });
 });

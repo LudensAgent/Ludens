@@ -168,6 +168,7 @@ export interface SequenceStepPlan {
 export interface SequencePlan {
   readonly planId: string;
   readonly steps: readonly SequenceStepPlan[];
+  readonly onError?: "continue" | "stop";
 }
 
 export interface IrProgramLimits extends SkillIrLimits {
@@ -947,6 +948,22 @@ export function createSkillResolver(
         );
       }
 
+      const rawOnError = plan.onError;
+      if (
+        rawOnError !== undefined &&
+        rawOnError !== "stop" &&
+        rawOnError !== "continue"
+      ) {
+        return failureResult(
+          "invalid",
+          "invalid_input",
+          null,
+          "plan.onError",
+          'must be "continue" or "stop"',
+        );
+      }
+      const onError: "continue" | "stop" | undefined = rawOnError;
+
       const callIds = new Set<string>();
       const steps: SequenceStepPlan[] = [];
       for (let index = 0; index < rawSteps.length; index += 1) {
@@ -1046,11 +1063,14 @@ export function createSkillResolver(
         target: step.ref,
         inputs: step.inputs,
       }));
+      const unknownStopMode =
+        onError === "continue" ? ("continue" as const) : ("stop" as const);
       const ir: SkillIrDocument = {
         format: SKILL_IR_FORMAT,
         schemaVersion: 1,
         root: {
           type: "sequence",
+          ...(onError === undefined ? {} : { onError }),
           steps: steps.map((step, index) =>
             step.condition === undefined
               ? callNodes[index]!
@@ -1059,7 +1079,7 @@ export function createSkillResolver(
                   condition: step.condition,
                   then: callNodes[index]!,
                   onFalse: "stop" as const,
-                  onUnknown: "stop" as const,
+                  onUnknown: unknownStopMode,
                 },
           ),
         },

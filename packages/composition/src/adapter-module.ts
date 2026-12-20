@@ -44,6 +44,25 @@ import type {
   ExecutionBindingRef,
   SkillAdapterPort,
 } from "@ludensagent/execution";
+import type { AdapterDefaultDriverConfig } from "@ludensagent/composition/profiles";
+import type {
+  RetrospectiveCheckpointContext,
+  RetrospectiveCheckpointEvaluator,
+  RetrospectiveItemDescriptor,
+  RetrospectiveTriggerHandle,
+  RetrospectiveTriggerProposal,
+  SessionRetrospectiveConfig,
+} from "@ludensagent/composition/retrospective";
+
+export type {
+  AdapterDefaultDriverConfig,
+  RetrospectiveCheckpointContext,
+  RetrospectiveCheckpointEvaluator,
+  RetrospectiveItemDescriptor,
+  RetrospectiveTriggerHandle,
+  RetrospectiveTriggerProposal,
+  SessionRetrospectiveConfig,
+};
 
 /** JSON-Schema subset rendered by the console for operator connection input. */
 export type ConnectionSchema = Readonly<Record<string, unknown>>;
@@ -279,6 +298,16 @@ export interface GameAdapterHost {
   readSpatialIdentity?(spaceId: string): AdapterSpatialIdentity | undefined;
   readHealth(): AdapterHealth;
   /**
+   * Optional session-scoped hook binding for adapter-detected factual
+   * retrospective checkpoints. Composition calls this on Session start with a
+   * handle bound to that Session's `RetrospectiveCoordinator` and invokes the
+   * returned cleanup callback on Session stop.
+   */
+  bindRetrospectiveHook?(
+    binding: ExecutionBindingRef,
+    handle: RetrospectiveTriggerHandle
+  ): () => void;
+  /**
    * Optional in-place reconnect preserving the host instance and shared
    * eventSource object. Absent means a supervisor rebuilds the runtime instead.
    */
@@ -374,6 +403,30 @@ export interface GameAdapterModule {
    * into the isolated `reflex__design` IR compiler subagent.
    */
   readonly reflexDomain?: ReflexDesignDomainSpec;
+  /**
+   * Optional per-game default driver pacing, safety, and sequence policy
+   * conforming to the fixed `AdapterDefaultDriverConfig` schema. Resolved at
+   * runtime via 3-layer precedence:
+   *   `DEFAULT_DRIVER_CONFIG <- adapter.defaultDriver <- spec.driver`.
+   */
+  readonly defaultDriver?: AdapterDefaultDriverConfig;
+  /**
+   * Declarative catalog of adapter-provided domain retrospective items.
+   * Pure metadata so consoles and Session Spec validation can list and toggle
+   * items before a Session starts.
+   */
+  readonly retrospectiveItems?: readonly RetrospectiveItemDescriptor[];
+  /**
+   * Optional per-game default retrospective switches and thresholds. Resolved
+   * at runtime underneath explicit `spec.retrospective` overrides.
+   */
+  readonly defaultRetrospective?: SessionRetrospectiveConfig;
+  /**
+   * Optional pure evaluator invoked at approach expenditure checkpoints
+   * (stage-count or online-duration gates after commitment shielding passes).
+   * Returns factual proposals managed by Composition's `RetrospectiveCoordinator`.
+   */
+  readonly evaluateRetrospectiveCheckpoint?: RetrospectiveCheckpointEvaluator;
 }
 
 /**

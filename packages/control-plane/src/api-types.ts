@@ -514,10 +514,34 @@ export interface SessionGrantsView {
 export interface DriverConfigView {
   readonly idleHeartbeatSeconds?: number;
   readonly maxIdleHeartbeatSeconds?: number;
+  readonly activeWorkspaceFollowupSeconds?: number;
+  readonly activeWorkspaceMaxIdleSeconds?: number;
+  readonly maxScheduleWakeupSeconds?: number;
+  readonly shortActionWaitMs?: number;
+  readonly prePlanDelayMs?: number;
   readonly modeDefaults?: Readonly<Record<string, "fast" | "deliberate">>;
   readonly reflexEnabled?: boolean;
   readonly reflexCooldownSeconds?: number;
   readonly skillDerivationEnabled?: boolean;
+  readonly idleWakeupEscalateConsecutive?: number;
+  readonly idleWakeupEscalateWindowSeconds?: number;
+  readonly emergencyFastRouting?: boolean;
+  readonly hazardQuietMs?: number;
+  readonly hazardRecoveryFallbackMs?: number;
+  readonly sequenceDefaultOnError?: "stop" | "continue";
+}
+
+export interface SessionRetrospectiveBuiltInThresholdsView {
+  readonly minOnlineMs?: number;
+  readonly cooldownOnlineMs?: number;
+  readonly stageStalledMs?: number;
+}
+
+export interface SessionRetrospectiveConfigView {
+  readonly enabled?: boolean;
+  readonly items?: Readonly<Record<string, boolean>>;
+  readonly minIntervalMs?: number;
+  readonly builtInThresholds?: SessionRetrospectiveBuiltInThresholdsView;
 }
 
 export interface AgendaItemView {
@@ -660,6 +684,7 @@ export interface SessionSpecView {
   readonly actionThought?: SessionActionThoughtConfigView;
   readonly externalSignals?: SessionExternalSignalsConfigView;
   readonly supervision?: SessionSupervisionConfigView;
+  readonly retrospective?: SessionRetrospectiveConfigView;
   readonly createdAt?: string;
   readonly revision?: number;
 }

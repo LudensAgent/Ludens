@@ -1309,3 +1309,95 @@ it("surfaces focus-drift facts and escalates fast event runs to deliberate when 
     }
   }, { baseImplementations });
 });
+
+it("disables consecutive and rolling idle wakeup escalation when thresholds are 0", async () => {
+  await withRuntimeFixture(async (input) => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-idle-disabled-"));
+    try {
+      let now = Date.now();
+      const wakeups = createWakeupStore({ dataDir });
+      const wakeupTool = createScheduleWakeupTool({
+        store: wakeups,
+        sessionKey: "s-idle-disabled",
+        clock: () => now,
+      });
+      const modeDefaults = resolveModeDefaults();
+      let currentMode = "fast";
+      const wakeupModes: string[] = [];
+      let nextCall: ToolCall | undefined;
+      const handle = await createSessionRuntime({
+        ...input,
+        clock: () => now,
+        lease: { ttlMs: 3_600_000 },
+        idleWakeupEscalateConsecutive: 0,
+        idleWakeupEscalateWindowSeconds: 0,
+        additionalTools: [wakeupTool],
+        additionalToolPackages: [
+          {
+            manifest: {
+              id: "test-idle-wakeup-disabled",
+              version: "1.0.0",
+              title: "Test wakeup",
+              description: "Wakeup tool for disabled idle escalation test.",
+              tags: ["wakeup"],
+              toolNames: [wakeupTool.name],
+              quickGuide: "Test wakeup tool.",
+              documents: [],
+            },
+            documents: [],
+          },
+        ],
+        additionalPreloadedPackageIds: ["test-idle-wakeup-disabled"],
+        reasoning: {
+          modeDefaults: (trigger) => defaultModeForTrigger(trigger, modeDefaults),
+          onModeChange: (record) => {
+            currentMode = record.nextMode;
+          },
+        },
+        model: {
+          id: "fake",
+          async generate(request) {
+            if (nextCall !== undefined) {
+              const call = nextCall;
+              nextCall = undefined;
+              return {
+                finishReason: "tool_calls",
+                content: "",
+                toolCalls: [call],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            return {
+              finishReason: "stop",
+              content: "ok",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+      });
+      try {
+        // Schedule 5 consecutive 60s wakeups (300s total, 5 wakeups): must NEVER escalate to deliberate.
+        for (let i = 1; i <= 5; i += 1) {
+          nextCall = {
+            id: `w-dis-${i}`,
+            name: "session__schedule_wakeup",
+            arguments: { afterSeconds: 60, mode: "fast", note: `wait ${i}` },
+          };
+          await handle.runtime.run({ trigger: { type: "user_input", content: `wait-${i}` } });
+          now += 60_000;
+          await handle.runtime.run({ trigger: { type: "scheduled", reason: "agent_wakeup", mode: "fast" } });
+          wakeupModes.push(currentMode);
+        }
+        assert.deepEqual(
+          wakeupModes,
+          ["fast", "fast", "fast", "fast", "fast"],
+          `expected all agent_wakeup runs to stay fast when thresholds are 0, got ${JSON.stringify(wakeupModes)}`
+        );
+      } finally {
+        await handle.close();
+      }
+    } finally {
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+});

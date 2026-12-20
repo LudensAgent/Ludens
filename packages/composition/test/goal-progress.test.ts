@@ -373,21 +373,31 @@ describe("project approach expenditure", () => {
     }
   });
 
-  it("triggers each expenditure threshold independently after three closed stages", () => {
+  it("triggers only cognitive built-in reasons while exposing expenditure metrics to checkpoint hooks after three closed stages", () => {
     for (const [label, expectedStages, reworkMs, movementMs, commuteM, setbacks, available, reason] of [
       ["stage overrun", 2, 0, 0, 0, 0, undefined, "expected_stages_exceeded"],
       ["within estimate", 3, 0, 0, 0, 0, undefined, undefined],
-      ["45 percent rework", undefined, 45, 0, 0, 0, undefined, "high_rework_ratio"],
+      ["45 percent rework stays factual in ledger without built-in trigger", undefined, 45, 0, 0, 0, undefined, undefined],
       ["44 percent rework", undefined, 44, 0, 0, 0, undefined, undefined],
-      ["half the time and one kilometer", undefined, 0, 50, 1_000, 0, undefined, "high_commute_ratio"],
+      ["half the time and one kilometer stays factual in ledger without built-in trigger", undefined, 0, 50, 1_000, 0, undefined, undefined],
       ["too little movement time", undefined, 0, 49, 1_000, 0, undefined, undefined],
       ["too little known commute", undefined, 0, 50, 999, 0, undefined, undefined],
       ["two setbacks", undefined, 0, 0, 0, 2, undefined, "repeated_setbacks"],
       ["one setback", undefined, 0, 0, 0, 1, undefined, undefined],
-      ["one stage of stock", undefined, 0, 0, 0, 0, 2, "low_verified_runway"],
+      ["one stage of stock stays factual in ledger without built-in trigger", undefined, 0, 0, 0, 0, 2, undefined],
       ["one and a half stages of stock", undefined, 0, 0, 0, 0, 3, undefined],
     ] as const) {
-      const tracker = createGoalProgressTracker({ sessionKey: label });
+      const checkpoints: Array<{ stageCountGate: boolean; durationGate: boolean; totalOnlineMs: number }> = [];
+      const tracker = createGoalProgressTracker({
+        sessionKey: label,
+        onMacroRetrospectiveCheckpoint: (ctx) => {
+          checkpoints.push({
+            stageCountGate: ctx.stageCountGate,
+            durationGate: ctx.durationGate,
+            totalOnlineMs: ctx.approachLedger.totalOnlineMs,
+          });
+        },
+      });
       const parentProject = { ...project, approach: { id: "a", summary: "Plan", declaredAt: 0, expectedStages } };
       const common = { parentProject, currentSpace: "known" };
       const stock = (quantity: number) => available === undefined ? undefined : { carriedCounts: new Map([["supply", quantity]]) };
@@ -405,10 +415,13 @@ describe("project approach expenditure", () => {
       tracker.observeWorld({ ...common, workspace: third, previousWorkspace: { ...second, lifecycle: "closed" },
         at: 80, worldLedger: stock(available ?? 0) });
       assert.equal(tracker.peekMacroRetrospective(), undefined, label);
+      assert.equal(checkpoints.length, 0, `${label}: no checkpoint before stage gate`);
       tracker.observeWorld({ ...common, workspace: { ...third, lifecycle: "closed" }, at: 100, worldLedger: stock(available ?? 0) });
       const fact = tracker.readApproachLedger()!;
       assert.deepEqual([fact.totalOnlineMs, fact.reworkAndUpkeepOnlineMs, fact.totalMovementOnlineMs, fact.totalKnownCommuteM],
         [100, reworkMs, movementMs, commuteM], label);
+      assert.equal(checkpoints.length, 1, `${label}: checkpoint emitted at 3-stage boundary`);
+      assert.equal(checkpoints[0]?.stageCountGate, true, label);
       assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, reason && [reason], label);
     }
   });
@@ -462,7 +475,7 @@ describe("project approach expenditure", () => {
     tracker.noteAffectMilestoneStalled();
     const before = tracker.peekMacroRetrospective()!;
     const checkpoint = tracker.exportExplorationLedger(40).approachLedger;
-    assert.deepEqual(before.triggerReasons, ["high_rework_ratio", "repeated_setbacks", "milestone_stalled"]);
+    assert.deepEqual(before.triggerReasons, ["repeated_setbacks", "milestone_stalled"]);
     tracker.consumeVisitedDirty({ force: true });
     const consumed = tracker.consumeMacroRetrospective()!;
     assert.deepEqual(consumed.approachLedger, before.approachLedger);
@@ -477,6 +490,8 @@ describe("project approach expenditure", () => {
     tracker.consumeMacroRetrospective();
     consumed.restore();
     assert.equal(tracker.peekMacroRetrospective(), undefined, "an already restored receipt cannot resurrect another consumption");
+    tracker.recordSetback();
+    tracker.recordSetback();
     for (const [at, since, pending] of [[40, 1, false], [50, 2, false], [60, 3, true]] as const) {
       finishChild(tracker, project, at);
       assert.equal(tracker.readApproachLedger()?.stagesSinceLastRetrospective, since);
@@ -3083,15 +3098,25 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
     workspace({ workspaceId, goalKind, parentWorkspaceId: project.workspaceId });
 
   it("reports a duration-channel retrospective on one long open stage without three closed stages", () => {
-    const tracker = createGoalProgressTracker({ sessionKey: "duration-single-stage" });
+    const checkpoints: boolean[] = [];
+    const tracker = createGoalProgressTracker({
+      sessionKey: "duration-single-stage",
+      onMacroRetrospectiveCheckpoint: (ctx) => {
+        checkpoints.push(ctx.durationGate);
+      },
+    });
     const stage = stageOf("long-gather", "gathering");
     tracker.observeWorld({ workspace: stage, parentProject: project, at: 0 });
+    tracker.recordSetback();
+    tracker.recordSetback();
     tracker.recordRun({ workspace: stage, parentProject: project, at: 30 * MINUTE, hasToolCalls: true });
     assert.equal(tracker.peekMacroRetrospective(30 * MINUTE), undefined, "30m stays below the 45m duration gate");
+    assert.equal(checkpoints.length, 0);
     tracker.recordRun({ workspace: stage, parentProject: project, at: 45 * MINUTE, hasToolCalls: true });
     const fact = tracker.readApproachLedger()!;
     assert.deepEqual([fact.closedStagesWithoutMilestone, fact.totalOnlineMs], [0, 2_700_000]);
-    assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, ["high_rework_ratio"]);
+    assert.deepEqual(checkpoints, [true]);
+    assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, ["repeated_setbacks"]);
   });
 
   it("reports stage_stalled on a long open general stage once twenty tool runs have passed", () => {
@@ -3126,13 +3151,17 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
     const tracker = createGoalProgressTracker({ sessionKey: "duration-cooldown" });
     const stage = stageOf("long-gather", "gathering");
     tracker.observeWorld({ workspace: stage, parentProject: project, at: 0 });
+    tracker.recordSetback();
+    tracker.recordSetback();
     tracker.recordRun({ workspace: stage, parentProject: project, at: 45 * MINUTE, hasToolCalls: true });
-    assert.deepEqual(tracker.consumeMacroRetrospective()?.triggerReasons, ["high_rework_ratio"]);
+    assert.deepEqual(tracker.consumeMacroRetrospective()?.triggerReasons, ["repeated_setbacks"]);
     assert.equal(tracker.peekMacroRetrospective(), undefined, "consumed");
+    tracker.recordSetback();
+    tracker.recordSetback();
     tracker.recordRun({ workspace: stage, parentProject: project, at: 46 * MINUTE, hasToolCalls: true });
     assert.equal(tracker.peekMacroRetrospective(), undefined, "one online minute is below the 45-minute cooldown");
     tracker.recordRun({ workspace: stage, parentProject: project, at: 90 * MINUTE, hasToolCalls: true });
-    assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, ["high_rework_ratio"],
+    assert.deepEqual(tracker.peekMacroRetrospective()?.triggerReasons, ["repeated_setbacks"],
       "45 further online minutes elapse the cooldown");
   });
 
@@ -3140,6 +3169,8 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
     const tracker = createGoalProgressTracker({ sessionKey: "duration-restore" });
     const stage = stageOf("long-gather", "gathering");
     tracker.observeWorld({ workspace: stage, parentProject: project, at: 0 });
+    tracker.recordSetback();
+    tracker.recordSetback();
     tracker.recordRun({ workspace: stage, parentProject: project, at: 45 * MINUTE, hasToolCalls: true });
     const before = tracker.peekMacroRetrospective()!.triggerReasons;
     const consumed = tracker.consumeMacroRetrospective()!;
@@ -3155,6 +3186,8 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
     const tracker = createGoalProgressTracker({ sessionKey: "duration-persist" });
     const stage = stageOf("long-gather", "gathering");
     tracker.observeWorld({ workspace: stage, parentProject: project, at: 0 });
+    tracker.recordSetback();
+    tracker.recordSetback();
     tracker.recordRun({ workspace: stage, parentProject: project, at: 45 * MINUTE, hasToolCalls: true });
     tracker.consumeMacroRetrospective();
     const file = JSON.parse(JSON.stringify(tracker.exportExplorationLedger(45 * MINUTE)));
@@ -3622,12 +3655,14 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
     tracker.observeWorld({ workspace: stage1, parentProject: null, at: 0 });
     assert.equal(tracker.readApproachLedger(0)?.projectWorkspaceId, STANDALONE_APPROACH_SCOPE_ID);
     assert.equal(tracker.peekMacroRetrospective(0), undefined);
+    tracker.recordSetback();
+    tracker.recordSetback();
     tracker.recordRun({ workspace: stage1, parentProject: null, at: 45 * MINUTE, hasToolCalls: true });
-    assert.deepEqual(tracker.peekMacroRetrospective(45 * MINUTE)?.triggerReasons, ["high_rework_ratio"]);
+    assert.deepEqual(tracker.peekMacroRetrospective(45 * MINUTE)?.triggerReasons, ["repeated_setbacks"]);
     const saved = JSON.parse(JSON.stringify(tracker.exportExplorationLedger(45 * MINUTE)));
     const restored = createGoalProgressTracker({ sessionKey: "standalone-restored", ...parseExplorationLedgerFile(saved) });
     assert.equal(restored.readApproachLedger(45 * MINUTE)?.projectWorkspaceId, STANDALONE_APPROACH_SCOPE_ID);
-    assert.deepEqual(restored.peekMacroRetrospective(45 * MINUTE)?.triggerReasons, ["high_rework_ratio"]);
+    assert.deepEqual(restored.peekMacroRetrospective(45 * MINUTE)?.triggerReasons, ["repeated_setbacks"]);
     const consumed = tracker.consumeMacroRetrospective(45 * MINUTE);
     assert.ok(consumed);
     assert.equal(tracker.peekMacroRetrospective(45 * MINUTE), undefined);
@@ -3637,6 +3672,7 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
     for (const [idx, at] of [0, 10, 20].entries()) {
       const s = standaloneStage(`ws_s${idx + 1}`, "gathering", at);
       multi.observeWorld({ workspace: s, parentProject: null, at });
+      if (idx < 2) multi.recordSetback();
       multi.observeWorld({
         workspace: null,
         previousWorkspace: { ...s, lifecycle: "closed", updatedAt: at + 5 },
@@ -3645,11 +3681,20 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
       });
     }
     assert.equal(multi.readApproachLedger(30)?.closedStagesWithoutMilestone, 3);
-    assert.deepEqual(multi.peekMacroRetrospective(30)?.triggerReasons, ["high_rework_ratio"]);
+    assert.deepEqual(multi.peekMacroRetrospective(30)?.triggerReasons, ["repeated_setbacks"]);
 
     // 2. Restoring a pre-fix persisted standalone activeStage seeds already-observed online time (minus offline gaps) once.
+    const upgradeCheckpoints: Array<{ reworkMs: number; commuteM: number; movementMs: number; durationGate: boolean }> = [];
     const upgraded = createGoalProgressTracker({
       sessionKey: "standalone-upgrade",
+      onMacroRetrospectiveCheckpoint: (ctx) => {
+        upgradeCheckpoints.push({
+          reworkMs: ctx.approachLedger.reworkAndUpkeepOnlineMs,
+          commuteM: ctx.approachLedger.totalKnownCommuteM,
+          movementMs: ctx.approachLedger.totalMovementOnlineMs,
+          durationGate: ctx.durationGate,
+        });
+      },
       initialActiveStage: {
         workspaceId: "ws_legacy_solo",
         horizon: "stage",
@@ -3688,7 +3733,13 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
     assert.equal(seeded.totalOnlineMs, 50 * MINUTE, "70m elapsed minus 20m offline gap = 50m online");
     assert.equal(seeded.totalMovementOnlineMs, 50 * MINUTE);
     assert.equal(seeded.totalKnownCommuteM, 1_800);
-    assert.deepEqual(upgraded.peekMacroRetrospective(70 * MINUTE, offlineIntervals)?.triggerReasons, ["high_rework_ratio", "high_commute_ratio"]);
+    assert.equal(upgraded.peekMacroRetrospective(70 * MINUTE, offlineIntervals), undefined, "bare core tracker never fires adapter domain reasons");
+    assert.deepEqual(upgradeCheckpoints.at(-1), {
+      reworkMs: 50 * MINUTE,
+      commuteM: 1_800,
+      movementMs: 50 * MINUTE,
+      durationGate: true,
+    });
 
     // 3. Transitions: standalone -> real project -> explicit parentProject:null back to standalone -> foreign parent clears.
     const realProject = workspace({
@@ -4042,9 +4093,13 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
       if (tc.legacyStripBaseline) {
         delete exported.approachLedger.setbacksAtLastRetrospective;
       }
+      const checkpoints: Array<{ stageCountGate: boolean; durationGate: boolean }> = [];
       tracker = createGoalProgressTracker({
         sessionKey: `hist-setback-resumed-${tc.label}`,
         ...parseExplorationLedgerFile(exported),
+        onMacroRetrospectiveCheckpoint: (ctx) => {
+          checkpoints.push({ stageCountGate: ctx.stageCountGate, durationGate: ctx.durationGate });
+        },
       });
       const s2 = stageWith("s2", "gathering");
       tracker.observeWorld({ workspace: s2, parentProject: projectWith("app_1"), at: 45 * MINUTE });
@@ -4052,30 +4107,35 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
         tracker.recordSetback({ summary: `fresh ${i + 1}` });
       }
       tracker.recordRun({ workspace: s2, parentProject: projectWith("app_1"), at: 90 * MINUTE, hasToolCalls: true });
+      assert.equal(checkpoints.length > 0 && checkpoints.at(-1)?.durationGate === true, true, `${tc.label}: duration checkpoint opened`);
       const second = tracker.peekMacroRetrospective(90 * MINUTE);
-      assert.ok(second, `${tc.label}: duration cooldown review fires on high_rework_ratio`);
       assert.equal(
-        second.triggerReasons.includes("repeated_setbacks"),
+        second?.triggerReasons.includes("repeated_setbacks") ?? false,
         tc.expectRepeatedSetbacks,
-        `${tc.label}: triggerReasons=${JSON.stringify(second.triggerReasons)}`
+        `${tc.label}: triggerReasons=${JSON.stringify(second?.triggerReasons)}`
       );
     }
 
-    // 2. Commitment shield protects fresh open stages, recent checklist progress, vertical shaft descent,
-    // and single-trip low runway from mid-stage duration interruptions, while allowing stage-closure & stalled triggers.
+    // 2. Commitment shield protects fresh open stages, recent checklist progress, and vertical shaft descent
+    // from mid-stage duration interruptions (both built-ins and checkpoint hooks), while allowing stage closure.
     const shieldCases: ReadonlyArray<{
       readonly label: string;
-      readonly scenario: "fresh_stage" | "recent_checklist" | "vertical_shaft" | "low_runway_mid_stage" | "closed_stage_boundary";
+      readonly scenario: "fresh_stage" | "recent_checklist" | "vertical_shaft" | "closed_stage_boundary";
       readonly expectRetrospective: boolean;
     }> = [
       { label: "fresh open stage (<15m) shielded from duration interruption", scenario: "fresh_stage", expectRetrospective: false },
       { label: "recent checklist progress (<10m) shields open stage from duration interruption", scenario: "recent_checklist", expectRetrospective: false },
       { label: "active vertical shaft descent shields open stage even at 46m without horizontal movement", scenario: "vertical_shaft", expectRetrospective: false },
-      { label: "low single-trip verifiedStageRunway does not fire mid-stage on duration gate", scenario: "low_runway_mid_stage", expectRetrospective: false },
       { label: "closing the stage ends shield so retrospective fires cleanly at stage boundary", scenario: "closed_stage_boundary", expectRetrospective: true },
     ];
     for (const tc of shieldCases) {
-      const tracker = createGoalProgressTracker({ sessionKey: `shield-${tc.scenario}` });
+      let checkpointHits = 0;
+      const tracker = createGoalProgressTracker({
+        sessionKey: `shield-${tc.scenario}`,
+        onMacroRetrospectiveCheckpoint: () => {
+          checkpointHits += 1;
+        },
+      });
       const proj = projectWith("app_1");
       if (tc.scenario === "fresh_stage" || tc.scenario === "closed_stage_boundary") {
         // Accumulate 40m of prior gathering work in stage 1, then open stage 2 at t=40m.
@@ -4086,10 +4146,10 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
         tracker.observeWorld({ workspace: s2, parentProject: proj, at: 40 * MINUTE });
         if (tc.scenario === "fresh_stage") {
           tracker.recordRun({ workspace: s2, parentProject: proj, at: 46 * MINUTE, hasToolCalls: true });
-          assert.equal(tracker.peekMacroRetrospective(46 * MINUTE) !== undefined, false, tc.label);
+          assert.equal(checkpointHits, 0, `${tc.label}: commitment shield suppresses checkpoint hook`);
         } else {
           tracker.recordRun({ workspace: null, previousWorkspace: { ...s2, lifecycle: "closed" }, parentProject: proj, at: 46 * MINUTE, hasToolCalls: true });
-          assert.equal(tracker.peekMacroRetrospective(46 * MINUTE) !== undefined, true, tc.label);
+          assert.equal(checkpointHits > 0, true, `${tc.label}: closing stage opens checkpoint hook`);
         }
       } else if (tc.scenario === "recent_checklist") {
         const s1 = stageWith("s1", "gathering", false, 0);
@@ -4097,11 +4157,11 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
         const s1Done = stageWith("s1", "gathering", true, 40 * MINUTE);
         tracker.recordRun({ workspace: s1Done, parentProject: proj, at: 40 * MINUTE, hasToolCalls: true });
         tracker.recordRun({ workspace: s1Done, parentProject: proj, at: 46 * MINUTE, hasToolCalls: true });
-        assert.equal(tracker.peekMacroRetrospective(46 * MINUTE) !== undefined, false, tc.label);
-        // After 10m without further progress, shield expires and high_rework_ratio fires.
+        assert.equal(checkpointHits, 0, `${tc.label}: recent checklist shields checkpoint hook`);
+        // After 10m without further progress, shield expires and duration checkpoint opens.
         tracker.recordRun({ workspace: s1Done, parentProject: proj, at: 51 * MINUTE, hasToolCalls: true });
-        assert.deepEqual(tracker.peekMacroRetrospective(51 * MINUTE)?.triggerReasons, ["high_rework_ratio"], `${tc.label}: fires after grace expires`);
-      } else if (tc.scenario === "vertical_shaft") {
+        assert.equal(checkpointHits > 0, true, `${tc.label}: checkpoint opens after grace expires`);
+      } else {
         const shaft = stageWith("shaft", "gathering");
         tracker.observeWorld({ workspace: shaft, parentProject: proj, currentSpace: "overworld", currentPosition: [0, 64, 0], at: 0 });
         // Pre-visit the surface horizontal sector in an earlier coordinate observation so only vertical bands are new.
@@ -4115,24 +4175,7 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
             hasToolCalls: true,
           });
         }
-        assert.equal(tracker.peekMacroRetrospective(48 * MINUTE) !== undefined, false, tc.label);
-      } else {
-        // low_runway_mid_stage: exploration stage with 0 rework, low carried stock (<1.5 stage runway) at 46m.
-        const exp = stageWith("exp", "exploration");
-        tracker.observeWorld({
-          workspace: exp,
-          parentProject: proj,
-          at: 0,
-          worldLedger: { carriedCounts: new Map([["ration", 10]]) },
-        });
-        tracker.recordRun({
-          workspace: exp,
-          parentProject: proj,
-          at: 46 * MINUTE,
-          hasToolCalls: true,
-          worldLedger: { carriedCounts: new Map([["ration", 1]]) },
-        });
-        assert.equal(tracker.peekMacroRetrospective(46 * MINUTE) !== undefined, false, tc.label);
+        assert.equal(checkpointHits, 0, `${tc.label}: vertical shaft descent shields checkpoint hook`);
       }
     }
   });
@@ -4355,5 +4398,76 @@ describe("duration-channel retrospective and time-backed stagnation", () => {
     });
     assert.equal(reloaded.readApproachLedger()?.closedStagesWithoutMilestone, 3);
     assert.deepEqual(reloaded.peekMacroRetrospective()?.triggerReasons, ["expected_stages_exceeded"]);
+  });
+
+  it("filters legacy domain retrospective reasons on load, supports markMacroRetrospectiveConsumed rollback, approach reset hooks, and selective reason disabling", () => {
+    const MINUTE = 60_000;
+    const project = workspace({
+      workspaceId: "ws_proj_legacy",
+      horizon: "project",
+      approach: { id: "a1", summary: "Plan", targetMilestoneId: "m1", expectedStages: 2, declaredAt: 0 },
+      milestones: [{ id: "m1", title: "Goal", status: "active", updatedAt: 0 }],
+    });
+    const seed = createGoalProgressTracker({ sessionKey: "seed-legacy" });
+    seed.observeWorld({ workspace: project, at: 0 });
+    const baseExport = JSON.parse(JSON.stringify(seed.exportExplorationLedger(10 * MINUTE)));
+    const parsedLegacy = parseExplorationLedgerFile({
+      ...baseExport,
+      approachLedger: {
+        ...baseExport.approachLedger,
+        pendingMacroRetrospective: true,
+        pendingMacroRetrospectiveReasons: [
+          "high_rework_ratio",
+          "high_commute_ratio",
+          "low_verified_runway",
+          "repeated_setbacks",
+        ],
+      },
+    });
+    assert.ok(parsedLegacy?.initialApproachLedger);
+    assert.deepEqual(parsedLegacy.initialApproachLedger.pendingMacroRetrospectiveReasons, ["repeated_setbacks"]);
+    assert.equal(parsedLegacy.initialApproachLedger.pendingMacroRetrospective, true);
+
+    const parsedOnlyLegacy = parseExplorationLedgerFile({
+      ...baseExport,
+      approachLedger: {
+        ...baseExport.approachLedger,
+        pendingMacroRetrospective: true,
+        pendingMacroRetrospectiveReasons: ["high_rework_ratio", "low_verified_runway"],
+      },
+    });
+    assert.equal(parsedOnlyLegacy?.initialApproachLedger?.pendingMacroRetrospective, false);
+    assert.deepEqual(parsedOnlyLegacy?.initialApproachLedger?.pendingMacroRetrospectiveReasons, []);
+
+    // Selective built-in disabling, approach reset hook, and markMacroRetrospectiveConsumed + rollback.
+    let resetCalls = 0;
+    const tracker = createGoalProgressTracker({
+      sessionKey: "retro-hooks",
+      isMacroRetrospectiveReasonEnabled: (reason) => reason !== "expected_stages_exceeded",
+      onMacroRetrospectiveApproachReset: () => {
+        resetCalls += 1;
+      },
+    });
+    for (let i = 1; i <= 3; i++) {
+      const st = workspace({ workspaceId: `s${i}`, horizon: "stage", parentWorkspaceId: "ws_proj_legacy" });
+      tracker.observeWorld({ workspace: st, parentProject: project, at: i * 10 });
+      tracker.observeWorld({ workspace: { ...st, lifecycle: "closed" }, parentProject: project, at: i * 10 + 5 });
+    }
+    assert.equal(tracker.peekMacroRetrospective(40), undefined, "disabled built-in reason must not fire");
+    assert.equal(tracker.readApproachLedger(40)?.stagesSinceLastRetrospective, 3);
+
+    const mark = tracker.markMacroRetrospectiveConsumed(40);
+    assert.ok(mark);
+    assert.equal(tracker.readApproachLedger(40)?.stagesSinceLastRetrospective, 0);
+    mark.restore();
+    assert.equal(tracker.readApproachLedger(40)?.stagesSinceLastRetrospective, 3);
+
+    // Reaffirming the approach notifies onMacroRetrospectiveApproachReset.
+    const resetsBeforeReaffirm = resetCalls;
+    tracker.observeWorld({
+      workspace: { ...project, approach: { ...project.approach!, reaffirmedAt: 50 } },
+      at: 50,
+    });
+    assert.equal(resetCalls, resetsBeforeReaffirm + 1);
   });
 });

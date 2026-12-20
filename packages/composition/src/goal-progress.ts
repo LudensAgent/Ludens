@@ -24,6 +24,11 @@ import {
   type WorkspaceSpaceFrontierBearing,
   type WorkspaceSpaceFrontierEnvelope,
 } from "@ludensagent/core/context-state";
+import {
+  parseRetrospectiveCoordinatorState,
+  type PersistedRetrospectiveCoordinatorState,
+  type RetrospectiveCheckpointContext,
+} from "@ludensagent/composition/retrospective";
 
 export interface OfflineTimeInterval {
   readonly from: number;
@@ -112,10 +117,29 @@ interface ApproachStage {
 }
 
 const MACRO_RETROSPECTIVE_REASONS = [
-  "expected_stages_exceeded", "high_rework_ratio", "high_commute_ratio",
-  "repeated_setbacks", "low_verified_runway", "milestone_stalled", "stage_stalled",
+  "expected_stages_exceeded",
+  "repeated_setbacks",
+  "milestone_stalled",
+  "stage_stalled",
 ] as const;
 type MacroRetrospectiveReason = (typeof MACRO_RETROSPECTIVE_REASONS)[number];
+
+/**
+ * Legacy domain-specific retrospective reasons that previously lived inside
+ * `goal-progress.ts` before moving to Game Adapters. Accepted gracefully when
+ * deserializing older `visited-sectors.json` files and stripped on restore.
+ */
+const LEGACY_DOMAIN_RETROSPECTIVE_REASONS = new Set<string>([
+  "high_rework_ratio",
+  "high_commute_ratio",
+  "low_verified_runway",
+]);
+
+function isMacroRetrospectiveReason(
+  value: unknown
+): value is MacroRetrospectiveReason {
+  return MACRO_RETROSPECTIVE_REASONS.some((known) => known === value);
+}
 
 /** Synthetic ledger scope id for standalone stages opened without an active `horizon: "project"` parent. */
 export const STANDALONE_APPROACH_SCOPE_ID = "__standalone__";
@@ -289,6 +313,7 @@ export interface ExplorationLedgerFile {
   readonly projectRework?: PersistedProjectRework;
   readonly approachLedger?: PersistedApproachLedgerState;
   readonly durableDepletions?: ReadonlyArray<{ readonly resource: string; readonly changes: readonly DurableChange[] }>;
+  readonly retrospectiveState?: PersistedRetrospectiveCoordinatorState;
 }
 
 export interface GoalProgressTrackerOptions {
@@ -314,6 +339,28 @@ export interface GoalProgressTrackerOptions {
   readonly macroRetrospectiveStageStalledMs?: number;
   /** Minimum online time a newly opened stage is shielded from mid-stage duration/switch retrospectives unless fresh setbacks occur. */
   readonly macroRetrospectiveStageCommitmentMs?: number;
+  /**
+   * Optional per-reason filter supplied by `RetrospectiveCoordinator` so
+   * disabled built-in cognitive retrospective items never enqueue pending reasons.
+   */
+  readonly isMacroRetrospectiveReasonEnabled?: (
+    reason: MacroRetrospectiveReason
+  ) => boolean;
+  /**
+   * Optional checkpoint hook invoked whenever a stage-count or online-duration
+   * checkpoint passes commitment shielding, allowing adapter-defined domain
+   * retrospective evaluators to inspect the read-only approach ledger fact.
+   */
+  readonly onMacroRetrospectiveCheckpoint?: (
+    context: RetrospectiveCheckpointContext
+  ) => void;
+  /**
+   * Optional callback invoked when the active approach resets, switches, or
+   * is reaffirmed so checkpoint-scoped adapter proposals can be cleared.
+   */
+  readonly onMacroRetrospectiveApproachReset?: () => void;
+  /** Optional persisted state for `RetrospectiveCoordinator` loaded alongside this ledger. */
+  readonly initialRetrospectiveState?: PersistedRetrospectiveCoordinatorState;
   /** Sliding window in runs used to detect repeated unfinished stage switching. */
   readonly switchWindowRuns?: number;
   /** Unfinished stage switches within `switchWindowRuns` before emitting thrashing facts & escalating. */
@@ -879,7 +926,12 @@ function isApproachLedgerState(value: unknown): value is PersistedApproachLedger
     !optionalInt(projectApproachSwitches) || !optionalInt(projectSetbackCount) ||
     (projectInterruptedStageIds !== undefined && (!Array.isArray(projectInterruptedStageIds) || !projectInterruptedStageIds.every(id))) ||
     !Array.isArray(doneMilestoneIds) || !doneMilestoneIds.every(id) ||
-    !Array.isArray(reasons) || !reasons.every(reason => MACRO_RETROSPECTIVE_REASONS.some(known => known === reason)) ||
+    !Array.isArray(reasons) ||
+    !reasons.every(
+      (reason) =>
+        isMacroRetrospectiveReason(reason) ||
+        (typeof reason === "string" && LEGACY_DOMAIN_RETROSPECTIVE_REASONS.has(reason))
+    ) ||
     value.pendingMacroRetrospective !== (reasons.length > 0) || !Array.isArray(stages) || !Array.isArray(losses)) return false;
   const stageIds = new Set<string>();
   let closed = 0;
@@ -942,7 +994,7 @@ function parseDurableDepletions(value: unknown) {
 /** Validates and extracts persisted exploration ledger data from untrusted JSON. */
 export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrackerOptions,
   "initialVisitedSectors" | "initialSpaceOrigins" | "initialVisitedPositions" | "initialActiveStage" |
-  "initialSpaceStagnation" | "initialRecentStageNeeds" | "initialRecentClosedStages" | "initialProjectRework" | "initialDurableDepletions" | "initialApproachLedger"
+  "initialSpaceStagnation" | "initialRecentStageNeeds" | "initialRecentClosedStages" | "initialProjectRework" | "initialDurableDepletions" | "initialApproachLedger" | "initialRetrospectiveState"
 > | undefined {
   if (!isPlainRecord(raw)) return undefined;
   let initialVisitedSectors: Record<string, readonly string[]> | undefined;
@@ -1095,10 +1147,30 @@ export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrack
     }
   }
   const initialProjectRework = parseProjectRework(raw.projectRework);
-  const initialApproachLedger = isApproachLedgerState(raw.approachLedger) ? raw.approachLedger : undefined;
+  const rawApproachLedger = isApproachLedgerState(raw.approachLedger)
+    ? raw.approachLedger
+    : undefined;
+  const initialApproachLedger =
+    rawApproachLedger === undefined
+      ? undefined
+      : (() => {
+          const filteredReasons =
+            rawApproachLedger.pendingMacroRetrospectiveReasons.filter(
+              isMacroRetrospectiveReason
+            );
+          return filteredReasons.length ===
+            rawApproachLedger.pendingMacroRetrospectiveReasons.length
+            ? rawApproachLedger
+            : {
+                ...rawApproachLedger,
+                pendingMacroRetrospective: filteredReasons.length > 0,
+                pendingMacroRetrospectiveReasons: filteredReasons,
+              };
+        })();
   const initialDurableDepletions = parseDurableDepletions(raw.durableDepletions);
+  const initialRetrospectiveState = parseRetrospectiveCoordinatorState(raw.retrospectiveState);
   if (!initialVisitedSectors && !spaceOrigins.length && !visitedPositions.length && !initialActiveStage &&
-    !spaceStagnation.size && !recentStageNeeds.size && !recentClosedStages.size && !initialProjectRework && !initialDurableDepletions && !initialApproachLedger) {
+    !spaceStagnation.size && !recentStageNeeds.size && !recentClosedStages.size && !initialProjectRework && !initialDurableDepletions && !initialApproachLedger && !initialRetrospectiveState) {
     return undefined;
   }
   return {
@@ -1112,6 +1184,7 @@ export function parseExplorationLedgerFile(raw: unknown): Pick<GoalProgressTrack
     ...(initialProjectRework && { initialProjectRework }),
     ...(initialApproachLedger && { initialApproachLedger }),
     ...(initialDurableDepletions && { initialDurableDepletions }),
+    ...(initialRetrospectiveState && { initialRetrospectiveState }),
   };
 }
 
@@ -1673,6 +1746,16 @@ export interface GoalProgressTracker {
   /** Claims the pending review. Restore its reasons and cooldown if the run cannot start. */
   consumeMacroRetrospective(now?: number, offlineIntervals?: readonly OfflineTimeInterval[],
     pausedIntervals?: readonly OfflineTimeInterval[]): (MacroRetrospective & { readonly restore: () => void }) | undefined;
+  /**
+   * Advances the active approach's retrospective stage/duration/setback baseline
+   * when an adapter checkpoint proposal is consumed without any pending built-in
+   * cognitive reason, returning a rollback callback for deferred runs.
+   */
+  markMacroRetrospectiveConsumed(
+    now?: number,
+    offlineIntervals?: readonly OfflineTimeInterval[],
+    pausedIntervals?: readonly OfflineTimeInterval[]
+  ): { readonly restore: () => void } | undefined;
   signal(
     now: number,
     offlineIntervals?: readonly OfflineTimeInterval[]
@@ -1948,7 +2031,8 @@ export function createGoalProgressTracker(
     ...(initial.projectInterruptedStageIds !== undefined && {
       projectInterruptedStageIds: [...initial.projectInterruptedStageIds],
     }),
-    doneMilestoneIds: [...initial.doneMilestoneIds], pendingMacroRetrospectiveReasons: [...initial.pendingMacroRetrospectiveReasons],
+    doneMilestoneIds: [...initial.doneMilestoneIds],
+    pendingMacroRetrospectiveReasons: initial.pendingMacroRetrospectiveReasons.filter(isMacroRetrospectiveReason),
     stages: new Map(initial.stages.map(stage => [stage.workspaceId, { ...stage, detourStarts: [...stage.detourStarts] }])),
     losses: new Map(initial.losses.map(loss => [`${loss.kind}:${loss.resource}`, { ...loss }])),
   } : undefined;
@@ -2377,6 +2461,7 @@ export function createGoalProgressTracker(
   };
 
   const addReviewReason = (ledger: ApproachExpenditureLedger, reason: MacroRetrospectiveReason) => {
+    if (options.isMacroRetrospectiveReasonEnabled?.(reason) === false) return;
     if (ledger.pendingMacroRetrospectiveReasons.includes(reason)) return;
     ledger.pendingMacroRetrospectiveReasons = [...ledger.pendingMacroRetrospectiveReasons, reason];
     stageStateDirty = true;
@@ -2451,28 +2536,22 @@ export function createGoalProgressTracker(
       const limit = approach.reaffirmedAtStageCount === undefined ? expectedStages : approach.reaffirmedAtStageCount + Math.max(2, expectedStages);
       if (closedStagesWithoutMilestone > limit) addReviewReason(approach, "expected_stages_exceeded");
     }
-    if (stageCountGate || durationGate) {
-      const duration = Math.max(1, fact.totalOnlineMs);
-      if (fact.reworkAndUpkeepOnlineMs / duration >= 0.45) addReviewReason(approach, "high_rework_ratio");
-      if (fact.totalMovementOnlineMs / duration >= 0.5 && fact.totalKnownCommuteM >= 1_000) addReviewReason(approach, "high_commute_ratio");
-    }
     if (hasFreshRepeatedSetbacks) {
       addReviewReason(approach, "repeated_setbacks");
     }
     if (projectSwitchGate) addReviewReason(approach, "milestone_stalled");
-    // Only evaluate low_verified_runway at a multi-stage boundary; never interrupt an active stage over single-trip carry counts.
-    if (
-      stageCountGate &&
-      fact.topLosses.some(
-        loss => loss.verifiedStageRunway !== undefined && loss.verifiedStageRunway < 1.5
-      )
-    ) {
-      addReviewReason(approach, "low_verified_runway");
-    }
     if (!suppressStalledForExpansion && trackedWorkspaceId !== null && trackedHorizon !== "project" && !trackedChecklistComplete &&
       lastProgressAt !== undefined && runsSinceLastProgress >= stagnationTimeMinRuns &&
       computeOnlineElapsedMs(lastProgressAt, at, gaps) >= macroRetroStageStalledMs) {
       addReviewReason(approach, "stage_stalled");
+    }
+    if (stageCountGate || durationGate) {
+      options.onMacroRetrospectiveCheckpoint?.({
+        at,
+        stageCountGate,
+        durationGate,
+        approachLedger: fact,
+      });
     }
   };
   const peekMacroRetrospective: GoalProgressTracker["peekMacroRetrospective"] = (now, offline, paused) => {
@@ -2567,6 +2646,7 @@ export function createGoalProgressTracker(
         affectCoveredThroughRun = -1;
         approachVisit = undefined;
         stageStateDirty = true;
+        options.onMacroRetrospectiveApproachReset?.();
       } else if (previousScope.doneMilestoneIds.length !== doneMilestoneIds.length) {
         previousScope.doneMilestoneIds = doneMilestoneIds;
         stageStateDirty = true;
@@ -2593,6 +2673,7 @@ export function createGoalProgressTracker(
         approach = undefined;
         approachVisit = undefined;
         stageStateDirty = true;
+        options.onMacroRetrospectiveApproachReset?.();
       }
       if (!approach && !project && isStandaloneOpenStage) {
         approach = {
@@ -2709,6 +2790,7 @@ export function createGoalProgressTracker(
       ledger.pendingMacroRetrospectiveReasons = ledger.pendingMacroRetrospectiveReasons
         .filter(reason => reason !== "expected_stages_exceeded" && reason !== "stage_stalled" && reason !== "repeated_setbacks");
       stageStateDirty = true;
+      options.onMacroRetrospectiveApproachReset?.();
     }
     if (childHere) {
       // Refresh the linkage even during an ongoing visit so an updated
@@ -3372,6 +3454,45 @@ export function createGoalProgressTracker(
         stageStateDirty = true;
       } };
     },
+    markMacroRetrospectiveConsumed(now, offline, paused) {
+      if (!approach) return undefined;
+      const fact = readApproachLedger(now, offline, paused);
+      if (!fact) return undefined;
+      const ledger = approach;
+      const {
+        lastRetrospectiveAtStageCount,
+        lastRetrospectiveAtOnlineMs: previousLastRetrospectiveAtOnlineMs,
+        lastRetrospectiveAtProjectOnlineMs:
+          previousLastRetrospectiveAtProjectOnlineMs,
+        setbacksAtLastRetrospective: previousSetbacksAtLastRetrospective,
+      } = ledger;
+      const previousAffectCoverage = affectCoveredThroughRun;
+      const previousSetbackSinceLastRetrospective = setbackSinceLastRetrospective;
+      ledger.lastRetrospectiveAtStageCount = fact.closedStagesWithoutMilestone;
+      ledger.lastRetrospectiveAtOnlineMs = fact.totalOnlineMs;
+      ledger.lastRetrospectiveAtProjectOnlineMs =
+        fact.projectSinceLastMilestone?.onlineMs ?? fact.totalOnlineMs;
+      ledger.setbacksAtLastRetrospective =
+        fact.projectSinceLastMilestone?.setbacks ?? fact.setbackCount;
+      setbackSinceLastRetrospective = false;
+      affectCoveredThroughRun = observedRuns + 1;
+      stageStateDirty = true;
+      let restored = false;
+      return {
+        restore() {
+          if (restored || approach !== ledger) return;
+          restored = true;
+          ledger.lastRetrospectiveAtStageCount = lastRetrospectiveAtStageCount;
+          ledger.lastRetrospectiveAtOnlineMs = previousLastRetrospectiveAtOnlineMs;
+          ledger.lastRetrospectiveAtProjectOnlineMs =
+            previousLastRetrospectiveAtProjectOnlineMs;
+          ledger.setbacksAtLastRetrospective = previousSetbacksAtLastRetrospective;
+          affectCoveredThroughRun = previousAffectCoverage;
+          setbackSinceLastRetrospective = previousSetbackSinceLastRetrospective;
+          stageStateDirty = true;
+        },
+      };
+    },
     recordIdleWait(deltaMs) {
       if (!approach || !Number.isFinite(deltaMs) || deltaMs === 0) return;
       const next = Math.max(0, (approach.idleWaitMs ?? 0) + Math.round(deltaMs));
@@ -3948,6 +4069,7 @@ export function createGoalProgressTracker(
 
     reset() {
       clearState();
+      options.onMacroRetrospectiveApproachReset?.();
     },
   };
 }

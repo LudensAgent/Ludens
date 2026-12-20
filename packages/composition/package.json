@@ -46,6 +46,7 @@
     "./prompts": "./src/prompts.ts",
     "./reflex": "./src/reflex.ts",
     "./reflex-design": "./src/reflex-design.ts",
+    "./retrospective": "./src/retrospective.ts",
     "./session-backup": "./src/session-backup.ts",
     "./session-runtime": "./src/session-runtime.ts",
     "./session-service": "./src/session-service.ts",

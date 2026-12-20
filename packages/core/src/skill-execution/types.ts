@@ -149,6 +149,14 @@ export interface SkillExecutionToolOptions {
   readonly includeFocusRefArgument?: boolean;
   /** Called before resolution, including for retries and requests with omitted refs. */
   readonly onFocusRefObserved?: (observation: SkillFocusRefObservation) => void;
+  /**
+   * Default error policy for `skill__sequence` when the caller omits `onError`.
+   * Defaults to `"stop"` so dependent action chains halt immediately on the
+   * first failure; adapters for games where batched actions are typically
+   * independent may set `"continue"`. Persisted derived-skill IR always
+   * defaults to `"stop"` regardless of this setting.
+   */
+  readonly defaultSequenceOnError?: "stop" | "continue";
   readonly clock?: () => number;
 }
 

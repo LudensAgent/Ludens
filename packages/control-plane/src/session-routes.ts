@@ -113,6 +113,7 @@ const SESSION_UPDATE_FIELDS = new Set([
   "actionThought",
   "externalSignals",
   "supervision",
+  "retrospective",
   "profileId",
   "packageId",
   "adapterVersion",

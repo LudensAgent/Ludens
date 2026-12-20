@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
+  DEFAULT_DRIVER_CONFIG,
   DEFAULT_IDLE_HEARTBEAT_SECONDS,
   DEFAULT_PRE_PLAN_DELAY_MS,
   DEFAULT_SHORT_ACTION_WAIT_MS,
@@ -13,8 +14,11 @@ import {
   CompositionStoreError,
   createProfileStore,
   createSessionSpecStore,
+  resolveEffectiveDriverConfig,
   resolveMemoryPartition,
+  validateAdapterDefaultDriverConfig,
   validateSessionSpec,
+  type AdapterDefaultDriverConfig,
   type AgentProfileDraft,
   type SessionSpec,
   type SessionSpecStore,
@@ -1279,5 +1283,159 @@ describe("Retrospective template", () => {
       enabled: true,
       effort: "low",
     });
+  });
+});
+
+describe("AdapterDefaultDriverConfig, 3-layer driver resolution, and retrospective validation", () => {
+  const validAdapterDriver = (
+    overrides: Partial<AdapterDefaultDriverConfig> = {}
+  ): AdapterDefaultDriverConfig => ({
+    idleHeartbeatSeconds: 30,
+    maxIdleHeartbeatSeconds: 180,
+    activeWorkspaceFollowupSeconds: 0,
+    activeWorkspaceMaxIdleSeconds: 180,
+    maxScheduleWakeupSeconds: 120,
+    shortActionWaitMs: 6_000,
+    prePlanDelayMs: 0,
+    reflexEnabled: false,
+    reflexCooldownSeconds: 5,
+    idleWakeupEscalateConsecutive: 0,
+    idleWakeupEscalateWindowSeconds: 0,
+    emergencyFastRouting: false,
+    hazardQuietMs: 0,
+    hazardRecoveryFallbackMs: 0,
+    sequenceDefaultOnError: "continue",
+    ...overrides,
+  });
+
+  it("validates canonical AdapterDefaultDriverConfig and rejects missing or malformed fields", () => {
+    const validated = validateAdapterDefaultDriverConfig(
+      validAdapterDriver({
+        modeDefaults: { agent_wakeup: "deliberate" },
+        skillDerivationEnabled: true,
+      })
+    );
+    assert.equal(validated.sequenceDefaultOnError, "continue");
+    assert.equal(validated.skillDerivationEnabled, true);
+    assert.deepEqual(validated.modeDefaults, { agent_wakeup: "deliberate" });
+
+    const invalidCases: ReadonlyArray<readonly [string, unknown]> = [
+      ["missing required field", (() => {
+        const copy = { ...validAdapterDriver() } as Record<string, unknown>;
+        delete copy.sequenceDefaultOnError;
+        return copy;
+      })()],
+      ["unknown extra field", { ...validAdapterDriver(), unknownKey: 1 }],
+      ["invalid sequenceDefaultOnError", { ...validAdapterDriver(), sequenceDefaultOnError: "retry" }],
+      ["idleHeartbeatSeconds > maxIdleHeartbeatSeconds", validAdapterDriver({ idleHeartbeatSeconds: 200, maxIdleHeartbeatSeconds: 100 })],
+      ["negative hazardQuietMs", validAdapterDriver({ hazardQuietMs: -1 })],
+    ];
+    for (const [label, candidate] of invalidCases) {
+      assert.throws(
+        () => validateAdapterDefaultDriverConfig(candidate),
+        CompositionStoreError,
+        label
+      );
+    }
+  });
+
+  it("merges DEFAULT_DRIVER_CONFIG <- adapterDefault <- specDriver across 3 layers", () => {
+    const adapterDefault = validAdapterDriver({
+      modeDefaults: { agent_wakeup: "deliberate", execution_completed: "fast" },
+      skillDerivationEnabled: false,
+    });
+    const resolved = resolveEffectiveDriverConfig(adapterDefault, {
+      idleHeartbeatSeconds: 45,
+      sequenceDefaultOnError: "stop",
+      modeDefaults: { execution_completed: "deliberate" },
+    });
+    assert.equal(resolved.idleHeartbeatSeconds, 45);
+    assert.equal(resolved.maxIdleHeartbeatSeconds, 180);
+    assert.equal(resolved.activeWorkspaceFollowupSeconds, 0);
+    assert.equal(resolved.reflexEnabled, false);
+    assert.equal(resolved.emergencyFastRouting, false);
+    assert.equal(resolved.sequenceDefaultOnError, "stop");
+    assert.equal(resolved.modeDefaults.agent_wakeup, "deliberate");
+    assert.equal(resolved.modeDefaults.execution_completed, "deliberate");
+
+    // Sparse operator override of maxIdleHeartbeatSeconds below adapter idle clamps idle safely.
+    const clamped = resolveEffectiveDriverConfig(adapterDefault, {
+      maxIdleHeartbeatSeconds: 20,
+    });
+    assert.equal(clamped.idleHeartbeatSeconds, 20);
+    assert.equal(clamped.maxIdleHeartbeatSeconds, 20);
+
+    // Without adapterDefault, core defaults apply.
+    const coreOnly = resolveEffectiveDriverConfig(undefined, {});
+    assert.deepEqual(coreOnly, DEFAULT_DRIVER_CONFIG);
+  });
+
+  it("validates and round-trips new DriverConfig fields and SessionSpec.retrospective", async () => {
+    await withDataDir(async (dataDir) => {
+      const store = createSessionSpecStore({ dataDir, clock: () => CLOCK });
+      const created = await store.create(
+        sessionSpec({
+          driver: {
+            idleHeartbeatSeconds: 20,
+            maxIdleHeartbeatSeconds: 120,
+            activeWorkspaceFollowupSeconds: 0,
+            activeWorkspaceMaxIdleSeconds: 60,
+            maxScheduleWakeupSeconds: 300,
+            idleWakeupEscalateConsecutive: 0,
+            idleWakeupEscalateWindowSeconds: 0,
+            emergencyFastRouting: false,
+            hazardQuietMs: 0,
+            hazardRecoveryFallbackMs: 0,
+            sequenceDefaultOnError: "continue",
+          },
+          retrospective: {
+            enabled: true,
+            items: {
+              "builtin.stage_stalled": false,
+              "adapter.custom": true,
+            },
+            minIntervalMs: 300_000,
+            builtInThresholds: {
+              minOnlineMs: 1_800_000,
+              cooldownOnlineMs: 900_000,
+              stageStalledMs: 600_000,
+            },
+          },
+        }),
+        { profileId: "alpha", memoryScope: "per_world", revision: 1 }
+      );
+      assert.equal(created.driver.sequenceDefaultOnError, "continue");
+      assert.equal(created.driver.activeWorkspaceFollowupSeconds, 0);
+      assert.deepEqual(created.retrospective, {
+        enabled: true,
+        items: { "builtin.stage_stalled": false, "adapter.custom": true },
+        minIntervalMs: 300_000,
+        builtInThresholds: {
+          minOnlineMs: 1_800_000,
+          cooldownOnlineMs: 900_000,
+          stageStalledMs: 600_000,
+        },
+      });
+      assert.deepEqual(await store.get("session-1"), created);
+    });
+
+    const invalidRetroCases: ReadonlyArray<readonly [string, unknown]> = [
+      ["unknown retrospective key", { bogus: true }],
+      ["non-boolean item toggle", { items: { "builtin.stage_stalled": "yes" } }],
+      ["negative minIntervalMs", { minIntervalMs: -1 }],
+      ["unknown builtInThresholds key", { builtInThresholds: { extra: 100 } }],
+      ["zero stageStalledMs", { builtInThresholds: { stageStalledMs: 0 } }],
+    ];
+    for (const [label, retro] of invalidRetroCases) {
+      assert.throws(
+        () =>
+          validateSessionSpec({
+            ...sessionSpec(),
+            retrospective: retro as never,
+          }),
+        CompositionStoreError,
+        label
+      );
+    }
   });
 });

@@ -726,6 +726,9 @@ function specWithOverrides(
     ...(persisted.supervision === undefined
       ? {}
       : { supervision: persisted.supervision }),
+    ...(persisted.retrospective === undefined
+      ? {}
+      : { retrospective: persisted.retrospective }),
   };
 }
 

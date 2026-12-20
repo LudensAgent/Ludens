@@ -121,10 +121,13 @@ function observableModule(
     readonly secretFields?: readonly string[];
     readonly onBaseInvoke?: () => void;
     readonly resourceMetrics?: import("@ludensagent/core/context-state").ResourceMetricCatalog;
+    readonly moduleOverrides?: Partial<GameAdapterModule>;
+    readonly bindRetrospectiveHook?: GameAdapterHost["bindRetrospectiveHook"];
   } = {}
 ): GameAdapterModule {
   return {
     ...REFERENCE,
+    ...(options.moduleOverrides ?? {}),
     ...(options.secretFields === undefined
       ? {}
       : { secretFields: options.secretFields }),
@@ -133,6 +136,12 @@ function observableModule(
       hosts.push(host);
       return new Proxy(host, {
         get(target, property, receiver) {
+          if (
+            property === "bindRetrospectiveHook" &&
+            options.bindRetrospectiveHook !== undefined
+          ) {
+            return options.bindRetrospectiveHook;
+          }
           if (property === "eventSource" && options.eventSource) return options.eventSource;
           if (property === "eventSource" && options.stripEventSource === true) {
             return undefined;
@@ -245,6 +254,8 @@ async function fixture(
       l4: Awaited<ReturnType<typeof createDeploymentStores>>["l4"]
     ) => Awaited<ReturnType<typeof createDeploymentStores>>["l4"];
     readonly resourceMetrics?: import("@ludensagent/core/context-state").ResourceMetricCatalog;
+    readonly moduleOverrides?: Partial<GameAdapterModule>;
+    readonly bindRetrospectiveHook?: GameAdapterHost["bindRetrospectiveHook"];
   } = {}
 ): Promise<Fixture> {
   const dir = await mkdtemp(join(tmpdir(), "ludens-service-"));
@@ -299,6 +310,12 @@ async function fixture(
       ...(options.resourceMetrics === undefined
         ? {}
         : { resourceMetrics: options.resourceMetrics }),
+      ...(options.moduleOverrides === undefined
+        ? {}
+        : { moduleOverrides: options.moduleOverrides }),
+      ...(options.bindRetrospectiveHook === undefined
+        ? {}
+        : { bindRetrospectiveHook: options.bindRetrospectiveHook }),
     }),
   ]);
   const stateStore = createPackageStateStore({
@@ -10851,6 +10868,165 @@ describe("Unified non-urgent completion escalation", () => {
       healedLedger.approachLedger?.stages.find((s) => s.workspaceId === susp.workspaceId)?.closed,
       true,
       "startup must self-heal already-closed workspaces that still had closed=false in visited-sectors.json"
+    );
+  });
+
+  it("keeps spec.json sparse while resolving 3-layer effectiveDriver, binds/unbinds adapter retrospective hook, honors zero hazard quiet, and preserves retrospective on update", async (t) => {
+    const adapterDriver = {
+      idleHeartbeatSeconds: 30,
+      maxIdleHeartbeatSeconds: 180,
+      activeWorkspaceFollowupSeconds: 0,
+      activeWorkspaceMaxIdleSeconds: 120,
+      maxScheduleWakeupSeconds: 300,
+      shortActionWaitMs: 6_000,
+      prePlanDelayMs: 0,
+      reflexEnabled: false,
+      reflexCooldownSeconds: 5,
+      idleWakeupEscalateConsecutive: 0,
+      idleWakeupEscalateWindowSeconds: 0,
+      emergencyFastRouting: false,
+      hazardQuietMs: 0,
+      hazardRecoveryFallbackMs: 0,
+      sequenceDefaultOnError: "continue" as const,
+      modeDefaults: { agent_wakeup: "deliberate" as const },
+    };
+    let boundHandle: import("@ludensagent/composition/retrospective").RetrospectiveTriggerHandle | undefined;
+    let unbindCalls = 0;
+    const fx = await fixture({
+      moduleOverrides: {
+        defaultDriver: adapterDriver,
+        retrospectiveItems: [
+          {
+            id: "adapter.deficit",
+            label: "Deficit",
+            description: "Negative net balance.",
+            defaultEnabled: true,
+          },
+        ],
+        defaultRetrospective: {
+          enabled: true,
+          items: { "builtin.stage_stalled": false },
+        },
+      },
+      bindRetrospectiveHook: (_binding, handle) => {
+        boundHandle = handle;
+        return () => {
+          unbindCalls += 1;
+        };
+      },
+    });
+    t.after(() => fx.cleanup());
+    await seedProfile(fx);
+
+    const key = "session-3layer";
+    await fx.service.createSession(
+      spec({
+        sessionKey: key,
+        driver: { idleHeartbeatSeconds: 45 },
+        retrospective: { minIntervalMs: 5_000 },
+      })
+    );
+
+    // Persisted spec.json remains sparse — adapter defaults are NOT baked into spec.json!
+    const persisted = await fx.service.spec(key);
+    assert.deepEqual(persisted?.driver, { idleHeartbeatSeconds: 45 });
+    assert.deepEqual(persisted?.retrospective, { minIntervalMs: 5_000 });
+
+    // effectiveDriver resolves all 3 layers (Core <- Adapter <- Session).
+    const resolved = await fx.service.effectiveDriver?.(key);
+    assert.equal(resolved?.idleHeartbeatSeconds, 45);
+    assert.equal(resolved?.maxIdleHeartbeatSeconds, 180);
+    assert.equal(resolved?.activeWorkspaceFollowupSeconds, 0);
+    assert.equal(resolved?.maxScheduleWakeupSeconds, 300);
+    assert.equal(resolved?.sequenceDefaultOnError, "continue");
+    assert.equal(resolved?.reflexEnabled, false);
+    assert.equal(resolved?.emergencyFastRouting, false);
+    assert.equal(resolved?.modeDefaults.agent_wakeup, "deliberate");
+
+    // updateSession preserves retrospective when omitted and updates when provided.
+    await fx.service.updateSession(key, { driver: { idleHeartbeatSeconds: 50 } });
+    assert.deepEqual((await fx.service.spec(key))?.retrospective, { minIntervalMs: 5_000 });
+    await fx.service.updateSession(key, {
+      retrospective: { minIntervalMs: 10_000, items: { "adapter.deficit": true } },
+    });
+    assert.deepEqual((await fx.service.spec(key))?.retrospective, {
+      minIntervalMs: 10_000,
+      items: { "adapter.deficit": true },
+    });
+
+    // Starting binds the adapter retrospective hook; proposals flow through peek/consume/restore.
+    await fx.service.start(key);
+    assert.ok(boundHandle, "bindRetrospectiveHook must be called on start");
+    assert.equal(
+      boundHandle.trigger({
+        itemId: "adapter.deficit",
+        reason: "deficit",
+        preferredMode: "deliberate",
+      }),
+      true
+    );
+    const peeked = fx.service.peekMacroRetrospective?.(key);
+    assert.deepEqual(peeked?.triggerReasons, ["deficit"]);
+    assert.equal(peeked?.preferredMode, "deliberate");
+    const consumed = fx.service.consumeMacroRetrospective?.(key);
+    assert.ok(consumed);
+    consumed.restore();
+    assert.deepEqual(fx.service.peekMacroRetrospective?.(key)?.triggerReasons, ["deficit"]);
+
+    // Re-entrant withMacroRetrospectiveGate preserves outer gate when nested call finishes.
+    await fx.service.withMacroRetrospectiveGate(
+      key,
+      async () => {
+        await fx.service.withMacroRetrospectiveGate(
+          key,
+          async () => {
+            assert.equal(fx.service.isRetrospectiveSafeToRun?.(key), true);
+          },
+          "deliberate"
+        );
+      },
+      "retrospective"
+    );
+
+    // Stopping unbinds the adapter retrospective hook cleanly.
+    await fx.service.stop(key);
+    assert.equal(unbindCalls, 1);
+
+    // Zero hazardQuietMs and recoveryFallbackMs never block review even after severe setback.
+    const zeroHazard = createSessionHazardTracker({
+      hazardQuietMs: 0,
+      recoveryFallbackMs: 0,
+    });
+    zeroHazard.observeSignal(
+      {
+        id: "sig-1",
+        sessionId: "ses-1",
+        gameId: "gridworld",
+        source: "adapter",
+        type: "player.died",
+        category: "status",
+        urgency: "critical",
+        timestamp: 1_000,
+        summary: "death",
+        payload: {},
+      },
+      1_000
+    );
+    assert.equal(zeroHazard.isSafeForReview(1_000), true);
+
+    // Invalid adapter defaultDriver is rejected at session creation with invalid_configuration.
+    const badFx = await fixture({
+      moduleOverrides: {
+        defaultDriver: { idleHeartbeatSeconds: 10 } as never,
+      },
+    });
+    t.after(() => badFx.cleanup());
+    await seedProfile(badFx);
+    await assert.rejects(
+      () => badFx.service.createSession(spec({ sessionKey: "session-bad-adapter" })),
+      (error: unknown) =>
+        error instanceof SessionServiceError &&
+        error.code === "invalid_configuration"
     );
   });
 });

@@ -13,24 +13,24 @@ import type { WorkspaceSpaceFrontierEnvelope } from "@ludensagent/core/context-s
 import type { MindRuntimeRunInput } from "@ludensagent/core/runtime";
 import type { SessionService } from "@ludensagent/composition/session-service";
 import {
-  DEFAULT_IDLE_HEARTBEAT_SECONDS,
-  DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS,
-  DEFAULT_PRE_PLAN_DELAY_MS,
+  DEFAULT_ACTIVE_WORKSPACE_FOLLOWUP_SECONDS,
+  DEFAULT_DRIVER_CONFIG,
   DEFAULT_SESSION_LIMITS,
+  resolveEffectiveDriverConfig,
+  type ResolvedDriverConfig,
 } from "@ludensagent/composition/profiles";
 import type { ContinuationStateSnapshot } from "@ludensagent/composition/continuation";
 import { STANDALONE_APPROACH_SCOPE_ID } from "@ludensagent/composition/goal-progress";
+import type { RetrospectivePreferredMode } from "@ludensagent/composition/retrospective";
 import type {
   ScheduledWakeup,
   WakeupStore,
 } from "@ludensagent/composition/wakeups";
 
-/** Short active-workspace follow-up interval when an analysis-only turn ends. */
-const ACTIVE_WORKSPACE_FOLLOWUP_MS = 3_000;
+/** Legacy short follow-up interval used for pending review scheduling when fast follow-up is disabled. */
+const LEGACY_REVIEW_FOLLOWUP_MS = DEFAULT_ACTIVE_WORKSPACE_FOLLOWUP_SECONDS * 1_000;
 /** Cap consecutive fast follow-ups after budget-exhausted runs to avoid runaway loops. */
 const MAX_CONSECUTIVE_BUDGET_FOLLOWUPS = 2;
-/** Cap idle heartbeat backoff while the Agent still holds an open workspace. */
-const ACTIVE_WORKSPACE_MAX_IDLE_SECONDS = 30;
 const RUN_WINDOW_MS = 3_600_000;
 
 export interface DriverTimer {
@@ -54,6 +54,7 @@ export type DriverServicePort = Pick<
   Partial<
     Pick<
       SessionService,
+      | "effectiveDriver"
       | "workspace"
       | "agenda"
       | "consumeGoalStagnationEscalation"
@@ -298,7 +299,7 @@ export function createSessionDriver(
       running: undefined,
       lastRunEndedAt: null,
       startedAt: clock(),
-      heartbeatIntervalMs: DEFAULT_IDLE_HEARTBEAT_SECONDS * 1_000,
+      heartbeatIntervalMs: DEFAULT_DRIVER_CONFIG.idleHeartbeatSeconds * 1_000,
       nextHeartbeatAt: null,
       pendingSignals: [],
       runTimestamps: [],
@@ -342,9 +343,19 @@ export function createSessionDriver(
   const prePlanQuietSince = (seenAt: number, state: DriverSession): number =>
     Math.max(seenAt, state.lastRunEndedAt ?? 0);
 
+  const resolveDriver = async (
+    sessionKey: string,
+    spec: Awaited<ReturnType<DriverServicePort["spec"]>>
+  ): Promise<ResolvedDriverConfig> =>
+    (await options.service.effectiveDriver?.(sessionKey)) ??
+    resolveEffectiveDriverConfig(undefined, spec?.driver);
+
   const runOnce = async (
     sessionKey: string,
-    input: MindRuntimeRunInput
+    input: MindRuntimeRunInput,
+    runOptions?: {
+      readonly retrospectivePreferredMode?: RetrospectivePreferredMode;
+    }
   ): Promise<string> => {
     const state = stateFor(sessionKey);
     const port = await options.service.driverPort(sessionKey);
@@ -414,7 +425,11 @@ export function createSessionDriver(
         });
         // The runtime can accept another Run while the Driver persists this one's result.
         result = retrospective && options.service.withMacroRetrospectiveGate
-          ? await options.service.withMacroRetrospectiveGate(sessionKey, run)
+          ? await options.service.withMacroRetrospectiveGate(
+              sessionKey,
+              run,
+              runOptions?.retrospectivePreferredMode
+            )
           : await run();
         signalsDelivered = true;
         if (retainedPendingSignals.length === 0) {
@@ -545,6 +560,7 @@ export function createSessionDriver(
     }
     await options.service.flushLearning?.(sessionKey);
     const spec = await options.service.spec(sessionKey);
+    const driverCfg = await resolveDriver(sessionKey, spec);
     const now = clock();
     const maxRuns =
       spec?.limits.maxRunsPerHour ?? DEFAULT_SESSION_LIMITS.maxRunsPerHour;
@@ -666,8 +682,7 @@ export function createSessionDriver(
       if (startStatus === "skipped_active_run") {
         state.pendingInitialRun = true;
       } else {
-        const baseSeconds =
-          spec?.driver.idleHeartbeatSeconds ?? DEFAULT_IDLE_HEARTBEAT_SECONDS;
+        const baseSeconds = driverCfg.idleHeartbeatSeconds;
         state.heartbeatIntervalMs = baseSeconds * 1_000;
         state.nextHeartbeatAt = clock() + state.heartbeatIntervalMs;
       }
@@ -694,8 +709,7 @@ export function createSessionDriver(
           wakeup.restore();
           state.pendingPeerChatWakeup = true;
         } else {
-          const baseSeconds =
-            spec?.driver.idleHeartbeatSeconds ?? DEFAULT_IDLE_HEARTBEAT_SECONDS;
+          const baseSeconds = driverCfg.idleHeartbeatSeconds;
           state.heartbeatIntervalMs = baseSeconds * 1_000;
           state.nextHeartbeatAt = clock() + state.heartbeatIntervalMs;
         }
@@ -740,9 +754,7 @@ export function createSessionDriver(
         if (current !== null && current.id === wakeup.id) {
           await options.wakeups.clear(sessionKey);
         }
-        const baseSeconds =
-          spec?.driver.idleHeartbeatSeconds ??
-          DEFAULT_IDLE_HEARTBEAT_SECONDS;
+        const baseSeconds = driverCfg.idleHeartbeatSeconds;
         state.heartbeatIntervalMs = baseSeconds * 1_000;
         state.nextHeartbeatAt = clock() + state.heartbeatIntervalMs;
       }
@@ -759,8 +771,7 @@ export function createSessionDriver(
         state.executionFirstSeen.set(activeExecId, seenAt);
       }
       const quietSince = prePlanQuietSince(seenAt, state);
-      const prePlanDelayMs =
-        spec?.driver.prePlanDelayMs ?? DEFAULT_PRE_PLAN_DELAY_MS;
+      const prePlanDelayMs = driverCfg.prePlanDelayMs;
       // Think-while-acting: once a long execution has been running quietly for
       // prePlanDelayMs after the latest Run ended, no Agent sleep wakeup is
       // active, and no next skill is staged yet, offer one fast, non-blocking
@@ -806,8 +817,7 @@ export function createSessionDriver(
       state.prePlannedExecutionId = null;
     }
 
-    const heartbeatSeconds =
-      spec?.driver.idleHeartbeatSeconds ?? DEFAULT_IDLE_HEARTBEAT_SECONDS;
+    const heartbeatSeconds = driverCfg.idleHeartbeatSeconds;
     if (!activeSleepWakeup && options.service.consumeMacroRetrospective &&
         typeof port.runtime.getPendingEventCount === "function") {
       // Only queued urgent events (or a pending response wakeup) outrank a
@@ -831,55 +841,109 @@ export function createSessionDriver(
           return;
         }
         const ledger = review.approachLedger;
-        const byGoalKindSummary: Record<string, {
-          stages: number;
-          avgOnlineMinutes: number;
-          avgKnownCommuteMeters: number;
-        }> = {};
-        for (const [goalKind, entry] of Object.entries(ledger.byGoalKind ?? {})) {
-          if (entry === undefined || entry.stages <= 0) continue;
-          byGoalKindSummary[goalKind] = {
-            stages: entry.stages,
-            avgOnlineMinutes:
-              Math.round((entry.onlineMs / entry.stages / 60_000) * 10) / 10,
-            avgKnownCommuteMeters: Math.round(
-              (entry.knownCommuteM ?? 0) / entry.stages
-            ),
-          };
-        }
-        const recentStagesSummary = (ledger.recentStages ?? []).map((stage) => ({
-          goalKind: stage.goalKind,
-          ...(stage.goal !== undefined && { goal: stage.goal }),
-          onlineMinutes: Math.round(stage.onlineMs / 60_000),
-          closed: stage.closed,
-        }));
-        const projectSinceSummary =
-          ledger.projectSinceLastMilestone === undefined
-            ? undefined
-            : {
-                onlineMinutes: Math.round(
-                  ledger.projectSinceLastMilestone.onlineMs / 60_000
-                ),
-                approachSwitches:
-                  ledger.projectSinceLastMilestone.approachSwitches,
-                setbacks: ledger.projectSinceLastMilestone.setbacks,
-                stagesInterruptedBySetback:
-                  ledger.projectSinceLastMilestone.stagesInterruptedBySetback,
-                ...(ledger.projectSinceLastMilestone.closedStages !== undefined && {
-                  closedStages: ledger.projectSinceLastMilestone.closedStages,
-                }),
-                ...(ledger.projectSinceLastMilestone.reworkOnlineMs !== undefined && {
-                  reworkMinutes: Math.round(
-                    ledger.projectSinceLastMilestone.reworkOnlineMs / 60_000
+        const isStandaloneScope =
+          ledger !== undefined &&
+          ledger.projectWorkspaceId === STANDALONE_APPROACH_SCOPE_ID;
+        let approachLedgerPayload: Record<string, unknown> | undefined;
+        if (ledger !== undefined) {
+          const byGoalKindSummary: Record<string, {
+            stages: number;
+            avgOnlineMinutes: number;
+            avgKnownCommuteMeters: number;
+          }> = {};
+          for (const [goalKind, entry] of Object.entries(ledger.byGoalKind ?? {})) {
+            if (entry === undefined || entry.stages <= 0) continue;
+            byGoalKindSummary[goalKind] = {
+              stages: entry.stages,
+              avgOnlineMinutes:
+                Math.round((entry.onlineMs / entry.stages / 60_000) * 10) / 10,
+              avgKnownCommuteMeters: Math.round(
+                (entry.knownCommuteM ?? 0) / entry.stages
+              ),
+            };
+          }
+          const recentStagesSummary = (ledger.recentStages ?? []).map((stage) => ({
+            goalKind: stage.goalKind,
+            ...(stage.goal !== undefined && { goal: stage.goal }),
+            onlineMinutes: Math.round(stage.onlineMs / 60_000),
+            closed: stage.closed,
+          }));
+          const projectSinceSummary =
+            ledger.projectSinceLastMilestone === undefined
+              ? undefined
+              : {
+                  onlineMinutes: Math.round(
+                    ledger.projectSinceLastMilestone.onlineMs / 60_000
                   ),
-                }),
-                ...(ledger.projectSinceLastMilestone.idleWaitMs !== undefined &&
-                  ledger.projectSinceLastMilestone.idleWaitMs >= 60_000 && {
-                    idleWaitMinutes: Math.round(
-                      ledger.projectSinceLastMilestone.idleWaitMs / 60_000
+                  approachSwitches:
+                    ledger.projectSinceLastMilestone.approachSwitches,
+                  setbacks: ledger.projectSinceLastMilestone.setbacks,
+                  stagesInterruptedBySetback:
+                    ledger.projectSinceLastMilestone.stagesInterruptedBySetback,
+                  ...(ledger.projectSinceLastMilestone.closedStages !== undefined && {
+                    closedStages: ledger.projectSinceLastMilestone.closedStages,
+                  }),
+                  ...(ledger.projectSinceLastMilestone.reworkOnlineMs !== undefined && {
+                    reworkMinutes: Math.round(
+                      ledger.projectSinceLastMilestone.reworkOnlineMs / 60_000
                     ),
                   }),
-              };
+                  ...(ledger.projectSinceLastMilestone.idleWaitMs !== undefined &&
+                    ledger.projectSinceLastMilestone.idleWaitMs >= 60_000 && {
+                      idleWaitMinutes: Math.round(
+                        ledger.projectSinceLastMilestone.idleWaitMs / 60_000
+                      ),
+                    }),
+                };
+          approachLedgerPayload = {
+            ...(isStandaloneScope
+              ? { scope: "standalone_stages" }
+              : { projectWorkspaceId: ledger.projectWorkspaceId }),
+            ...(ledger.targetMilestoneId !== undefined && { targetMilestoneId: ledger.targetMilestoneId }),
+            ...(ledger.approachId !== undefined && { approachId: ledger.approachId }),
+            ...(ledger.expectedStages !== undefined && { expectedStages: ledger.expectedStages }),
+            closedStagesWithoutMilestone: ledger.closedStagesWithoutMilestone,
+            ...(ledger.expectedStages !== undefined && ledger.expectedStages > 0 &&
+              ledger.closedStagesWithoutMilestone > ledger.expectedStages && {
+                stageBudgetOverrunRatio:
+                  Math.round((ledger.closedStagesWithoutMilestone / ledger.expectedStages) * 10) / 10,
+              }),
+            ...((ledger.reaffirmsWithoutMilestone ?? 0) > 0 && {
+              reaffirmsWithoutMilestone: ledger.reaffirmsWithoutMilestone,
+            }),
+            totalOnlineMinutes: Math.round(ledger.totalOnlineMs / 60_000),
+            reworkAndUpkeepMinutes: Math.round(ledger.reworkAndUpkeepOnlineMs / 60_000),
+            ...(ledger.idleWaitMs !== undefined && ledger.idleWaitMs >= 60_000 && {
+              idleWaitMinutes: Math.round(ledger.idleWaitMs / 60_000),
+            }),
+            knownCommuteMeters: Math.round(ledger.totalKnownCommuteM),
+            topLosses: ledger.topLosses,
+            ...(ledger.setbacksBySpace !== undefined && Object.keys(ledger.setbacksBySpace).length > 0 && {
+              setbacksBySpace: ledger.setbacksBySpace,
+            }),
+            ...(ledger.recentSetbacks !== undefined && ledger.recentSetbacks.length > 0 && {
+              recentSetbacks: ledger.recentSetbacks,
+            }),
+            ...(projectSinceSummary !== undefined && {
+              projectSinceLastMilestone: projectSinceSummary,
+            }),
+            ...(Object.keys(byGoalKindSummary).length > 0
+              ? { byGoalKind: byGoalKindSummary }
+              : {}),
+            ...(recentStagesSummary.length > 0
+              ? { recentStages: recentStagesSummary }
+              : {}),
+          };
+        }
+        const triggerProposalsPayload =
+          review.triggerProposals !== undefined && review.triggerProposals.length > 0
+            ? review.triggerProposals.map((proposal) => ({
+                itemId: proposal.itemId,
+                reason: proposal.reason,
+                ...(proposal.phase !== undefined && { phase: proposal.phase }),
+                ...(proposal.facts !== undefined && { facts: proposal.facts }),
+              }))
+            : undefined;
         let droppedAgendaAlternatives:
           | ReadonlyArray<{
               readonly id: string;
@@ -1011,52 +1075,96 @@ export function createSessionDriver(
             // Read-only agenda snapshot is best-effort; never block retrospective delivery.
           }
         }
-        const isStandaloneScope = ledger.projectWorkspaceId === STANDALONE_APPROACH_SCOPE_ID;
+        const hasDurableOrReworkSignals =
+          (durableDepletions !== undefined && durableDepletions.length > 0) ||
+          (ledger !== undefined &&
+            (ledger.reworkAndUpkeepOnlineMs > 0 ||
+              (ledger.projectSinceLastMilestone?.reworkOnlineMs ?? 0) > 0 ||
+              (ledger.setbacksBySpace !== undefined &&
+                Object.keys(ledger.setbacksBySpace).length > 0)));
+        const hasSpatialScaleSignals =
+          exploredEnvelope !== undefined ||
+          (ledger !== undefined && ledger.totalKnownCommuteM > 0);
+        const reviewContextFields: string[] = [];
+        if (triggerProposalsPayload !== undefined) {
+          reviewContextFields.push("triggerProposals");
+        }
+        if (ledger !== undefined) {
+          reviewContextFields.push(
+            "stageBudgetOverrunRatio",
+            "projectSinceLastMilestone"
+          );
+        }
+        if (hasDurableOrReworkSignals) {
+          reviewContextFields.push("durableDepletions", "setbacksBySpace");
+        }
+        if (ledger !== undefined) {
+          reviewContextFields.push("recentSetbacks");
+        }
+        if (hasSpatialScaleSignals) {
+          reviewContextFields.push("exploredEnvelope");
+        }
+        reviewContextFields.push(
+          "droppedAgendaAlternatives",
+          "openLearningOpportunities",
+          "stageCurrentMethod",
+          "stageConstraints",
+          "projectConstraints",
+          "projectAnchors",
+          "projectFindings",
+          "openAgendaItems"
+        );
+        const lastReviewField = reviewContextFields.pop();
+        const reviewFieldList =
+          lastReviewField === undefined
+            ? ""
+            : `${reviewContextFields.join(", ")}, or ${lastReviewField}`;
+        const noteSegments: string[] = [
+          `Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure, recentStages, and reaffirmsWithoutMilestone vs milestone progress (and ${reviewFieldList} when present).`,
+        ];
+        if (hasDurableOrReworkSignals) {
+          noteSegments.push(
+            "Weigh cumulative multi-stage rework and setbacksBySpace against isolated recent tool friction (1-2 failed tries) so you do not discard a viable alternative after two tries and revert to a path that has already accumulated hours of rework or dozens of setbacks. When durableDepletions shows repeated replacement of the same equipment or tool tier, or when reworkAndUpkeepMinutes / projectSinceLastMilestone.reworkMinutes dominates online time or setbacksBySpace shows repeated losses before reaching the target region/space, compare ongoing low-tier repair/replacement cost against a bounded upfront tier, capability, or infrastructure upgrade (verifying mechanics and requirements via resource__query(source:\"knowledge\"))."
+          );
+        }
+        noteSegments.push(
+          "Brief setDetour patches or unexecuted fallback items inside a stalled stage rarely break the loop — consider suspending the stalled stage, adding an explicit prerequisite milestone via milestoneOps on the parent project, and opening a dedicated bounded prerequisite stage linked via parentMilestoneId (with verifiable checklist items for missing prerequisites, capability upgrades, or reserves) before resuming the main stage so prerequisite investment is tracked as milestone progress rather than rework. Before updating context__workspace or calling reaffirmApproach:true, you may make read-only queries (resource__query for knowledge/spatial, or load cognitive-learning for cognitive__analyze) to verify game-mechanic, environment, or resource constraints and compare upfront capability/infrastructure investments against recurring per-stage losses."
+        );
+        if (hasSpatialScaleSignals || ledger !== undefined) {
+          noteSegments.push(
+            hasSpatialScaleSignals
+              ? "When stages overrun expectedStages or a search/trip repeatedly completes with empty or zero yield in the same searched area, record a scoped negative finding (searched region/condition and what was absent, without generalizing a small sample to rare/sparse targets globally) via addFindings or memory__record, update currentMethod to an unsearched area or alternative method, and explicitly check whether the blocked sub-goal is truly a hard prerequisite for downstream milestones (or can be reordered/split) and whether exploredEnvelope reach matches the target's spatial scale (or calls for multi-leg checkpointed frontier progression rather than short single-leg round-trips)."
+              : "When stages overrun expectedStages or a search/check repeatedly completes with empty or zero yield under the same condition, record a scoped negative finding via addFindings or memory__record, update currentMethod to an alternative method, and explicitly check whether the blocked sub-goal is truly a hard prerequisite for downstream milestones (or can be reordered/split)."
+          );
+        }
+        noteSegments.push(
+          "Explicitly audit persisted state: check whether recorded inferred findings or checklist tactics confused a coincidental background condition or small local scan with the direct failure mechanism, update or clear stale/disproven stageCurrentMethod (context__workspace), retire legacy or overly broad stageConstraints/projectConstraints (removeConstraintIds), disproven or outdated projectAnchors (removeAnchorIds), outdated projectFindings (removeFindingIds), superseded openAgendaItems (context__agenda drop/done), and any disproven [memory] entries (memory__retire or memory__record supersedes using the doc_... handle in Refs:). Record new hazards or preconditions as factual addFindings rather than self-imposed capability bans. On stage close with promoteToParent:true you can also pass removeAnchorIds/removeFindingIds/removeConstraintIds to clean parent project state atomically."
+        );
+        noteSegments.push(
+          skillDerivationEnabled
+            ? "If you have been repeating a multi-step procedure or reactive maneuver across stages, you may also use skill__author to distill it into a reusable multi-step derived Skill or use reflex__design to mount an event-triggered standing response; creating a Skill or reflex is optional."
+            : "If you have been repeating a reactive maneuver across stages, you may also use reflex__design to mount an event-triggered standing response; creating a reflex is optional."
+        );
+        noteSegments.push(
+          "After recording your workspace/agenda/memory cleanup and decision, stop calling tools and reply with a brief text summary to end this review turn so action tools resume immediately on the next turn."
+        );
+        if (isStandaloneScope) {
+          noteSegments.push(
+            "Note: no parent horizon:\"project\" workspace is currently open (reaffirmApproach applies only to a project workspace); update your active stage workspace or open a project workspace if you choose."
+          );
+        }
         const retroSignal = signal({
           sessionKey, kind: "macro_retrospective", source: "macro_retrospective", createdAt: now,
           summary: JSON.stringify({
             fact: "macro_retrospective",
             actionDispatchPausedForThisTurn: true,
             triggerReasons: review.triggerReasons,
-            approachLedger: {
-              ...(isStandaloneScope
-                ? { scope: "standalone_stages" }
-                : { projectWorkspaceId: ledger.projectWorkspaceId }),
-              ...(ledger.targetMilestoneId !== undefined && { targetMilestoneId: ledger.targetMilestoneId }),
-              ...(ledger.approachId !== undefined && { approachId: ledger.approachId }),
-              ...(ledger.expectedStages !== undefined && { expectedStages: ledger.expectedStages }),
-              closedStagesWithoutMilestone: ledger.closedStagesWithoutMilestone,
-              ...(ledger.expectedStages !== undefined && ledger.expectedStages > 0 &&
-                ledger.closedStagesWithoutMilestone > ledger.expectedStages && {
-                  stageBudgetOverrunRatio:
-                    Math.round((ledger.closedStagesWithoutMilestone / ledger.expectedStages) * 10) / 10,
-                }),
-              ...((ledger.reaffirmsWithoutMilestone ?? 0) > 0 && {
-                reaffirmsWithoutMilestone: ledger.reaffirmsWithoutMilestone,
-              }),
-              totalOnlineMinutes: Math.round(ledger.totalOnlineMs / 60_000),
-              reworkAndUpkeepMinutes: Math.round(ledger.reworkAndUpkeepOnlineMs / 60_000),
-              ...(ledger.idleWaitMs !== undefined && ledger.idleWaitMs >= 60_000 && {
-                idleWaitMinutes: Math.round(ledger.idleWaitMs / 60_000),
-              }),
-              knownCommuteMeters: Math.round(ledger.totalKnownCommuteM),
-              topLosses: ledger.topLosses,
-              ...(ledger.setbacksBySpace !== undefined && Object.keys(ledger.setbacksBySpace).length > 0 && {
-                setbacksBySpace: ledger.setbacksBySpace,
-              }),
-              ...(ledger.recentSetbacks !== undefined && ledger.recentSetbacks.length > 0 && {
-                recentSetbacks: ledger.recentSetbacks,
-              }),
-              ...(projectSinceSummary !== undefined && {
-                projectSinceLastMilestone: projectSinceSummary,
-              }),
-              ...(Object.keys(byGoalKindSummary).length > 0
-                ? { byGoalKind: byGoalKindSummary }
-                : {}),
-              ...(recentStagesSummary.length > 0
-                ? { recentStages: recentStagesSummary }
-                : {}),
-            },
+            ...(approachLedgerPayload !== undefined && {
+              approachLedger: approachLedgerPayload,
+            }),
+            ...(triggerProposalsPayload !== undefined && {
+              triggerProposals: triggerProposalsPayload,
+            }),
             ...(exploredEnvelope !== undefined && {
               exploredEnvelope: {
                 ...exploredEnvelope,
@@ -1080,21 +1188,20 @@ export function createSessionDriver(
             ...(projectAnchors !== undefined && { projectAnchors }),
             ...(projectFindings !== undefined && { projectFindings }),
             ...(openAgendaItems !== undefined && openAgendaItems.length > 0 && { openAgendaItems }),
-            note: "Single-turn strategic retrospective (mutating action tools are paused for this turn only and resume automatically next turn). Review cumulative stage expenditure, recentStages, and reaffirmsWithoutMilestone vs milestone progress (and stageBudgetOverrunRatio, projectSinceLastMilestone, durableDepletions, setbacksBySpace, recentSetbacks, exploredEnvelope, droppedAgendaAlternatives, openLearningOpportunities, stageCurrentMethod, stageConstraints, projectConstraints, projectAnchors, projectFindings, or openAgendaItems when present). Weigh cumulative multi-stage rework and setbacksBySpace against isolated recent tool friction (1-2 failed tries) so you do not discard a viable alternative after two tries and revert to a path that has already accumulated hours of rework or dozens of setbacks. When durableDepletions shows repeated replacement of the same equipment or tool tier, or when reworkAndUpkeepMinutes / projectSinceLastMilestone.reworkMinutes dominates online time or setbacksBySpace shows repeated losses before reaching the target region/space, compare ongoing low-tier repair/replacement cost against a bounded upfront tier, capability, or infrastructure upgrade (verifying mechanics and requirements via resource__query(source:\"knowledge\")). Brief setDetour patches or unexecuted fallback items inside a stalled stage rarely break the loop — consider suspending the stalled stage, adding an explicit prerequisite milestone via milestoneOps on the parent project, and opening a dedicated bounded prerequisite stage linked via parentMilestoneId (with verifiable checklist items for missing protection, tier upgrades, supplies, or safe access/respawn infrastructure) before resuming the main stage so prerequisite investment is tracked as milestone progress rather than rework. Before updating context__workspace or calling reaffirmApproach:true, you may make read-only queries (resource__query for knowledge/spatial, or load cognitive-learning for cognitive__analyze) to verify game-mechanic, environment, or resource constraints and compare upfront capability/infrastructure investments against recurring per-stage losses. When stages overrun expectedStages or a search/trip repeatedly completes with empty or zero yield in the same searched area, record a scoped negative finding (searched region/condition and what was absent, without generalizing a small sample to rare/sparse targets globally) via addFindings or memory__record, update currentMethod to an unsearched area or alternative method, and explicitly check whether the blocked sub-goal is truly a hard prerequisite for downstream milestones (or can be reordered/split) and whether exploredEnvelope reach matches the target's spatial scale (or calls for multi-leg checkpointed frontier progression rather than short single-leg round-trips). Explicitly audit persisted state: check whether recorded inferred findings or checklist tactics confused a coincidental background condition or small local/occluded scan with the direct failure mechanism or regional absence, update or clear stale/disproven stageCurrentMethod (context__workspace), retire legacy or overly broad stageConstraints/projectConstraints (removeConstraintIds), disproven or wrong-location projectAnchors (removeAnchorIds), outdated projectFindings (removeFindingIds), superseded or wrong-dimension openAgendaItems (context__agenda drop/done), and any disproven [memory] entries (memory__retire or memory__record supersedes using the doc_... handle in Refs:). Record new hazards or preconditions as factual addFindings rather than self-imposed capability bans. On stage close with promoteToParent:true you can also pass removeAnchorIds/removeFindingIds/removeConstraintIds to clean parent project state atomically. " +
-              (skillDerivationEnabled
-                ? "If you have been repeating a multi-step procedure or reactive maneuver across stages, you may also use skill__author to distill it into a reusable multi-step derived Skill or use reflex__design to mount an event-triggered standing response; creating a Skill or reflex is optional."
-                : "If you have been repeating a reactive maneuver across stages, you may also use reflex__design to mount an event-triggered standing response; creating a reflex is optional.") +
-              " After recording your workspace/agenda/memory cleanup and decision, stop calling tools and reply with a brief text summary to end this review turn so action tools resume immediately on the next turn." +
-              (isStandaloneScope
-                ? " Note: no parent horizon:\"project\" workspace is currently open (reaffirmApproach applies only to a project workspace); update your active stage workspace or open a project workspace if you choose."
-                : ""),
+            note: noteSegments.join(" "),
           }),
         });
         state.limited = false;
-        const retroStatus = await runOnce(sessionKey, {
-          trigger: { type: "scheduled", reason: "macro_retrospective" },
-          signals: [retroSignal],
-        });
+        const retroStatus = await runOnce(
+          sessionKey,
+          {
+            trigger: { type: "scheduled", reason: "macro_retrospective" },
+            signals: [retroSignal],
+          },
+          review.preferredMode === undefined
+            ? undefined
+            : { retrospectivePreferredMode: review.preferredMode }
+        );
         if (retroStatus === "skipped_active_run" || retroStatus === "skipped_non_quiescent") {
           review.restore();
           return;
@@ -1117,17 +1224,22 @@ export function createSessionDriver(
       (options.service.hasPendingClosedStageBoundary?.(sessionKey) ?? false);
     const unfinishedWorkspace =
       workspaceLifecycle === "open" || workspaceLifecycle === "suspended";
+    const activeWorkspaceFollowupMs =
+      driverCfg.activeWorkspaceFollowupSeconds * 1_000;
+    const fastFollowupEnabled = activeWorkspaceFollowupMs > 0;
     const budgetFollowupActive =
+      fastFollowupEnabled &&
       state.lastRunBudgetExhausted &&
       state.consecutiveBudgetFollowups < MAX_CONSECUTIVE_BUDGET_FOLLOWUPS &&
-      heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS;
+      heartbeatSeconds * 1_000 > activeWorkspaceFollowupMs;
     const fastFollowupActive =
-      ((workspaceLifecycle === "open" || pendingStageBoundary) &&
+      (fastFollowupEnabled &&
+        (workspaceLifecycle === "open" || pendingStageBoundary) &&
         state.consecutiveIdleHeartbeats < 2 &&
-        heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS) ||
+        heartbeatSeconds * 1_000 > activeWorkspaceFollowupMs) ||
       budgetFollowupActive;
     const effectiveMinWaitMs = fastFollowupActive
-      ? ACTIVE_WORKSPACE_FOLLOWUP_MS
+      ? activeWorkspaceFollowupMs
       : heartbeatSeconds * 1_000;
     const effectiveHeartbeatAt =
       state.nextHeartbeatAt === null
@@ -1136,7 +1248,7 @@ export function createSessionDriver(
           ? Math.min(
               state.nextHeartbeatAt,
               (state.lastRunEndedAt ?? state.startedAt) +
-                ACTIVE_WORKSPACE_FOLLOWUP_MS
+                activeWorkspaceFollowupMs
             )
           : state.nextHeartbeatAt;
     if (
@@ -1208,18 +1320,19 @@ export function createSessionDriver(
       state.heartbeatIntervalMs = heartbeatSeconds * 1_000;
     } else {
       state.consecutiveIdleHeartbeats += 1;
-      const maxIdleSeconds =
-        spec?.driver.maxIdleHeartbeatSeconds ??
-        DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS;
+      const maxIdleSeconds = driverCfg.maxIdleHeartbeatSeconds;
+      const activeWorkspaceMaxIdleSeconds =
+        driverCfg.activeWorkspaceMaxIdleSeconds;
       const effectiveMaxIdleSeconds = unfinishedWorkspace
-        ? Math.min(maxIdleSeconds, ACTIVE_WORKSPACE_MAX_IDLE_SECONDS)
+        ? Math.min(maxIdleSeconds, activeWorkspaceMaxIdleSeconds)
         : maxIdleSeconds;
       if (
+        fastFollowupEnabled &&
         workspaceLifecycle === "open" &&
         state.consecutiveIdleHeartbeats === 1 &&
-        heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS
+        heartbeatSeconds * 1_000 > activeWorkspaceFollowupMs
       ) {
-        state.heartbeatIntervalMs = ACTIVE_WORKSPACE_FOLLOWUP_MS;
+        state.heartbeatIntervalMs = activeWorkspaceFollowupMs;
       } else {
         state.heartbeatIntervalMs = Math.min(
           Math.max(state.heartbeatIntervalMs, heartbeatSeconds * 1_000) * 2,
@@ -1247,9 +1360,9 @@ export function createSessionDriver(
       return;
     }
     const spec = await options.service.spec(sessionKey);
+    const driverCfg = await resolveDriver(sessionKey, spec);
     const now = clock();
-    const heartbeatSeconds =
-      spec?.driver.idleHeartbeatSeconds ?? DEFAULT_IDLE_HEARTBEAT_SECONDS;
+    const heartbeatSeconds = driverCfg.idleHeartbeatSeconds;
     if (state.nextHeartbeatAt === null) {
       state.nextHeartbeatAt =
         (state.lastRunEndedAt ?? state.startedAt) +
@@ -1264,17 +1377,22 @@ export function createSessionDriver(
     const pendingStageBoundary =
       !activeSleepWakeup &&
       (options.service.hasPendingClosedStageBoundary?.(sessionKey) ?? false);
+    const activeWorkspaceFollowupMs =
+      driverCfg.activeWorkspaceFollowupSeconds * 1_000;
+    const fastFollowupEnabled = activeWorkspaceFollowupMs > 0;
     const budgetFollowupActive =
+      fastFollowupEnabled &&
       state.lastRunBudgetExhausted &&
       state.consecutiveBudgetFollowups < MAX_CONSECUTIVE_BUDGET_FOLLOWUPS;
     const fastFollowupAt =
       heartbeatSeconds > 0 &&
+      fastFollowupEnabled &&
       (((activeWorkspace || pendingStageBoundary) &&
         state.consecutiveIdleHeartbeats < 2) ||
         budgetFollowupActive) &&
-      heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS
+      heartbeatSeconds * 1_000 > activeWorkspaceFollowupMs
         ? (state.lastRunEndedAt ?? state.startedAt) +
-          ACTIVE_WORKSPACE_FOLLOWUP_MS
+          activeWorkspaceFollowupMs
         : Number.POSITIVE_INFINITY;
     const wakeupAt = wakeup?.at ?? Number.POSITIVE_INFINITY;
     let next = Math.min(
@@ -1283,8 +1401,7 @@ export function createSessionDriver(
       fastFollowupAt
     );
     let prePlanAt = Number.POSITIVE_INFINITY;
-    const prePlanDelayMs =
-      spec?.driver.prePlanDelayMs ?? DEFAULT_PRE_PLAN_DELAY_MS;
+    const prePlanDelayMs = driverCfg.prePlanDelayMs;
     const continuation = options.service.continuationState?.(sessionKey) ?? null;
     const canPrePlan = continuation !== null && continuation.queued === null;
     const pendingReview = !activeSleepWakeup && options.service.peekMacroRetrospective?.(sessionKey) !== undefined;
@@ -1320,7 +1437,12 @@ export function createSessionDriver(
         const maxRuns = spec?.limits.maxRunsPerHour ?? DEFAULT_SESSION_LIMITS.maxRunsPerHour;
         const maxFailures = spec?.limits.maxConsecutiveFailedRuns ?? DEFAULT_SESSION_LIMITS.maxConsecutiveFailedRuns;
         if (canRun(state, maxRuns, maxFailures, now)) {
-          next = Math.min(next, now + ACTIVE_WORKSPACE_FOLLOWUP_MS);
+          // A pending review must schedule independently of the idle heartbeat,
+          // so fall back to the legacy 3 s delay when fast follow-up is disabled (0).
+          const reviewDelayMs = fastFollowupEnabled
+            ? activeWorkspaceFollowupMs
+            : LEGACY_REVIEW_FOLLOWUP_MS;
+          next = Math.min(next, now + reviewDelayMs);
         } else {
           // An overdue heartbeat must not repeatedly claim and restore the same review.
           next = state.failureLimited ? now + 30_000 : (state.runTimestamps[0] ?? now) + RUN_WINDOW_MS;
@@ -1504,9 +1626,9 @@ export function createSessionDriver(
         }
       });
       const port = await options.service.driverPort(sessionKey);
-      const baseSeconds =
-        (await options.service.spec(sessionKey))?.driver
-          .idleHeartbeatSeconds ?? DEFAULT_IDLE_HEARTBEAT_SECONDS;
+      const spec = await options.service.spec(sessionKey);
+      const driverCfg = await resolveDriver(sessionKey, spec);
+      const baseSeconds = driverCfg.idleHeartbeatSeconds;
       state.heartbeatIntervalMs = baseSeconds * 1_000;
       state.unsubscribeReflex = options.service.subscribeReflexTriggers(
         sessionKey,

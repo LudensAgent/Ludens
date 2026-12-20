@@ -45,6 +45,7 @@ import {
   normalizeResourceKey,
   type OfflineTimeInterval,
 } from "@ludensagent/composition/goal-progress";
+import type { SequenceErrorPolicy } from "@ludensagent/composition/profiles";
 import { STAGE_LEDGER_GUIDE } from "@ludensagent/composition/prompts";
 import {
   createSkillLayer,
@@ -462,6 +463,23 @@ export interface CreateSessionRuntimeInput {
    * the immediate P6 handoff.
    */
   readonly shortActionWaitMs?: number;
+  /**
+   * Consecutive idle `agent_wakeup` runs without mutating action before
+   * escalating the next wakeup to `deliberate`. 0 disables consecutive-count
+   * escalation; omitted preserves 2.
+   */
+  readonly idleWakeupEscalateConsecutive?: number;
+  /**
+   * Cumulative idle sleep seconds inside the rolling 15-minute window before
+   * escalating the next `agent_wakeup` to `deliberate`. 0 disables rolling
+   * window escalation; omitted preserves 180 s.
+   */
+  readonly idleWakeupEscalateWindowSeconds?: number;
+  /**
+   * Default `onError` policy for `skill__sequence` when the Agent omits
+   * `onError`. Defaults to `"stop"`.
+   */
+  readonly defaultSequenceOnError?: SequenceErrorPolicy;
   /** Optional inspection/cancel hooks for an in-flight staged continuation or standing reflex. */
   readonly getActiveContinuation?: () => {
     readonly executionId: string;
@@ -2798,12 +2816,14 @@ export async function createSessionRuntime(
   const PLAN_CHURN_FAILURE_WINDOW_MS = 60_000;
   const FOCUS_DRIFT_TTL_MS = 300_000;
   const READ_ONLY_PROBE_SKILL_PATTERN =
-    /(?:^|[._-])(?:status|observe|inspect(?:[._-]box)?|query|list|read|find(?:[._-]item)?|facts|look)$/i;
+    /(?:^|[._-])(?:status|observe|inspect(?:[._-][a-z0-9_]+)?|query|list|read|find(?:[._-][a-z0-9_]+)?|facts|look)$/i;
   const isReadOnlyProbeSkillId = (skillId: string): boolean =>
     READ_ONLY_PROBE_SKILL_PATTERN.test(skillId);
   const IDLE_WAKEUP_WINDOW_MS = 15 * 60_000;
-  const IDLE_WAKEUP_ESCALATE_CONSECUTIVE = 2;
-  const IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS = 180;
+  const idleWakeupEscalateConsecutive =
+    input.idleWakeupEscalateConsecutive ?? 2;
+  const idleWakeupEscalateWindowSeconds =
+    input.idleWakeupEscalateWindowSeconds ?? 180;
   const IDLE_WAKEUP_ESCALATE_WINDOW_COUNT = 4;
   const IDLE_WAKEUP_ESCALATE_WINDOW_COUNT_MIN_SECONDS = 90;
   let consecutiveIdleWakeups = 0;
@@ -2842,16 +2862,36 @@ export async function createSessionRuntime(
   const hasRollingIdleWaitThreshold = (
     windowSeconds: number,
     windowCount: number
-  ): boolean =>
-    (windowCount >= IDLE_WAKEUP_ESCALATE_CONSECUTIVE &&
-      windowSeconds >= IDLE_WAKEUP_ESCALATE_WINDOW_SECONDS) ||
-    (windowCount >= IDLE_WAKEUP_ESCALATE_WINDOW_COUNT &&
-      windowSeconds >= IDLE_WAKEUP_ESCALATE_WINDOW_COUNT_MIN_SECONDS);
+  ): boolean => {
+    if (idleWakeupEscalateWindowSeconds <= 0) {
+      return false;
+    }
+    const rollingMinCount =
+      idleWakeupEscalateConsecutive > 0 ? idleWakeupEscalateConsecutive : 2;
+    const rollingCountThreshold = Math.max(
+      IDLE_WAKEUP_ESCALATE_WINDOW_COUNT,
+      rollingMinCount
+    );
+    const rollingCountMinSeconds = Math.min(
+      idleWakeupEscalateWindowSeconds,
+      Math.max(
+        IDLE_WAKEUP_ESCALATE_WINDOW_COUNT_MIN_SECONDS,
+        Math.floor(idleWakeupEscalateWindowSeconds / 2)
+      )
+    );
+    return (
+      (windowCount >= rollingMinCount &&
+        windowSeconds >= idleWakeupEscalateWindowSeconds) ||
+      (windowCount >= rollingCountThreshold &&
+        windowSeconds >= rollingCountMinSeconds)
+    );
+  };
   const shouldEscalateIdleWakeup = (
     windowSeconds: number,
     windowCount: number
   ): boolean =>
-    consecutiveIdleWakeups >= IDLE_WAKEUP_ESCALATE_CONSECUTIVE ||
+    (idleWakeupEscalateConsecutive > 0 &&
+      consecutiveIdleWakeups >= idleWakeupEscalateConsecutive) ||
     hasRollingIdleWaitThreshold(windowSeconds, windowCount);
   const resetIdleWaitStreak = (): void => {
     consecutiveIdleWakeups = 0;
@@ -5005,6 +5045,9 @@ export async function createSessionRuntime(
           ...(input.shortActionWaitMs === undefined
             ? {}
             : { terminalWaitMs: input.shortActionWaitMs }),
+          ...(input.defaultSequenceOnError === undefined
+            ? {}
+            : { defaultSequenceOnError: input.defaultSequenceOnError }),
           ...(hasPendingUrgentEvent === undefined
             ? {}
             : { shouldYieldWait: hasPendingUrgentEvent }),
