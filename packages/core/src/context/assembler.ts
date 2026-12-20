@@ -17,7 +17,6 @@ import {
   MAX_RUNTIME_GUIDANCE_CHARS,
   MAX_THINKING_GUIDANCE_CHARS,
   resolveActiveThinkingGuidance,
-  THINKING_GUIDANCE_HEADER,
 } from "@ludensagent/core/context/guidance.ts";
 import { messagesForContextSizing } from "@ludensagent/core/context/message-sizing.ts";
 import { createTokenBreakdown } from "@ludensagent/core/context/tracker.ts";
@@ -405,8 +404,7 @@ function snapshotEntry(entry: ContextEntry) {
 function renderTailFromSnapshots(
   snapshots: ReadonlyArray<ContextRunTailEntrySnapshot>,
   opening: string,
-  thinkingGuidance?: string,
-  workspaceFocusLast = false
+  thinkingGuidance?: string
 ): string {
   const runtimeRendered: string[] = [];
   const retrievedRendered: string[] = [];
@@ -452,14 +450,13 @@ function renderTailFromSnapshots(
       ].join("\n\n")
     );
   }
-  if (thinkingGuidance !== undefined) {
-    const index = workspaceFocusLast && focusRendered.length > 0 ? sections.length - 1 : sections.length;
-    sections.splice(index, 0, `${THINKING_GUIDANCE_HEADER}\n\n${thinkingGuidance}`);
-  }
   if (sections.length === 0) {
-    return "";
+    return thinkingGuidance ?? "";
   }
-  return `${opening}\n\n${sections.join("\n\n")}\n${TAIL_CLOSING}`;
+  const runtimeContext = `${opening}\n\n${sections.join("\n\n")}\n${TAIL_CLOSING}`;
+  return thinkingGuidance === undefined
+    ? runtimeContext
+    : `${runtimeContext}\n\n${thinkingGuidance}`;
 }
 
 /**
@@ -679,7 +676,7 @@ export function assembleContextForBuild(
     input.thinkingGuidance
   );
   const renderLiveTail = (snapshots: ContextRunTailEntrySnapshot[], opening: string) =>
-    renderTailFromSnapshots(snapshots, opening, activeThinkingGuidance, anchorableById.has("state:workspace-body"));
+    renderTailFromSnapshots(snapshots, opening, activeThinkingGuidance);
   const hasVolatileTail =
     volatileSnapshots.length > 0 || activeThinkingGuidance !== undefined;
 

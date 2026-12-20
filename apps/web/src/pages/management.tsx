@@ -1467,11 +1467,34 @@ function ProviderForm({
 
 export const MAX_THINKING_GUIDANCE_CHARS = 1_000;
 
-export const DEFAULT_FAST_THINKING_GUIDANCE =
-  'Keep internal thinking concise (~60-150 words): verify current facts, constraints, prior errors, and exact parameter semantics for this turn—whether acting, querying missing facts, recording key findings in workspace, or ending the turn with plain text. Avoid re-deriving unrelated future plans or repeating "Wait/Actually" loops in thinking.';
+export const DEFAULT_FAST_THINKING_GUIDANCE = [
+  "[Internal thinking cap — FAST; hidden thinking ONLY, NEVER print labels in visible reply]",
+  "Hard limit: <=60 words, 3 lines. Start hidden thinking with:",
+  "- State: <1 immediate threat, blocker, or active task; NO inventory/state recap>",
+  "- Action: <first viable action + verified args; compare <=2; NEVER recount large lists/grids or simulate spatial geometry/rules mentally>",
+  "- Emit: <tool call(s) now, or end turn if waiting>",
+  "ABORT RULE: Even if a puzzle/geometry/rule is still unsolved at 60 words, STOP thinking immediately and emit 1 read-only lookup/planner call or your first viable action.",
+].join("\n");
 
-export const DEFAULT_DELIBERATE_THINKING_GUIDANCE =
-  'Keep internal thinking focused (~100-220 words): ground decisions in current observations, active stage/checklist state, and prior failure facts; pick one concrete plan or adjustment and commit to the next tool call or plain-text conclusion. Avoid revisiting unrelated agenda items or repeating "Wait/Actually" loops.';
+export const DEFAULT_DELIBERATE_THINKING_GUIDANCE = [
+  "[Internal thinking cap — DELIBERATE; hidden thinking ONLY, NEVER print labels in visible reply]",
+  "Hard limit: <=120 words, 4 lines. Start hidden thinking with:",
+  "- Cause: <direct observed cause of setback/stall; facts only, NO recap>",
+  "- Options: <compare <=2 concrete paths; NEVER recount large lists/grids or simulate multi-step spatial geometry/mechanics in thinking>",
+  "- Commit: <chosen path + workspace update if warranted>",
+  "- Emit: <tool call(s) now; never pre-draft reply/JSON>",
+  "ABORT RULE: Even if geometry/mechanics are still unsolved at 120 words, STOP thinking immediately and delegate to 1 lookup/planner tool or test 1 bounded action. Never run past 120 words.",
+].join("\n");
+
+export const DEFAULT_RETROSPECTIVE_THINKING_GUIDANCE = [
+  "[Internal thinking cap — RETROSPECTIVE; hidden thinking ONLY, NEVER print labels in visible reply]",
+  "Mutating actions paused. Hard limit: <=160 words, 4 lines. Start hidden thinking with:",
+  "- Audit: <cross-stage rework/stalls vs macro progress; NO micro details>",
+  "- Shift: <=2 macro adjustments (continue, pivot, or prerequisite)",
+  "- Prune: <stale findings/constraints/memories to retire>",
+  "- Emit: <workspace/agenda/memory calls; never pre-draft reply>",
+  "ABORT RULE: Stop thinking immediately after Emit (<=160 words) and call tools.",
+].join("\n");
 
 const MIND_DEFAULTS = {
   fast: { reasoning: false, modelCalls: 2, toolCalls: 8, durationMs: 30_000, outputTokens: 2_048 },

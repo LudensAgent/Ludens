@@ -10,7 +10,6 @@ import { ContextError } from "@ludensagent/core/context/errors.ts";
 import {
   hasMalformedTextEncoding,
   MAX_THINKING_GUIDANCE_CHARS,
-  THINKING_GUIDANCE_HEADER,
 } from "@ludensagent/core/context/guidance.ts";
 import { SLID_HISTORY_BRIDGE_ENTRY_ID } from "@ludensagent/core/context/history-bridge.ts";
 import { contextProfileFieldIssue } from "@ludensagent/core/context/profile.ts";
@@ -729,7 +728,7 @@ export function selectContext(
       : estimator.estimateMessage({
           id: "ctx_thinking_guidance",
           role: "user",
-          content: `<runtime_context>\n\n${THINKING_GUIDANCE_HEADER}\n\n${trimmedThinkingGuidance}\n</runtime_context>`,
+          content: trimmedThinkingGuidance,
           createdAt: now,
         });
   const requiredTokens =

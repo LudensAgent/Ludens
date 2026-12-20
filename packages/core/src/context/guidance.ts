@@ -14,6 +14,11 @@ export const MAX_THINKING_GUIDANCE_CHARS = 1_000;
 export const RUNTIME_GUIDANCE_HEADER =
   "Tool guidance (caller-provided usage notes for the currently visible tools)";
 
+/**
+ * Legacy header previously rendered inside `<runtime_context>` above thinking
+ * guidance. `assembleContext` now appends `thinkingGuidance` directly after
+ * `</runtime_context>` without this wrapper; kept exported for compatibility.
+ */
 export const THINKING_GUIDANCE_HEADER =
   "Thinking guidance (operator-configured reasoning scope for this Model Call)";
 

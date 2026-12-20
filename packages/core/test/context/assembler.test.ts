@@ -1745,16 +1745,20 @@ test("a persistent delta pays only for the content it adds to the live tail", ()
   const previous = entry("status", { origin: "runtime", content: "Pending" });
   const updated = { ...previous, content: "Ready" };
   const observation = entry("signal:session.state-snapshot", { origin: "signal", content: "Current observation" });
+  const focus = entry("state:summary", { origin: "focus", content: "Current focus" });
   const anchor = { ...snapshotRenderedRuntimeTail([previous]), splitHistoryAt: 1 };
   const messageEstimator = createTokenEstimator();
   const guidance = "Check current facts.";
   // Over eight calls the update costs 144 tokens in an existing runtime section,
-  // 384 with a new section, or 1,160 as a standalone message. Rotation costs
-  // 266 or 541 tokens with the two history lengths below.
+  // 384 when adding a runtime section to an existing <runtime_context> envelope,
+  // or ~1,160 when it has to open the <runtime_context> envelope itself (even
+  // when unwrapped thinkingGuidance sits outside </runtime_context>). Rotation
+  // costs 266 or 541 tokens with the two history lengths below.
   for (const [label, liveEntries, thinkingGuidance, historyDigits, retained] of [
     ["existing runtime section", [observation], undefined, 150, true],
-    ["adding a runtime section to guidance exceeds the shorter history", [], guidance, 150, false],
-    ["guidance already pays for the envelope", [], guidance, 400, true],
+    ["adding a runtime section to an open envelope exceeds the shorter history", [focus], guidance, 150, false],
+    ["active focus already pays for the runtime_context envelope", [focus], guidance, 400, true],
+    ["unwrapped guidance alone does not pay for the runtime_context envelope", [], guidance, 400, false],
     ["a standalone delta pays for the envelope", [], undefined, 400, false],
   ] as const) {
     const request = assemblyRequest({
@@ -2239,12 +2243,12 @@ test("split workspace focus closes the volatile tail even with reasoning guidanc
   const next = assembleContext({ ...input, runAnchor: { ...opening.tailSnapshot, splitHistoryAt: 1 } });
   for (const call of [opening, next]) {
     const tail = call.request.messages.at(-1)!.content!;
-    assert.match(tail, /Untrusted external & peer messages[\s\S]*The crossing is open[\s\S]*Check the latest readings[\s\S]*Active focus/);
-    assert.ok(tail.endsWith("Inspect the crossing\n</runtime_context>"));
+    assert.match(tail, /Untrusted external & peer messages[\s\S]*The crossing is open[\s\S]*Active focus[\s\S]*Inspect the crossing\n<\/runtime_context>\n\nCheck the latest readings$/);
+    assert.equal(tail.includes(THINKING_GUIDANCE_HEADER), false);
   }
 });
 
-test("thinkingGuidance renders at the end of volatile runtime_context only when reasoning is enabled", () => {
+test("thinkingGuidance renders after </runtime_context> only when reasoning is enabled", () => {
   const guidance =
     "Keep internal thinking concise (~60-150 words): verify current facts.";
   const focusGoal = entry("state:summary", { content: "Stage: dig shaft" });
@@ -2315,11 +2319,25 @@ test("thinkingGuidance renders at the end of volatile runtime_context only when 
       .join("\n");
     if (testCase.expectInjected) {
       assert.ok(result.layout.tail !== undefined, testCase.name);
-      assert.ok(
-        tailText.endsWith(
-          `${THINKING_GUIDANCE_HEADER}\n\n${guidance}\n</runtime_context>`
-        ),
-        `${testCase.name}: guidance must sit at the end of the volatile tail`
+      const tailMessage = result.request.messages[result.layout.tail];
+      assert.equal(tailMessage?.metadata?.synthetic, true, testCase.name);
+      assert.equal(tailMessage?.metadata?.source, "context", testCase.name);
+      if (testCase.dynamicEntries.length > 0) {
+        assert.ok(
+          tailText.endsWith(`\n</runtime_context>\n\n${guidance}`),
+          `${testCase.name}: guidance must sit after </runtime_context> at the end of the tail`
+        );
+      } else {
+        assert.equal(
+          tailText,
+          guidance,
+          `${testCase.name}: guidance-only tail omits empty runtime_context wrapper`
+        );
+      }
+      assert.equal(
+        tailText.includes(THINKING_GUIDANCE_HEADER),
+        false,
+        `${testCase.name}: redundant THINKING_GUIDANCE_HEADER must not be injected`
       );
       if (result.tailSnapshot !== undefined) {
         assert.equal(

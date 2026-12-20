@@ -27,6 +27,38 @@ export interface CompositionPromptOptions {
 
 export const STAGE_LEDGER_GUIDE = "On horizon:'stage', optional goalKind (exploration, gathering, construction, production, combat, or general; mutually exclusive — pick one primary activity per stage: use exploration for discovering unknown landmarks, structures, routes, or unvisited regions, and use gathering with needs when prospecting for or harvesting raw materials, even at new sites) selects the relevant ledger in <runtime_context>.";
 
+/** Default game-agnostic fast-mode thinking cap rendered after `</runtime_context>`. */
+export const DEFAULT_FAST_THINKING_GUIDANCE = [
+  "[Internal thinking cap — FAST; hidden thinking ONLY, NEVER print labels in visible reply]",
+  "Hard limit: <=60 words, 3 lines. Start hidden thinking with:",
+  "- State: <1 immediate threat, blocker, or active task; NO inventory/state recap>",
+  "- Action: <first viable action + verified args; compare <=2; NEVER recount large lists/grids or simulate spatial geometry/rules mentally>",
+  "- Emit: <tool call(s) now, or end turn if waiting>",
+  "ABORT RULE: Even if a puzzle/geometry/rule is still unsolved at 60 words, STOP thinking immediately and emit 1 read-only lookup/planner call or your first viable action.",
+].join("\n");
+
+/** Default game-agnostic deliberate-mode thinking cap rendered after `</runtime_context>`. */
+export const DEFAULT_DELIBERATE_THINKING_GUIDANCE = [
+  "[Internal thinking cap — DELIBERATE; hidden thinking ONLY, NEVER print labels in visible reply]",
+  "Hard limit: <=120 words, 4 lines. Start hidden thinking with:",
+  "- Cause: <direct observed cause of setback/stall; facts only, NO recap>",
+  "- Options: <compare <=2 concrete paths; NEVER recount large lists/grids or simulate multi-step spatial geometry/mechanics in thinking>",
+  "- Commit: <chosen path + workspace update if warranted>",
+  "- Emit: <tool call(s) now; never pre-draft reply/JSON>",
+  "ABORT RULE: Even if geometry/mechanics are still unsolved at 120 words, STOP thinking immediately and delegate to 1 lookup/planner tool or test 1 bounded action. Never run past 120 words.",
+].join("\n");
+
+/** Default game-agnostic retrospective-mode thinking cap rendered after `</runtime_context>`. */
+export const DEFAULT_RETROSPECTIVE_THINKING_GUIDANCE = [
+  "[Internal thinking cap — RETROSPECTIVE; hidden thinking ONLY, NEVER print labels in visible reply]",
+  "Mutating actions paused. Hard limit: <=160 words, 4 lines. Start hidden thinking with:",
+  "- Audit: <cross-stage rework/stalls vs macro progress; NO micro details>",
+  "- Shift: <=2 macro adjustments (continue, pivot, or prerequisite)",
+  "- Prune: <stale findings/constraints/memories to retire>",
+  "- Emit: <workspace/agenda/memory calls; never pre-draft reply>",
+  "ABORT RULE: Stop thinking immediately after Emit (<=160 words) and call tools.",
+].join("\n");
+
 const STABLE_SYSTEM_PROMPT_LINES = [
   "Evidence rules:",
   "- Distinguish request acceptance, execution start, execution completion, observed state change, and goal completion.",
@@ -55,6 +87,11 @@ const STABLE_SYSTEM_PROMPT_LINES = [
   "- State uncertainty and missing evidence instead of presenting guesses as facts.",
   "- Before committing scarce or high-tier gear or high-cost trips, weigh consumption, replacement scarcity, and available lower-cost alternatives (and consult cognitive analysis tools when visible if holdings or trade-offs are unclear). For cheap, easily replaceable tools near zero durability, finish using, repair-combine, or discard them rather than hoarding near-empty copies in inventory slots.",
   "- Reasoning turns take several seconds, whereas standing reflexes execute immediately on matching game events (and can preempt an active action). When standing-response (reflex) tools are visible—such as before entering hazardous regions or stages, after unexpected threats or hazards, when acquiring protective gear, or after a standing order expires—you may describe time-critical event-triggered reactions to reflex__design (which compiles an IR standing order from base or promoted derived Skills in the background without blocking ongoing actions and notifies you, or reports cannot_fulfill if prerequisites are missing), inspect active orders with reflex__list, or remove them with reflex__clear; whether to design, renew, or clear reflexes is always your choice.",
+  "",
+  "Internal thinking protocol (applies ONLY to your hidden reasoning/thinking block, NEVER to visible assistant content):",
+  "- Follow the [Internal thinking cap] directive at the end of the turn. Keep internal thinking strictly single-pass using only the labeled lines; never print State/Action/Cause/Options/Commit/Audit/Shift/Prune/Emit labels in visible assistant content.",
+  '- Never recap full state/inventory, never recount large lists/grids or simulate multi-step spatial geometry/rules in thinking, never speculate on hidden rules or why a call was rejected, never pre-draft replies/JSON, and never self-debate ("wait / actually / maybe / hmm").',
+  "- If a puzzle, geometry, or rule is still unresolved at the mode word cap, STOP thinking immediately and offload to 1 read-only lookup/planner tool or emit your first viable bounded action.",
   "",
   "You choose goals, methods, trade-offs, and when to continue, pause, or change direction.",
   "The framework provides capabilities, facts, constraints, and feedback; it does not choose your goals or strategy.",

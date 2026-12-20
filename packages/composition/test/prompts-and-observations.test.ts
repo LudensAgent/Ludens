@@ -1,7 +1,19 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
-import type { ContextPromptInput } from "@ludensagent/core/context";
-import { createCompositionPrompts } from "@ludensagent/composition/prompts";
+import { MAX_THINKING_GUIDANCE_CHARS, type ContextPromptInput } from "@ludensagent/core/context";
+import { validateAgentProfileDraft } from "@ludensagent/composition/profiles";
+import {
+  createCompositionPrompts,
+  DEFAULT_DELIBERATE_THINKING_GUIDANCE,
+  DEFAULT_FAST_THINKING_GUIDANCE,
+  DEFAULT_RETROSPECTIVE_THINKING_GUIDANCE,
+} from "@ludensagent/composition/prompts";
+import {
+  buildSessionReasoningProfiles,
+  buildSessionRetrospectiveProfile,
+} from "@ludensagent/composition/session-service";
 
 test("output rules allow parallel read-only Skill calls and limit mutating calls per turn", () => {
   const prompt = createCompositionPrompts().systemPrompt({
@@ -127,5 +139,92 @@ test("stage guidance is stable and affect guidance follows the session switch", 
     assert.equal(prompts.systemPrompt(deliberate), system, label);
     assert.equal(prompts.runtimeInstructions(fast), "", `${label}: fast runtime instructions`);
     assert.equal(prompts.runtimeInstructions(deliberate), "", `${label}: deliberate runtime instructions`);
+  }
+});
+
+test("internal thinking protocol and default mode caps are game-agnostic and guard against label leakage", () => {
+  const prompt = createCompositionPrompts().systemPrompt({
+    profile: { mode: "fast" },
+  } as ContextPromptInput);
+  for (const [label, pattern] of [
+    ["protocol heading", /Internal thinking protocol \(applies ONLY to your hidden reasoning\/thinking block, NEVER to visible assistant content\):/],
+    ["directive and anti-leakage", /Follow the \[Internal thinking cap\] directive.*never print State\/Action\/Cause\/Options\/Commit\/Audit\/Shift\/Prune\/Emit labels in visible assistant content/],
+    ["neutral list/geometry anti-debate", /never recount large lists\/grids or simulate multi-step spatial geometry\/rules in thinking.*never self-debate/],
+    ["abort offload rule", /unresolved at the mode word cap, STOP thinking immediately and offload to 1 read-only lookup\/planner tool or emit your first viable bounded action/],
+  ] as const) {
+    assert.match(prompt, pattern, label);
+  }
+  assert.doesNotMatch(prompt, /block\/item\/cell lists|block\/cell lists|cell\/item lists|3D geometry/i);
+
+  const modes: ReadonlyArray<{
+    readonly name: string;
+    readonly guidance: string;
+    readonly header: RegExp;
+    readonly labels: readonly string[];
+  }> = [
+    {
+      name: "fast",
+      guidance: DEFAULT_FAST_THINKING_GUIDANCE,
+      header: /^\[Internal thinking cap — FAST; hidden thinking ONLY, NEVER print labels in visible reply\]/,
+      labels: ["- State:", "- Action:", "- Emit:", "ABORT RULE:"],
+    },
+    {
+      name: "deliberate",
+      guidance: DEFAULT_DELIBERATE_THINKING_GUIDANCE,
+      header: /^\[Internal thinking cap — DELIBERATE; hidden thinking ONLY, NEVER print labels in visible reply\]/,
+      labels: ["- Cause:", "- Options:", "- Commit:", "- Emit:", "ABORT RULE:"],
+    },
+    {
+      name: "retrospective",
+      guidance: DEFAULT_RETROSPECTIVE_THINKING_GUIDANCE,
+      header: /^\[Internal thinking cap — RETROSPECTIVE; hidden thinking ONLY, NEVER print labels in visible reply\]/,
+      labels: ["- Audit:", "- Shift:", "- Prune:", "- Emit:", "ABORT RULE:"],
+    },
+  ];
+  for (const mode of modes) {
+    assert.ok(
+      mode.guidance.length <= MAX_THINKING_GUIDANCE_CHARS,
+      `${mode.name}: length ${mode.guidance.length} exceeds ${MAX_THINKING_GUIDANCE_CHARS}`
+    );
+    assert.match(mode.guidance, mode.header, `${mode.name}: header`);
+    for (const label of mode.labels) {
+      assert.ok(mode.guidance.includes(label), `${mode.name}: missing ${label}`);
+    }
+    assert.doesNotMatch(
+      mode.guidance,
+      /3D geometry|block\/cell|cell\/item|block\/item|\b(?:minecraft|stellaris|pickaxe|spatial\.query|world\.inspect_box)\b/i,
+      `${mode.name}: must stay game-agnostic`
+    );
+  }
+});
+
+test("examples/games persona and profile templates validate cleanly and stay aligned with defaults", () => {
+  const examplesRoot = resolve(import.meta.dirname, "../../../examples/games");
+  for (const [game, expectedProfileId] of [
+    ["minecraft", "minecraft-curio"],
+    ["stellaris", "stellaris-archon"],
+  ] as const) {
+    const rawProfile = JSON.parse(
+      readFileSync(resolve(examplesRoot, game, "profile.json"), "utf8")
+    );
+    const draft = validateAgentProfileDraft(rawProfile);
+    assert.equal(draft.profileId, expectedProfileId, game);
+    assert.ok(draft.persona.length > 100, `${game}: persona must be non-trivial`);
+
+    const personaDoc = readFileSync(
+      resolve(examplesRoot, game, "persona.md"),
+      "utf8"
+    ).replace(/\r\n/g, "\n");
+    const separator = "\n---\n";
+    const bodyIndex = personaDoc.indexOf(separator);
+    assert.ok(bodyIndex >= 0, `${game}: persona.md must include --- separator`);
+    const personaBody = personaDoc.slice(bodyIndex + separator.length).trim();
+    assert.equal(draft.persona, personaBody, `${game}: profile.json persona must match persona.md`);
+
+    const built = buildSessionReasoningProfiles(draft.models);
+    const retro = buildSessionRetrospectiveProfile(draft.models);
+    assert.equal(built.fast.thinkingGuidance, DEFAULT_FAST_THINKING_GUIDANCE, `${game}: fast thinkingGuidance`);
+    assert.equal(built.deliberate.thinkingGuidance, DEFAULT_DELIBERATE_THINKING_GUIDANCE, `${game}: deliberate thinkingGuidance`);
+    assert.equal(retro?.thinkingGuidance, DEFAULT_RETROSPECTIVE_THINKING_GUIDANCE, `${game}: retrospective thinkingGuidance`);
   }
 });
