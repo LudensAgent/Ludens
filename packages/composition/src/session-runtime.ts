@@ -4086,6 +4086,7 @@ export async function createSessionRuntime(
         "Use a 1–2 cell margin and observed pit depth in siteBounds at foundations/doorways. " +
         "Stepped stairs/ramps reserve 2-cell overhead clearance per 1-cell tread. Temporary 1x1 columns obstruct paths until cleared. " +
         "Model existing portal/frame/support blocks in siteBounds so observed matches reconcile as matched. Include structure and subgrade for future damage patrol. " +
+        "Cultivated plots can declare irrigated substrate and empty overhead clearance without locking crop counts to current seeds. " +
         "status/list_jobs show interrupted jobs. " +
         'blueprint__plan next_batch (default 8, max 16) gives reachable steps, visible {support, face}, needsVantageSample, materialProgress via actorEyePosition. ' +
         'Remove temporary step-up supports or pillars in final cleanup. Re-observe and verify via blueprint__plan(operation:"reconcile") (counts.misplaced = 0, saved misplacedCells: 0). ' +

@@ -4189,6 +4189,7 @@ describe("createSessionRuntime", () => {
         assert.match(blueprint, /access stairs, ramps, bridges, portal\/anchor landing pads/);
         assert.match(blueprint, /Also fits compact temporary shelters, multi-layer walls\/roofs, and half-built sites.*already-placed cells reconcile as matched.*body-overlap.*support-face visibility.*roof-vantage limits/);
         assert.match(blueprint, /existing portal\/frame\/support blocks in siteBounds.*reconcile as matched.*structure and subgrade.*future damage patrol/);
+        assert.match(blueprint, /Cultivated plots can declare irrigated substrate and empty overhead clearance without locking crop counts to current seeds\./);
         assert.match(blueprint, /background without blocking ongoing actions.*notif\w*.*automatically.*completion/i);
         assert.match(blueprint, /observed site terrain.*game rules/i);
         assert.match(blueprint, /stepped.*stairs.*ramps.*2-cell overhead clearance.*1-cell tread.*1x1.*columns obstruct paths until cleared/i);

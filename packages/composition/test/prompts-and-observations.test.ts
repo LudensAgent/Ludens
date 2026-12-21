@@ -43,6 +43,8 @@ test("spatial blueprint guidance delegates layout design while preserving agent 
     ["optional repair", /use next_batch to plan optional repairs/i],
     ["farm layout limits", /farm irrigation alignment, fluid containment, and phase dependencies/i],
     ["durable upkeep baseline", /durable spatial baselines for later upkeep.*damage patrol, repair.*harvest\/replant tracking.*ad-hoc manual plots/i],
+    ["substrate-only cultivated plots", /Cultivated-plot blueprints may declare only irrigated substrate and overhead clearance.*decoupled from current seed stock.*tracks bare, growing, and mature cells/i],
+    ["yield and scale lookup", /conversion\/interaction rules, yield\/scale, or numeric parameters/i],
     ["verify blueprint doubts via knowledge", /already passed static domain validation.*verify exact mechanics via resource__query\(source:"knowledge"\) before recording an inferred finding against it/i],
     ["handle material gaps without ad-hoc abandonment", /exceeds your carried materials, gather the gap or redesign with tighter material constraints rather than abandoning blueprint__plan for ad-hoc manual placement/i],
     ["agent autonomy", /You choose goals, methods, trade-offs, and when to continue, pause, or change direction\./],
