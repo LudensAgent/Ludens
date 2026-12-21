@@ -6798,7 +6798,7 @@ export function createMindRuntimeInst(
           activeTurn.id,
           turnStatus,
           turnStatus === "failed"
-            ? {
+            ? result.failure ?? {
                 code: result.endReason,
                 message: result.endReason,
               }

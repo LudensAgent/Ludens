@@ -1287,6 +1287,14 @@ export async function readSessionWorldLedgerSnapshot(
 
 type WorldLedgerProjection = Awaited<ReturnType<typeof readSessionWorldLedgerProjection>>;
 
+/**
+ * Idle lifetime for the shared read-only world-ledger worker thread.
+ * Each read closes its SQLite handle in `finally` and unrefs the worker, so
+ * keeping the thread warm for 15 minutes avoids cold-restart churn between
+ * turns without pinning process exit.
+ */
+export const DEFAULT_WORLD_LEDGER_WORKER_IDLE_MS = 15 * 60_000;
+
 function createWorldLedgerReader() {
   const queue = createSerialQueue();
   let client: ReturnType<typeof start> | undefined;
@@ -1351,7 +1359,7 @@ function createWorldLedgerReader() {
               if (signal.aborted) await close();
               else {
                 current.worker.unref();
-                idleTimer = setTimeout(close, 30_000).unref();
+                idleTimer = setTimeout(close, DEFAULT_WORLD_LEDGER_WORKER_IDLE_MS).unref();
               }
             }
           }

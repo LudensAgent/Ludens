@@ -1534,3 +1534,83 @@ test("file journal prunes expired closed records while preserving pending, unkno
   assert.ok(await reopened.get("exec_old_unsettled"));
   assert.ok(await reopened.get("exec_old_unknown"));
 });
+
+test("file journal enforces maxTerminalRecords oldest-first while preserving pending and resource-holding records", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ludens-journal-cap-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  for (const bad of [-1, 1.5, Number.NaN]) {
+    assert.throws(
+      () => createFileExecutionJournal({ dataDir: dir, maxTerminalRecords: bad }),
+      { code: "invalid_input" }
+    );
+  }
+
+  let now = 1_700_000_000_000;
+  const journal = createFileExecutionJournal({
+    dataDir: dir,
+    retentionMs: 0,
+    maxTerminalRecords: 2,
+    pruneIntervalMs: 0,
+    clock: () => now,
+  });
+
+  // Pending record must never be pruned even when terminal count exceeds cap.
+  await journal.reserve(
+    control({
+      executionId: "exec_pending",
+      origin: origin({ toolCallId: "call_pending" }),
+      idempotencyKey: "key_pending",
+      requestFingerprint: "fp_pending",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  for (const index of [1, 2, 3, 4]) {
+    now += 1_000;
+    const id = `exec_done_${index}`;
+    const ord = origin({ toolCallId: `call_done_${index}` });
+    await journal.reserve(
+      control({
+        executionId: id,
+        origin: ord,
+        idempotencyKey: `key_done_${index}`,
+        requestFingerprint: `fp_done_${index}`,
+        createdAt: now,
+        updatedAt: now,
+      })
+    );
+    await journal.compareAndSet(
+      control({
+        executionId: id,
+        origin: ord,
+        idempotencyKey: `key_done_${index}`,
+        requestFingerprint: `fp_done_${index}`,
+        version: 1,
+        phase: "accepted",
+        knowledge: "known",
+        lastKnown: {
+          executionId: id,
+          status: "completed",
+          observedAt: now,
+          summary: "done",
+        },
+        createdAt: now,
+        updatedAt: now,
+      }),
+      0
+    );
+  }
+
+  assert.equal(await journal.get("exec_done_1"), null);
+  assert.equal(await journal.get("exec_done_2"), null);
+  assert.ok(await journal.get("exec_done_3"));
+  assert.ok(await journal.get("exec_done_4"));
+  assert.ok(await journal.get("exec_pending"));
+  assert.deepEqual((await readdir(dir)).sort(), [
+    "exec_done_3.json",
+    "exec_done_4.json",
+    "exec_pending.json",
+  ]);
+});

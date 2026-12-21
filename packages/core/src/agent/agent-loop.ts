@@ -544,6 +544,7 @@ export function createAgentLoop(
       let modelCallCount = 0;
       let lengthRetries = 0;
       let lengthRetryPending = false;
+      let stickyMaxOutputTokens: number | undefined;
       let toolCallCount = 0;
       let unresolvedCalls = false;
 
@@ -639,17 +640,19 @@ export function createAgentLoop(
       };
 
       const finish = async (outcome: RunOutcome): Promise<AgentRunResult> => {
+        const failure =
+          outcome.status === "failed"
+            ? outcome.failure ?? {
+                code: outcome.endReason,
+                message: outcome.endReason,
+              }
+            : undefined;
         try {
           await deps.sessions.updateRunStatus(
             sessionId,
             runId,
             mapRunStatus(outcome),
-            outcome.status === "failed"
-              ? outcome.failure ?? {
-                  code: outcome.endReason,
-                  message: outcome.endReason,
-                }
-              : undefined
+            failure
           );
         } catch {
           return {
@@ -658,6 +661,7 @@ export function createAgentLoop(
             endReason: "internal_error",
             modelCallCount,
             toolCallCount,
+            failure: { code: "internal_error", message: "internal_error" },
             ...(outcome.finalMessage === undefined
               ? {}
               : { finalMessage: outcome.finalMessage }),
@@ -684,6 +688,7 @@ export function createAgentLoop(
           endReason: outcome.endReason,
           modelCallCount,
           toolCallCount,
+          ...(failure === undefined ? {} : { failure }),
           ...(outcome.finalMessage === undefined
             ? {}
             : { finalMessage: outcome.finalMessage }),
@@ -799,7 +804,7 @@ export function createAgentLoop(
               break;
             }
 
-            const request = lengthRetryPending
+            const builtRequest = lengthRetryPending
               ? withLengthRetryNotice(
                   buildResult.value,
                   clock,
@@ -807,6 +812,23 @@ export function createAgentLoop(
                   lengthRetryMaxOutputTokens
                 )
               : buildResult.value;
+            if (
+              lengthRetryPending &&
+              isPositiveInteger(builtRequest.maxOutputTokens)
+            ) {
+              stickyMaxOutputTokens = Math.max(
+                stickyMaxOutputTokens ?? 0,
+                builtRequest.maxOutputTokens
+              );
+            }
+            // Keep the escalated output limit sticky for the remainder of the
+            // Run so subsequent tool-calling steps do not drop back and truncate.
+            const request =
+              stickyMaxOutputTokens !== undefined &&
+              isPositiveInteger(builtRequest.maxOutputTokens) &&
+              builtRequest.maxOutputTokens < stickyMaxOutputTokens
+                ? { ...builtRequest, maxOutputTokens: stickyMaxOutputTokens }
+                : builtRequest;
             lengthRetryPending = false;
             const preemptSignal = input.preemptSignal;
             let modelSignal: AbortSignal = runSignal;

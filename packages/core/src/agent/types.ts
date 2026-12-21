@@ -15,7 +15,7 @@ import type {
 } from "@ludensagent/core/protocol/model.ts";
 import type { ModelProvider } from "@ludensagent/core/providers/model-provider.ts";
 import type { SessionManager } from "@ludensagent/core/session/session-manager.ts";
-import type { ReasoningMode } from "@ludensagent/core/session/types.ts";
+import type { FailureInfo, ReasoningMode } from "@ludensagent/core/session/types.ts";
 import type { ToolDispatcher } from "@ludensagent/core/tools/dispatcher.ts";
 import type { ToolRegistry } from "@ludensagent/core/tools/registry.ts";
 
@@ -63,6 +63,7 @@ export interface AgentRunResult {
   toolCallCount: number;
 
   finalMessage?: MindMessage;
+  failure?: FailureInfo;
 }
 
 /**

@@ -23,13 +23,20 @@ function isStorageBusy(error: unknown): boolean {
 }
 
 describe("startControlPlane", { timeout: 30_000 }, () => {
-  it("reclaims a lock left by a dead process", async () => {
+  it("reclaims a lock left by a dead process and logs distinct paths for deployment and session locks", async (t) => {
     const dataDir = await mkdtemp(join(tmpdir(), "ludens-cli-main-"));
-    const lock = join(dataDir, "deployment", "registry.json.lock");
+    const deploymentLock = join(dataDir, "deployment", "registry.json.lock");
+    const sessionLock = join(dataDir, "sessions", "sess-1", "skills", "registry.json.lock");
+    const warnings: string[] = [];
+    const warnMock = t.mock.method(console, "warn", (...args: unknown[]) => {
+      warnings.push(args.map((item) => String(item)).join(" "));
+    });
     let running: Awaited<ReturnType<typeof startControlPlane>> | undefined;
     try {
       await mkdir(join(dataDir, "deployment"), { recursive: true });
-      await writeFile(lock, JSON.stringify({ pid: 999_999 }), "utf8");
+      await mkdir(join(dataDir, "sessions", "sess-1", "skills"), { recursive: true });
+      await writeFile(deploymentLock, JSON.stringify({ pid: 999_999 }), "utf8");
+      await writeFile(sessionLock, JSON.stringify({ pid: 999_999 }), "utf8");
       running = await startControlPlane({
         dataDir,
         catalogPath: CATALOG,
@@ -39,8 +46,22 @@ describe("startControlPlane", { timeout: 30_000 }, () => {
       });
       await running.close();
       running = undefined;
-      await assert.rejects(() => stat(lock));
+      await assert.rejects(() => stat(deploymentLock));
+      await assert.rejects(() => stat(sessionLock));
+      const lockWarnings = warnings.filter((line) =>
+        line.includes("removed stale registry lock")
+      );
+      assert.equal(lockWarnings.length, 2);
+      assert.ok(
+        lockWarnings.some((line) => line.includes(deploymentLock)),
+        `expected deployment lock path in warnings: ${JSON.stringify(lockWarnings)}`
+      );
+      assert.ok(
+        lockWarnings.some((line) => line.includes(sessionLock)),
+        `expected session lock path in warnings: ${JSON.stringify(lockWarnings)}`
+      );
     } finally {
+      warnMock.mock.restore();
       await running?.close().catch(() => undefined);
       await rm(dataDir, { recursive: true, force: true });
     }

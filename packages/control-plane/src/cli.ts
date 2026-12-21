@@ -236,7 +236,7 @@ async function reclaimStaleLockFile(lockPath: string): Promise<boolean> {
     if (!(await moveIfUnchanged(lockPath, raw, before))) {
       return false;
     }
-    console.warn(`[ludens] removed stale registry lock for dead pid ${pid}`);
+    console.warn(`[ludens] removed stale registry lock (${lockPath}) for dead pid ${pid}`);
     return true;
   } finally {
     const guardInfo = await stat(guardPath).catch(() => null);
@@ -950,6 +950,9 @@ export async function main(argv: readonly string[]): Promise<number> {
   });
   process.once("SIGINT", handlers.onInterrupt);
   process.once("SIGTERM", handlers.onTerminate);
+  if (process.platform === "win32") {
+    process.once("SIGBREAK", handlers.onTerminate);
+  }
   process.on("message", ipcHandler);
   process.on("uncaughtException", fatalHandlers.onUncaughtException);
   process.on("unhandledRejection", fatalHandlers.onUnhandledRejection);
@@ -966,6 +969,9 @@ export async function main(argv: readonly string[]): Promise<number> {
   } catch (error) {
     process.off("SIGINT", handlers.onInterrupt);
     process.off("SIGTERM", handlers.onTerminate);
+    if (process.platform === "win32") {
+      process.off("SIGBREAK", handlers.onTerminate);
+    }
     process.off("message", ipcHandler);
     process.off("uncaughtException", fatalHandlers.onUncaughtException);
     process.off("unhandledRejection", fatalHandlers.onUnhandledRejection);

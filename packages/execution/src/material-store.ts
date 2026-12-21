@@ -443,6 +443,7 @@ interface MaterialPersistence {
 
 interface MaterialRetentionPolicy {
   readonly retentionMs?: number;
+  readonly maxTerminalMaterials?: number;
   readonly pruneIntervalMs?: number;
   readonly clock?: () => number;
 }
@@ -462,6 +463,7 @@ function createStoreWithPersistence(
   const pending = new Map<string, ExecutionMaterial>();
   const terminals = new Map<string, ExecutionMaterial>();
   const retentionMs = retention?.retentionMs ?? 0;
+  const maxTerminalMaterials = retention?.maxTerminalMaterials ?? 0;
   const pruneIntervalMs = retention?.pruneIntervalMs ?? DEFAULT_MATERIAL_PRUNE_INTERVAL_MS;
   const clock = retention?.clock ?? Date.now;
   let lastPrunedAtMs: number | undefined;
@@ -570,27 +572,52 @@ function createStoreWithPersistence(
   };
 
   const pruneExpired = async (force: boolean): Promise<void> => {
-    if (persistence === undefined || retentionMs <= 0) return;
+    if (
+      persistence === undefined ||
+      (retentionMs <= 0 && maxTerminalMaterials <= 0)
+    ) {
+      return;
+    }
     const now = clock();
-    const cutoffMs = now - retentionMs;
-    if (cutoffMs <= 0) return;
+    const cutoffMs = retentionMs > 0 ? now - retentionMs : 0;
     if (!force && lastPrunedAtMs !== undefined && now - lastPrunedAtMs < pruneIntervalMs) {
       return;
     }
     lastPrunedAtMs = now;
-    const expired: { readonly ref: string; readonly executionId: string | null; readonly fileName?: string }[] = [];
+    interface PrunableMaterial {
+      readonly ref: string;
+      readonly executionId: string | null;
+      readonly updatedAt: number;
+      readonly fileName?: string;
+    }
+    const toRemove: PrunableMaterial[] = [];
+    const surviving: PrunableMaterial[] = [];
     for (const [ref, entry] of materials) {
       if (pending.has(ref)) continue;
       if ("report" in entry && !isTerminalMaterial(entry)) continue;
-      if (entry.updatedAt < cutoffMs) {
-        expired.push({
-          ref,
-          executionId: entry.executionId,
-          ...("fileName" in entry ? { fileName: entry.fileName } : {}),
-        });
+      const item: PrunableMaterial = {
+        ref,
+        executionId: entry.executionId,
+        updatedAt: entry.updatedAt,
+        ...("fileName" in entry ? { fileName: entry.fileName } : {}),
+      };
+      if (retentionMs > 0 && cutoffMs > 0 && entry.updatedAt < cutoffMs) {
+        toRemove.push(item);
+      } else {
+        surviving.push(item);
       }
     }
-    for (const item of expired) {
+    if (maxTerminalMaterials > 0 && surviving.length > maxTerminalMaterials) {
+      surviving.sort(
+        (left, right) =>
+          left.updatedAt - right.updatedAt || left.ref.localeCompare(right.ref)
+      );
+      const overflow = surviving.length - maxTerminalMaterials;
+      for (let i = 0; i < overflow; i += 1) {
+        toRemove.push(surviving[i]!);
+      }
+    }
+    for (const item of toRemove) {
       try {
         await persistence.remove(item.ref, item.fileName);
         materials.delete(item.ref);
@@ -799,8 +826,10 @@ export function createInMemoryExecutionMaterialStore(): ExecutionMaterialStore {
 
 export interface FileExecutionMaterialStoreOptions {
   readonly dataDir: string;
-  /** Maximum age of terminal material files to retain on disk; omitted or 0 disables pruning. */
+  /** Maximum age of terminal material files to retain on disk; omitted or 0 disables age pruning. */
   readonly retentionMs?: number;
+  /** Maximum count of terminal material files to retain on disk; omitted or 0 disables count pruning. */
+  readonly maxTerminalMaterials?: number;
   /** Minimum interval between retention pruning sweeps. Defaults to 1 hour. */
   readonly pruneIntervalMs?: number;
   readonly clock?: () => number;
@@ -849,6 +878,18 @@ export function createFileExecutionMaterialStore(
     throw executionFailure(
       "invalid_input",
       "file material store retentionMs must be a non-negative finite number",
+    );
+  }
+  if (
+    options.maxTerminalMaterials !== undefined &&
+    (typeof options.maxTerminalMaterials !== "number" ||
+      !Number.isFinite(options.maxTerminalMaterials) ||
+      !Number.isInteger(options.maxTerminalMaterials) ||
+      options.maxTerminalMaterials < 0)
+  ) {
+    throw executionFailure(
+      "invalid_input",
+      "file material store maxTerminalMaterials must be a non-negative integer",
     );
   }
   if (
@@ -975,6 +1016,9 @@ export function createFileExecutionMaterialStore(
     },
   }, {
     ...(options.retentionMs === undefined ? {} : { retentionMs: options.retentionMs }),
+    ...(options.maxTerminalMaterials === undefined
+      ? {}
+      : { maxTerminalMaterials: options.maxTerminalMaterials }),
     ...(options.pruneIntervalMs === undefined ? {} : { pruneIntervalMs: options.pruneIntervalMs }),
     ...(options.clock === undefined ? {} : { clock: options.clock }),
   });

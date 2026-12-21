@@ -1397,9 +1397,15 @@ export async function runSupervisor(
           };
           process.once("SIGINT", onSignal);
           process.once("SIGTERM", onSignal);
+          if (process.platform === "win32") {
+            process.once("SIGBREAK", onSignal);
+          }
           return () => {
             process.off("SIGINT", onSignal);
             process.off("SIGTERM", onSignal);
+            if (process.platform === "win32") {
+              process.off("SIGBREAK", onSignal);
+            }
           };
         })();
 

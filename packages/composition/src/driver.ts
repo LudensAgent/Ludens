@@ -174,16 +174,28 @@ const defaultTimer: DriverTimer = {
   },
 };
 
-function isProductiveRunTimeout(result: {
+function isProductiveRunBudgetFailure(result: {
   readonly status?: string;
   readonly endReason?: string;
+  readonly failure?: { readonly code?: string };
   readonly toolCallCount?: number;
   readonly modelCallCount?: number;
 }): boolean {
+  if (result.status !== "failed") {
+    return false;
+  }
+  const hasProgress =
+    (result.toolCallCount ?? 0) > 0 || (result.modelCallCount ?? 0) > 1;
+  if (!hasProgress) {
+    return false;
+  }
+  if (result.endReason === "timeout") {
+    return true;
+  }
+  const failureCode = result.failure?.code;
   return (
-    result.status === "failed" &&
-    result.endReason === "timeout" &&
-    ((result.toolCallCount ?? 0) > 0 || (result.modelCallCount ?? 0) > 1)
+    failureCode === "output_truncated" ||
+    failureCode === "incomplete_tool_calls"
   );
 }
 
@@ -224,6 +236,13 @@ function readWakeupFinishOutcome(payload: unknown): {
     typeof runResult.status === "string" ? runResult.status : undefined;
   const endReason =
     typeof runResult.endReason === "string" ? runResult.endReason : undefined;
+  const rawFailure = runResult.failure;
+  const failure =
+    typeof rawFailure === "object" &&
+    rawFailure !== null &&
+    typeof (rawFailure as Record<string, unknown>).code === "string"
+      ? { code: (rawFailure as Record<string, unknown>).code as string }
+      : undefined;
   const toolCallCount =
     typeof runResult.toolCallCount === "number"
       ? runResult.toolCallCount
@@ -240,15 +259,16 @@ function readWakeupFinishOutcome(payload: unknown): {
     };
   }
   if (status === "failed") {
-    const productiveTimeout = isProductiveRunTimeout({
+    const productiveBudgetFailure = isProductiveRunBudgetFailure({
       status,
       endReason,
+      failure,
       toolCallCount,
       modelCallCount,
     });
     return {
-      failed: !productiveTimeout,
-      budgetExhausted: productiveTimeout,
+      failed: !productiveBudgetFailure,
+      budgetExhausted: productiveBudgetFailure,
       ...(runId === undefined ? {} : { runId }),
     };
   }
@@ -418,7 +438,7 @@ export function createSessionDriver(
     const seqAtStart = state.wakeupChangeSeq;
     const task = (async () => {
       let result: Awaited<ReturnType<typeof port.runtime.run>>;
-      let productiveTimeout = false;
+      let productiveBudgetFailure = false;
       let signalsDelivered = false;
       try {
         const run = () => port.runtime.run({
@@ -444,15 +464,16 @@ export function createSessionDriver(
           );
         }
         state.lastError = null;
-        // A wall-clock timeout after real tool or multi-turn progress behaves
-        // like budget exhaustion rather than a broken provider failure.
-        productiveTimeout = isProductiveRunTimeout(result);
+        // A wall-clock timeout or output-token truncation after real tool or
+        // multi-turn progress behaves like budget exhaustion rather than a
+        // broken provider failure.
+        productiveBudgetFailure = isProductiveRunBudgetFailure(result);
         state.consecutiveFailures =
-          result.status === "failed" && !productiveTimeout
+          result.status === "failed" && !productiveBudgetFailure
             ? state.consecutiveFailures + 1
             : 0;
         state.lastRunBudgetExhausted =
-          result.status === "budget_exhausted" || productiveTimeout;
+          result.status === "budget_exhausted" || productiveBudgetFailure;
         if (!state.lastRunBudgetExhausted) {
           state.consecutiveBudgetFollowups = 0;
         }
@@ -497,7 +518,7 @@ export function createSessionDriver(
         state.lastError =
           error instanceof Error ? error.message : String(error);
       }
-      return productiveTimeout ? "budget_exhausted" : result.status;
+      return productiveBudgetFailure ? "budget_exhausted" : result.status;
     })();
     state.running = task;
     try {

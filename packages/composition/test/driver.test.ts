@@ -3623,7 +3623,8 @@ describe("Session Driver", () => {
       readonly label: string;
       readonly runResult: {
         readonly status: "failed";
-        readonly endReason: "timeout" | "provider_error";
+        readonly endReason: "timeout" | "provider_error" | "tool_protocol_error";
+        readonly failure?: { readonly code: string; readonly message: string };
         readonly modelCallCount: number;
         readonly toolCallCount: number;
       };
@@ -3653,6 +3654,51 @@ describe("Session Driver", () => {
         expectedRunCountAfter3Ticks: 3,
       },
       {
+        label: "productive output_truncated after tool calls does not trip maxConsecutiveFailedRuns",
+        runResult: {
+          status: "failed",
+          endReason: "provider_error",
+          failure: {
+            code: "output_truncated",
+            message: "model output was truncated by the token limit",
+          },
+          modelCallCount: 4,
+          toolCallCount: 2,
+        },
+        expectedLimitedAfter2Runs: false,
+        expectedRunCountAfter3Ticks: 3,
+      },
+      {
+        label: "productive incomplete_tool_calls after tool calls does not trip maxConsecutiveFailedRuns",
+        runResult: {
+          status: "failed",
+          endReason: "tool_protocol_error",
+          failure: {
+            code: "incomplete_tool_calls",
+            message: "model output was truncated while emitting tool calls",
+          },
+          modelCallCount: 5,
+          toolCallCount: 4,
+        },
+        expectedLimitedAfter2Runs: false,
+        expectedRunCountAfter3Ticks: 3,
+      },
+      {
+        label: "zero-progress first-call output_truncated still trips maxConsecutiveFailedRuns",
+        runResult: {
+          status: "failed",
+          endReason: "provider_error",
+          failure: {
+            code: "output_truncated",
+            message: "model output was truncated by the token limit",
+          },
+          modelCallCount: 1,
+          toolCallCount: 0,
+        },
+        expectedLimitedAfter2Runs: true,
+        expectedRunCountAfter3Ticks: 2,
+      },
+      {
         label: "zero-progress first-call timeout still trips maxConsecutiveFailedRuns",
         runResult: {
           status: "failed",
@@ -3668,6 +3714,10 @@ describe("Session Driver", () => {
         runResult: {
           status: "failed",
           endReason: "provider_error",
+          failure: {
+            code: "protocol",
+            message: "Provider returned invalid JSON",
+          },
           modelCallCount: 5,
           toolCallCount: 4,
         },
@@ -3764,7 +3814,52 @@ describe("Session Driver", () => {
             `${tc.label}: failed wakeup_run_finished keeps failure lock`
           );
 
-          // A completed wakeup_run_finished proves recovery and clears the lock.
+          // A failed wakeup_run_finished with non-budget provider_error must NOT clear the lock.
+          observerListener?.({
+            kind: "wakeup_run_finished",
+            at: now,
+            payload: {
+              result: {
+                status: "failed",
+                endReason: "provider_error",
+                failure: { code: "protocol", message: "invalid JSON" },
+                modelCallCount: 3,
+                toolCallCount: 2,
+              },
+            },
+          });
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          assert.equal(
+            driver.status("s-timeout")?.limited,
+            true,
+            `${tc.label}: provider_error wakeup_run_finished keeps failure lock`
+          );
+
+          // A productive output_truncated wakeup_run_finished behaves like budget exhaustion and clears the lock.
+          observerListener?.({
+            kind: "wakeup_run_finished",
+            at: now,
+            payload: {
+              result: {
+                status: "failed",
+                endReason: "provider_error",
+                failure: {
+                  code: "output_truncated",
+                  message: "model output was truncated by the token limit",
+                },
+                modelCallCount: 3,
+                toolCallCount: 2,
+              },
+            },
+          });
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          assert.equal(
+            driver.status("s-timeout")?.limited,
+            false,
+            `${tc.label}: productive output_truncated wakeup_run_finished clears failure lock`
+          );
+
+          // A completed wakeup_run_finished proves recovery and keeps lock cleared.
           observerListener?.({
             kind: "wakeup_run_finished",
             at: now,

@@ -1341,10 +1341,94 @@ test("length retries escalate maxOutputTokens boundedly and validate lengthRetry
 
       const result = await loop.run(runInputOf(harness), signal());
       assert.equal(result.status, "completed");
+      assert.equal(result.failure, undefined);
       assert.deepEqual(
         harness.provider.requests.map((req) => req.maxOutputTokens),
         entry.expectedLimits
       );
     });
   }
+
+  await t.test("keeps escalated maxOutputTokens sticky for the rest of the Run and surfaces failure metadata on exhausted truncation", async () => {
+    const toolCall1 = { id: "call_1", name: "example__echo", arguments: { text: "step1" } };
+    const toolCall2 = { id: "call_2", name: "example__echo", arguments: { text: "step2" } };
+    const stickyCases: readonly {
+      readonly label: string;
+      readonly baseMaxOutputTokens: number;
+      readonly maxLengthRetries: number;
+      readonly responses: readonly (ReturnType<typeof textResponse> | ReturnType<typeof toolResponse>)[];
+      readonly expectedStatus: "completed" | "failed";
+      readonly expectedLimits: readonly number[];
+      readonly expectedFailureCode?: string;
+    }[] = [
+      {
+        label: "retains 8192 on subsequent steps after recovering from 4096 truncation",
+        baseMaxOutputTokens: 4_096,
+        maxLengthRetries: 1,
+        responses: [
+          textResponse("cut at 4096", "length"),
+          toolResponse([toolCall1]),
+          textResponse("final at sticky 8192"),
+        ],
+        expectedStatus: "completed",
+        expectedLimits: [4_096, 8_192, 8_192],
+      },
+      {
+        label: "escalates from sticky 8192 to 16384 on a later step when maxLengthRetries=2",
+        baseMaxOutputTokens: 4_096,
+        maxLengthRetries: 2,
+        responses: [
+          textResponse("cut 1 at 4096", "length"),
+          toolResponse([toolCall1]),
+          textResponse("cut 2 at sticky 8192", "length"),
+          toolResponse([toolCall2]),
+          textResponse("final at sticky 16384"),
+        ],
+        expectedStatus: "completed",
+        expectedLimits: [4_096, 8_192, 8_192, 16_384, 16_384],
+      },
+      {
+        label: "surfaces output_truncated failure code on AgentRunResult when retries exhaust after tool calls",
+        baseMaxOutputTokens: 4_096,
+        maxLengthRetries: 1,
+        responses: [
+          textResponse("cut 1", "length"),
+          toolResponse([toolCall1]),
+          textResponse("cut 2 at sticky 8192", "length"),
+        ],
+        expectedStatus: "failed",
+        expectedLimits: [4_096, 8_192, 8_192],
+        expectedFailureCode: "output_truncated",
+      },
+    ];
+
+    for (const entry of stickyCases) {
+      const harness = await createAgentHarness({
+        tools: [createEchoTool()],
+        budget: { maxModelCalls: 8 },
+        responses: [...entry.responses],
+      });
+      t.after(harness.cleanup);
+      const baseDeps = loopDependenciesOf(harness);
+      const loop = createAgentLoop({
+        ...baseDeps,
+        requestBuilder: {
+          async build(input, abortSignal) {
+            const req = await baseDeps.requestBuilder.build(input, abortSignal);
+            return { ...req, maxOutputTokens: entry.baseMaxOutputTokens };
+          },
+        },
+        maxLengthRetries: entry.maxLengthRetries,
+      });
+
+      const result = await loop.run(runInputOf(harness), signal());
+      assert.equal(result.status, entry.expectedStatus, entry.label);
+      assert.deepEqual(
+        harness.provider.requests.map((req) => req.maxOutputTokens),
+        entry.expectedLimits,
+        entry.label
+      );
+      assert.equal(result.failure?.code, entry.expectedFailureCode, entry.label);
+    }
+  });
 });

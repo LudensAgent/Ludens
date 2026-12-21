@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { parentPort, receiveMessageOnPort, workerData } from "node:worker_threads";
 
 import { DomainProviderError, type DomainCallContext, type DomainProvider } from "@ludensagent/cognitive-resources/contracts";
@@ -15,6 +16,9 @@ import {
   type SqliteWorkerRequest,
   type WorkerMessage,
 } from "./worker-protocol.ts";
+
+const WAL_JOURNAL_SIZE_LIMIT_BYTES = 4 * 1024 * 1024;
+const WAL_TRUNCATE_THRESHOLD_FRAMES = 1_000;
 
 export async function serveSqliteWorker<P extends DomainProvider>(
   open: (
@@ -47,6 +51,7 @@ export async function serveSqliteWorker<P extends DomainProvider>(
       });
     }
     let checkpoint: (() => void) | undefined;
+    let truncateOnClose: (() => void) | undefined;
     let checkpointFailed = false;
     let checkpointPending = true;
     let activeCancellation: SqliteWorkerRequest["cancellation"];
@@ -54,15 +59,43 @@ export async function serveSqliteWorker<P extends DomainProvider>(
       configure(db) {
         db.exec("PRAGMA wal_autocheckpoint = 0");
         if (options.filePath !== ":memory:") {
+          db.exec(`PRAGMA journal_size_limit = ${WAL_JOURNAL_SIZE_LIMIT_BYTES}`);
           const passive = db.prepare("PRAGMA wal_checkpoint(PASSIVE)");
+          const truncate = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)");
+          const walPath = `${options.filePath}-wal`;
+          const walOversized = (): boolean => {
+            try {
+              return statSync(walPath).size > WAL_JOURNAL_SIZE_LIMIT_BYTES;
+            } catch {
+              return false;
+            }
+          };
           checkpoint = () => {
             if (!checkpointPending) return;
             try {
               const result = passive.get()!;
-              checkpointPending = result.busy !== 0 || result.log !== result.checkpointed;
+              const done = result.busy === 0 && result.log === result.checkpointed;
+              checkpointPending = !done;
+              if (
+                done &&
+                (Number(result.log) >= WAL_TRUNCATE_THRESHOLD_FRAMES || walOversized())
+              ) {
+                try {
+                  truncate.get();
+                } catch {
+                  // Best-effort WAL shrink; PASSIVE already persisted committed frames.
+                }
+              }
               checkpointFailed = false;
             } catch {
               checkpointFailed = true;
+            }
+          };
+          truncateOnClose = () => {
+            try {
+              truncate.get();
+            } catch {
+              // Best-effort WAL shrink on worker shutdown.
             }
           };
         }
@@ -94,6 +127,7 @@ export async function serveSqliteWorker<P extends DomainProvider>(
         try {
           if (method === "close") {
             clearInterval(timer);
+            truncateOnClose?.();
             await provider.close?.();
             reply(id, { ok: true, value: undefined });
           } else if (method === "health") {

@@ -18,6 +18,7 @@ import type {
 } from "@ludensagent/composition/stores";
 import {
   createDeploymentStores,
+  DEFAULT_SESSION_FILE_MAX_TERMINAL_RECORDS,
   hindsightBankIdForScope,
 } from "@ludensagent/composition/stores";
 
@@ -849,6 +850,26 @@ describe("createDeploymentStores", () => {
       await assert.rejects(() => access(join(dir, "profiles")));
       await stores.close();
       assert.equal((await provider.health()).status, "unavailable");
+    });
+  });
+
+  it("validates sessionFileMaxTerminalRecords and exposes a positive default", async () => {
+    assert.equal(DEFAULT_SESSION_FILE_MAX_TERMINAL_RECORDS, 2_000);
+    await withTempDir(async (dir) => {
+      for (const bad of [-1, 2.5, Number.NaN]) {
+        await assert.rejects(
+          createDeploymentStores({
+            dataDir: dir,
+            sessionFileMaxTerminalRecords: bad,
+          }),
+          /sessionFileMaxTerminalRecords/
+        );
+      }
+      const stores = await createDeploymentStores({
+        dataDir: dir,
+        sessionFileMaxTerminalRecords: 0,
+      });
+      await stores.close();
     });
   });
 });

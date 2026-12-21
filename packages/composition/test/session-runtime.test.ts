@@ -1211,6 +1211,171 @@ describe("createSessionRuntime", () => {
     });
   });
 
+  it("surfaces recently expired standing reflexes factually when none are active without ticking counters or auto-renewal", async () => {
+    await withRuntime(async (input) => {
+      const { createReflexStore, createReflexTools } = await import("@ludensagent/composition/reflex");
+      const reflexDir = await mkdtemp(join(tmpdir(), "ludens-reflex-expired-tail-"));
+      try {
+        const now = 20_000_000;
+        const store = createReflexStore({ dataDir: reflexDir, clock: () => now });
+        const skill = {
+          namespace: "gridworld",
+          skillId: "grid.move_step",
+          version: "1.0.0",
+          contentHash: "sha256:abc",
+        };
+        // Recently expired by trigger cap (5m ago).
+        await store.create(
+          "expired-tail-session",
+          {
+            id: "ord_exhausted",
+            eventType: "entity.approached",
+            conditions: [],
+            skill,
+            inputs: { target: "south" },
+            note: "Retreat on approach",
+            createdAt: now - 20 * 60_000,
+            expiresAt: now + 40 * 60_000,
+            maxTriggers: 25,
+            cooldownSeconds: 3,
+            triggerCount: 25,
+            lastTriggeredAt: now - 5 * 60_000,
+          },
+          "agent_tool"
+        );
+        // Recently expired by TTL (10m ago).
+        await store.create(
+          "expired-tail-session",
+          {
+            id: "ord_ttl",
+            eventType: "player.hurt",
+            conditions: [],
+            skill,
+            inputs: { target: "north" },
+            createdAt: now - 70 * 60_000,
+            expiresAt: now - 10 * 60_000,
+            maxTriggers: 10,
+            cooldownSeconds: 3,
+            triggerCount: 2,
+          },
+          "agent_tool"
+        );
+        // Stale expired order (> 30m ago) must be omitted.
+        await store.create(
+          "expired-tail-session",
+          {
+            id: "ord_ancient",
+            eventType: "world.hazard",
+            conditions: [],
+            skill,
+            inputs: { target: "west" },
+            createdAt: now - 120 * 60_000,
+            expiresAt: now - 45 * 60_000,
+            maxTriggers: 5,
+            cooldownSeconds: 3,
+            triggerCount: 0,
+          },
+          "agent_tool"
+        );
+
+        const { createToolAccessPolicy, DEFAULT_ALLOWED_TOOLS } = await import(
+          "@ludensagent/composition/access-policy"
+        );
+        const contexts: string[] = [];
+        let step = 0;
+        const handle = await createSessionRuntime({
+          ...input,
+          clock: () => now,
+          profiles: {
+            ...input.profiles,
+            fast: {
+              ...input.profiles.fast,
+              maxModelCalls: 3,
+              context: {
+                ...input.profiles.fast.context,
+                budget: { ...input.profiles.fast.context.budget, maxInputTokens: 32_000 },
+              },
+            },
+            deliberate: {
+              ...input.profiles.deliberate,
+              maxModelCalls: 3,
+              context: {
+                ...input.profiles.deliberate.context,
+                budget: { ...input.profiles.deliberate.context.budget, maxInputTokens: 32_000 },
+              },
+            },
+          },
+          accessPolicy: createToolAccessPolicy({
+            allowedTools: [...DEFAULT_ALLOWED_TOOLS, "reflex__list", "reflex__clear"],
+          }),
+          additionalToolPackages: [
+            {
+              manifest: {
+                id: "reflex",
+                version: "1.0.0",
+                title: "Standing responses",
+                description: "List and clear standing responses.",
+                toolNames: ["reflex__list", "reflex__clear"],
+                quickGuide: "List and clear standing responses.",
+                documents: [],
+              },
+              documents: [],
+            },
+          ],
+          additionalPreloadedPackageIds: ["reflex"],
+          additionalTools: [...createReflexTools({ store, sessionKey: "expired-tail-session", clock: () => now })],
+          model: {
+            id: "probe",
+            async generate(request) {
+              contexts.push(
+                request.messages
+                  .filter((message) => message.role === "user")
+                  .map((message) => message.content)
+                  .join("\n")
+              );
+              step += 1;
+              if (step === 1) {
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [{ id: "tc-1", name: "reflex__list", arguments: {} }],
+                  metadata: { providerId: "probe", model: request.model },
+                };
+              }
+              return {
+                finishReason: "stop",
+                content: "noted",
+                metadata: { providerId: "probe", model: request.model },
+              };
+            },
+          },
+        });
+        try {
+          await handle.runtime.run({
+            trigger: { type: "user_input", content: "Check reflex status" },
+          });
+          assert.equal(contexts.length, 2);
+          const expectedPattern =
+            /Standing reflexes: none active \(use reflex__design to describe event-triggered reactive routines when needed\)\. Recently expired: ord_exhausted \(entity\.approached->grid\.move_step \[Retreat on approach\], reason=maxTriggers\); ord_ttl \(player\.hurt->grid\.move_step, reason=expiresAt\)\./;
+          assert.match(contexts[0]!, expectedPattern);
+          // Active-only reflex__list({}) must preserve cached recently expired orders for the tail.
+          assert.match(contexts[1]!, expectedPattern);
+          assert.doesNotMatch(contexts[0]!, /ord_ancient/);
+          assert.doesNotMatch(contexts[1]!, /ord_ancient/);
+          // Negative autonomy check: surfacing expired reflexes must never auto-renew or mutate the store.
+          const persisted = await store.list("expired-tail-session");
+          assert.deepEqual(
+            persisted.map((order) => order.id).sort(),
+            ["ord_ancient", "ord_exhausted", "ord_ttl"]
+          );
+        } finally {
+          await handle.close();
+        }
+      } finally {
+        await rm(reflexDir, { recursive: true, force: true });
+      }
+    });
+  });
+
   it("delivers candidate reminders from learning triage to the main model", async () => {
     await withRuntime(async (input) => {
       const received: string[] = [];

@@ -124,14 +124,21 @@ export interface SessionRegistryOpenOptions {
 
 /** Default retention window for closed/terminal per-session execution and delivery files (7 days). */
 export const DEFAULT_SESSION_FILE_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
+/** Default maximum count of terminal records kept per session in `p6-journal` and `materials`. */
+export const DEFAULT_SESSION_FILE_MAX_TERMINAL_RECORDS = 2_000;
 
 export interface DeploymentStoresConfig {
   readonly dataDir: string;
   /**
    * Maximum age (ms) to retain terminal/delivered per-session files (`materials`,
-   * `p6-journal`, `wakeup-delivery`). Defaults to 7 days; 0 disables pruning.
+   * `p6-journal`, `wakeup-delivery`). Defaults to 7 days; 0 disables age pruning.
    */
   readonly sessionFileRetentionMs?: number;
+  /**
+   * Maximum number of terminal per-session files retained in `p6-journal` and
+   * `materials`. Defaults to 2,000; 0 disables count pruning.
+   */
+  readonly sessionFileMaxTerminalRecords?: number;
   /**
    * Optional replacement backend. Defaults:
    *   session -> <dataDir>/sessions/<sessionKey>/memory.sqlite
@@ -298,6 +305,7 @@ function sessionDirectory(root: string, sessionId: SessionId): string {
 
 interface SessionFileRetention {
   readonly retentionMs: number;
+  readonly maxTerminalRecords: number;
   readonly clock: () => number;
 }
 
@@ -321,6 +329,7 @@ function createSessionRoutedJournal(
     const created = createFileExecutionJournal({
       dataDir: join(sessionDirectory(root, sessionId), "p6-journal"),
       retentionMs: retention.retentionMs,
+      maxTerminalRecords: retention.maxTerminalRecords,
       clock: retention.clock,
     });
     journals.set(sessionId, created);
@@ -502,6 +511,7 @@ function createSessionRoutedMaterialStore(
     const created = createFileExecutionMaterialStore({
       dataDir: join(sessionDirectory(root, sessionId), "materials"),
       retentionMs: retention.retentionMs,
+      maxTerminalMaterials: retention.maxTerminalRecords,
       clock: retention.clock,
     });
     stores.set(sessionId, created);
@@ -661,8 +671,22 @@ export async function createDeploymentStores(
       "deployment sessionFileRetentionMs must be a non-negative finite number"
     );
   }
+  const sessionFileMaxTerminalRecords =
+    config.sessionFileMaxTerminalRecords ??
+    DEFAULT_SESSION_FILE_MAX_TERMINAL_RECORDS;
+  if (
+    typeof sessionFileMaxTerminalRecords !== "number" ||
+    !Number.isFinite(sessionFileMaxTerminalRecords) ||
+    !Number.isInteger(sessionFileMaxTerminalRecords) ||
+    sessionFileMaxTerminalRecords < 0
+  ) {
+    throw new Error(
+      "deployment sessionFileMaxTerminalRecords must be a non-negative integer"
+    );
+  }
   const sessionFileRetention: SessionFileRetention = {
     retentionMs: sessionFileRetentionMs,
+    maxTerminalRecords: sessionFileMaxTerminalRecords,
     clock,
   };
   const created: { readonly name: string; readonly close: () => Promise<void> }[] =

@@ -45,6 +45,7 @@ import {
 } from "@ludensagent/composition/events";
 import { startObservationFeed } from "@ludensagent/composition/observations";
 import {
+  computeOnlineElapsedMs,
   isMovementAction,
   normalizeResourceKey,
   type OfflineTimeInterval,
@@ -4181,7 +4182,11 @@ export async function createSessionRuntime(
     readonly maxTriggers: number;
     readonly triggerCount: number;
     readonly preemptedCount: number;
+    readonly lastTriggeredAt?: number;
+    readonly expiryNotifiedAt?: number;
   }
+  const RECENTLY_EXPIRED_REFLEX_WINDOW_MS = 30 * 60_000;
+  const MAX_RECENTLY_EXPIRED_REFLEXES = 3;
   const parseReflexOrders = (content: string | undefined): readonly CachedStandingReflex[] | undefined => {
     if (typeof content !== "string" || content.length === 0) return undefined;
     try {
@@ -4227,6 +4232,12 @@ export async function createSessionRuntime(
             maxTriggers: record.maxTriggers,
             triggerCount: record.triggerCount,
             preemptedCount: typeof record.preemptedCount === "number" ? record.preemptedCount : 0,
+            ...(typeof record.lastTriggeredAt === "number"
+              ? { lastTriggeredAt: record.lastTriggeredAt }
+              : {}),
+            ...(typeof record.expiryNotifiedAt === "number"
+              ? { expiryNotifiedAt: record.expiryNotifiedAt }
+              : {}),
           });
         }
       }
@@ -4243,7 +4254,7 @@ export async function createSessionRuntime(
     if (reflexListTool === undefined || activeSessionIdForTail === undefined) return;
     try {
       const res = await reflexListTool.handler(
-        {},
+        { includeExpired: true },
         {
           sessionId: activeSessionIdForTail,
           runId: "reflex-cache" as RunId,
@@ -4272,7 +4283,25 @@ export async function createSessionRuntime(
               async handler(args, context) {
                 const res = await tool.handler(args, context);
                 const parsed = parseReflexOrders(res.content);
-                if (parsed !== undefined) cachedReflexOrders = parsed;
+                if (parsed !== undefined) {
+                  const includeExpired =
+                    typeof args === "object" &&
+                    args !== null &&
+                    (args as { includeExpired?: unknown }).includeExpired === true;
+                  if (includeExpired || cachedReflexOrders === undefined) {
+                    cachedReflexOrders = parsed;
+                  } else {
+                    const seenIds = new Set(parsed.map((order) => order.id));
+                    const now = clock();
+                    const unobserved = input.readUnobservedIntervals?.();
+                    const retainedExpired = cachedReflexOrders.filter(
+                      (order) =>
+                        !seenIds.has(order.id) &&
+                        !isStandingOrderActive(order, now, unobserved)
+                    );
+                    cachedReflexOrders = [...parsed, ...retainedExpired];
+                  }
+                }
                 return res;
               },
             };
@@ -4481,7 +4510,7 @@ export async function createSessionRuntime(
   };
   const runtimeOptions = {
     model: input.model,
-    maxLengthRetries: 1,
+    maxLengthRetries: 2,
     storage: input.stores.sessionStorage,
     prompts: stableSkillCatalogPrompts(
       input.prompts,
@@ -4747,32 +4776,70 @@ export async function createSessionRuntime(
           const activeOrders = cachedReflexOrders.filter((order) =>
             isStandingOrderActive(order, now, unobserved)
           );
-          const summary =
-            activeOrders.length === 0
-              ? "Standing reflexes: none active (use reflex__design to describe event-triggered reactive routines when needed)."
-              : `Standing reflexes (${activeOrders.length} active): ${activeOrders
-                  .slice(0, 4)
-                  .map((order) => {
-                    const remainingSec = Math.ceil(
-                      standingOrderRemainingMs(order, now, unobserved) / 1_000
-                    );
-                    const mins = Math.round(remainingSec / 60);
-                    const ttl =
-                      remainingSec < 60
-                        ? `${remainingSec}s`
-                        : mins < 60
-                          ? `${mins}m`
-                          : mins % 60 === 0
-                            ? `${mins / 60}h`
-                            : `${Math.floor(mins / 60)}h${mins % 60}m`;
-                    const noteTag = order.note === undefined ? "" : ` [${order.note.slice(0, 60)}]`;
-                    return `${order.id}: ${order.eventType}->${order.skillId}${noteTag} (remaining=${order.maxTriggers - order.triggerCount}/${order.maxTriggers}, ttl=${ttl}${order.preemptedCount > 0 ? `, preempted=${order.preemptedCount}` : ""})`;
-                  })
-                  .join("; ")}${
-                  activeOrders.length > 4
-                    ? ` (+${activeOrders.length - 4} more)`
-                    : ""
-                }`;
+          let summary: string;
+          if (activeOrders.length === 0) {
+            const recentlyExpired = cachedReflexOrders
+              .flatMap((order) => {
+                if (isStandingOrderActive(order, now, unobserved)) return [];
+                const triggerExpired = order.triggerCount >= order.maxTriggers;
+                const expiredAt = triggerExpired
+                  ? Math.max(
+                      order.expiryNotifiedAt ?? 0,
+                      order.lastTriggeredAt ?? 0,
+                      order.createdAt ?? 0
+                    )
+                  : Math.max(order.expiryNotifiedAt ?? 0, order.expiresAt);
+                const elapsedOnlineMs =
+                  unobserved && unobserved.length > 0
+                    ? computeOnlineElapsedMs(expiredAt, now, unobserved)
+                    : now - expiredAt;
+                if (
+                  elapsedOnlineMs < 0 ||
+                  elapsedOnlineMs > RECENTLY_EXPIRED_REFLEX_WINDOW_MS
+                ) {
+                  return [];
+                }
+                return [{ order, expiredAt, reason: triggerExpired ? "maxTriggers" : "expiresAt" }];
+              })
+              .sort((left, right) => right.expiredAt - left.expiredAt)
+              .slice(0, MAX_RECENTLY_EXPIRED_REFLEXES);
+            const baseNone =
+              "Standing reflexes: none active (use reflex__design to describe event-triggered reactive routines when needed).";
+            summary =
+              recentlyExpired.length === 0
+                ? baseNone
+                : `${baseNone} Recently expired: ${recentlyExpired
+                    .map(({ order, reason }) => {
+                      const noteTag =
+                        order.note === undefined ? "" : ` [${order.note.slice(0, 60)}]`;
+                      return `${order.id} (${order.eventType}->${order.skillId}${noteTag}, reason=${reason})`;
+                    })
+                    .join("; ")}.`;
+          } else {
+            summary = `Standing reflexes (${activeOrders.length} active): ${activeOrders
+              .slice(0, 4)
+              .map((order) => {
+                const remainingSec = Math.ceil(
+                  standingOrderRemainingMs(order, now, unobserved) / 1_000
+                );
+                const mins = Math.round(remainingSec / 60);
+                const ttl =
+                  remainingSec < 60
+                    ? `${remainingSec}s`
+                    : mins < 60
+                      ? `${mins}m`
+                      : mins % 60 === 0
+                        ? `${mins / 60}h`
+                        : `${Math.floor(mins / 60)}h${mins % 60}m`;
+                const noteTag = order.note === undefined ? "" : ` [${order.note.slice(0, 60)}]`;
+                return `${order.id}: ${order.eventType}->${order.skillId}${noteTag} (remaining=${order.maxTriggers - order.triggerCount}/${order.maxTriggers}, ttl=${ttl}${order.preemptedCount > 0 ? `, preempted=${order.preemptedCount}` : ""})`;
+              })
+              .join("; ")}${
+              activeOrders.length > 4
+                ? ` (+${activeOrders.length - 4} more)`
+                : ""
+            }`;
+          }
           out.push({
             id: "session:reflexes",
             kind: "observation",

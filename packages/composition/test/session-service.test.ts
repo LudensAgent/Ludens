@@ -39,6 +39,7 @@ import {
   DEFAULT_RETROSPECTIVE_MAX_MODEL_CALLS,
   extractDisposalObservation,
   createSessionWorldLedger,
+  DEFAULT_WORLD_LEDGER_WORKER_IDLE_MS,
   readSessionWorldLedgerSnapshot,
   DEFAULT_SESSION_FAILURE_ESCALATION_THRESHOLD,
   SessionServiceError,
@@ -1471,8 +1472,12 @@ describe("SessionService", () => {
     assert.deepEqual((await ledger.refresh(1)).currentPosition, [4, 5, 6]);
     assert.equal(threads.length, 1, "both projections use the same worker");
 
-    const idleExit = once(threads[0], "exit");
+    // Short idle pauses (e.g., 30s between turns) must keep the worker warm to avoid cold restarts.
     t.mock.timers.tick(30_000);
+    assert.notEqual(threads[0].threadId, -1, "worker must stay warm across short idle pauses");
+
+    const idleExit = once(threads[0], "exit");
+    t.mock.timers.tick(DEFAULT_WORLD_LEDGER_WORKER_IDLE_MS);
     await idleExit;
     process.once("worker", (worker: Worker) => worker.once("online", () => { void worker.terminate(); }));
     assert.equal((await ledger.refresh(2)).worldLedger.storageComplete, false, "an interrupted scan is incomplete");

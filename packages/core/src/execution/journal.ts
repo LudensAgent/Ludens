@@ -336,6 +336,7 @@ interface JournalPersistence {
 
 interface JournalRetentionPolicy {
   readonly retentionMs?: number;
+  readonly maxTerminalRecords?: number;
   readonly pruneIntervalMs?: number;
   readonly clock?: () => number;
 }
@@ -356,6 +357,7 @@ function createJournalWithPersistence(
   const resourceHolders = new Map<string, Set<string>>();
   const pending = new Map<string, ExecutionControlRecord>();
   const retentionMs = retention?.retentionMs ?? 0;
+  const maxTerminalRecords = retention?.maxTerminalRecords ?? 0;
   const pruneIntervalMs = retention?.pruneIntervalMs ?? DEFAULT_JOURNAL_PRUNE_INTERVAL_MS;
   const clock = retention?.clock ?? Date.now;
   let lastPrunedAtMs: number | undefined;
@@ -408,22 +410,40 @@ function createJournalWithPersistence(
   }
 
   const pruneExpired = async (force: boolean): Promise<void> => {
-    if (persistence.remove === undefined || retentionMs <= 0) return;
+    if (
+      persistence.remove === undefined ||
+      (retentionMs <= 0 && maxTerminalRecords <= 0)
+    ) {
+      return;
+    }
     const now = clock();
-    const cutoffMs = now - retentionMs;
-    if (cutoffMs <= 0) return;
+    const cutoffMs = retentionMs > 0 ? now - retentionMs : 0;
     if (!force && lastPrunedAtMs !== undefined && now - lastPrunedAtMs < pruneIntervalMs) {
       return;
     }
     lastPrunedAtMs = now;
-    const expired: ExecutionControlRecord[] = [];
+    const toRemove: ExecutionControlRecord[] = [];
+    const surviving: ExecutionControlRecord[] = [];
     for (const [id, record] of records) {
       if (pending.has(id) || holdsResources(record)) continue;
-      if (record.updatedAt < cutoffMs) {
-        expired.push(record);
+      if (retentionMs > 0 && cutoffMs > 0 && record.updatedAt < cutoffMs) {
+        toRemove.push(record);
+      } else {
+        surviving.push(record);
       }
     }
-    for (const record of expired) {
+    if (maxTerminalRecords > 0 && surviving.length > maxTerminalRecords) {
+      surviving.sort(
+        (left, right) =>
+          left.updatedAt - right.updatedAt ||
+          left.executionId.localeCompare(right.executionId)
+      );
+      const overflow = surviving.length - maxTerminalRecords;
+      for (let i = 0; i < overflow; i += 1) {
+        toRemove.push(surviving[i]!);
+      }
+    }
+    for (const record of toRemove) {
       try {
         await persistence.remove(record.executionId);
         records.delete(record.executionId);
@@ -664,8 +684,10 @@ export function createInMemoryExecutionJournal(): ExecutionJournal {
 
 export interface FileExecutionJournalOptions {
   dataDir: string;
-  /** Maximum age of closed, non-pending journal records to retain on disk; omitted or 0 disables pruning. */
+  /** Maximum age of closed, non-pending journal records to retain on disk; omitted or 0 disables age pruning. */
   retentionMs?: number;
+  /** Maximum number of closed, non-pending journal records to retain on disk; omitted or 0 disables count pruning. */
+  maxTerminalRecords?: number;
   /** Minimum interval between retention pruning sweeps. Defaults to 1 hour. */
   pruneIntervalMs?: number;
   clock?: () => number;
@@ -708,6 +730,17 @@ export function createFileExecutionJournal(
   ) {
     throw invalidExecutionInput(
       "file journal retentionMs must be a non-negative finite number"
+    );
+  }
+  if (
+    options.maxTerminalRecords !== undefined &&
+    (typeof options.maxTerminalRecords !== "number" ||
+      !Number.isFinite(options.maxTerminalRecords) ||
+      !Number.isInteger(options.maxTerminalRecords) ||
+      options.maxTerminalRecords < 0)
+  ) {
+    throw invalidExecutionInput(
+      "file journal maxTerminalRecords must be a non-negative integer"
     );
   }
   if (
@@ -849,6 +882,9 @@ export function createFileExecutionJournal(
     },
   }, {
     ...(options.retentionMs === undefined ? {} : { retentionMs: options.retentionMs }),
+    ...(options.maxTerminalRecords === undefined
+      ? {}
+      : { maxTerminalRecords: options.maxTerminalRecords }),
     ...(options.pruneIntervalMs === undefined ? {} : { pruneIntervalMs: options.pruneIntervalMs }),
     ...(options.clock === undefined ? {} : { clock: options.clock }),
   });

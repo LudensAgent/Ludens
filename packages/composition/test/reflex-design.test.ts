@@ -2080,4 +2080,128 @@ describe("reflex__design IR compiler subagent", () => {
       }
     });
   });
+
+  it("instructs binding both target identifier and fallback origin/position coordinates when both schemas provide them", async () => {
+    await withTempDir(async (dataDir) => {
+      const store = createReflexStore({ dataDir });
+      const skills: readonly ReflexDesignSkillContract[] = [
+        ...TEST_SKILLS,
+        {
+          ref: {
+            namespace: "demo",
+            skillId: "move.evade",
+            version: "1.0.0",
+            contentHash: TEST_HASH,
+          },
+          description: "Move away from an approaching entity or fallback origin.",
+          readOnly: false,
+          inputContract: makeContract("demo/move.evade", {
+            type: "object",
+            fields: {
+              fromEntityId: { type: "number", integer: true },
+              fromPosition: {
+                type: "object",
+                fields: {
+                  x: { type: "number" },
+                  y: { type: "number" },
+                  z: { type: "number" },
+                },
+                optional: [],
+              },
+              distance: { type: "number", minimum: 2, maximum: 24 },
+            },
+            optional: ["fromEntityId", "fromPosition", "distance"],
+          }),
+          outputContract: makeContract("demo/move.evade", { type: "object", fields: {} }),
+        },
+      ];
+      const domain: ReflexDesignDomainSpec = {
+        eventSchemas: [
+          {
+            eventType: "entity.approached",
+            description: "An entity entered close proximity.",
+            payloadSchema: {
+              type: "object",
+              fields: {
+                entityId: { type: "number", integer: true },
+                entityName: { type: "string" },
+                entityType: { type: "string", enum: ["hostile", "passive"] },
+                distance: { type: "number" },
+                position: {
+                  type: "object",
+                  fields: {
+                    x: { type: "number" },
+                    y: { type: "number" },
+                    z: { type: "number" },
+                  },
+                  optional: [],
+                },
+              },
+              optional: [],
+            },
+          },
+        ],
+      };
+
+      const captured: ModelRequest[] = [];
+      const completed: ReflexDesignJobRecord[] = [];
+      const subagent = createReflexDesignSubagent({
+        model: modelFromResponses([
+          JSON.stringify({
+            status: "ok",
+            summary: "Evade close hostiles using both entity id and fallback position.",
+            orders: [
+              {
+                eventType: "entity.approached",
+                conditions: [
+                  { field: "payload.entityType", op: "eq", value: "hostile" },
+                  { field: "payload.distance", op: "lt", value: 6 },
+                ],
+                interruptActive: true,
+                note: "Evade close hostile",
+                program: {
+                  type: "call",
+                  id: "evade_1",
+                  skill: "move.evade",
+                  inputs: {
+                    fromEntityId: { $event: "payload.entityId" },
+                    fromPosition: { $event: "payload.position" },
+                    distance: 8,
+                  },
+                },
+              },
+            ],
+          }),
+        ], captured),
+        modelName: "fast-model",
+        store,
+        sessionKey: "sess-fallback-pos",
+        domain,
+        listSkillContracts: () => skills,
+        onJobCompleted: (job) => completed.push(job),
+      });
+      try {
+        const started = await subagent.tool.handler(
+          { intent: "Evade nearby hostile entities" },
+          toolContext("sess-fallback-pos")
+        );
+        assert.equal(started.status, "completed");
+        const job = await waitForCompletion(completed, 1);
+        assert.equal(job.status, "completed", job.errorMessage ?? "");
+        const systemPrompt = String(captured[0]?.messages[0]?.content ?? "");
+        assert.match(
+          systemPrompt,
+          /fallback position\/origin coordinate/i,
+          "Rule 7 must explicitly instruct binding fallback position/origin alongside entity/target identifier"
+        );
+        assert.doesNotMatch(
+          systemPrompt,
+          /Omit optional volatile slot\/index\/position parameters/i,
+          "Rule 7 must not tell the compiler to drop fallback position parameters"
+        );
+      } finally {
+        await subagent.dispose();
+      }
+    });
+  });
 });

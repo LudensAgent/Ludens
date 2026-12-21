@@ -432,3 +432,59 @@ test("file material store prunes expired terminal materials on load and update w
   assert.ok(await reopened.get("mat_old_running"));
   assert.deepEqual(await readdir(dir), ["mat_old_running.json"]);
 });
+
+test("file material store enforces maxTerminalMaterials oldest-first while preserving pending materials", async (t) => {
+  const dir = await tempDir();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  for (const bad of [-1, 1.5, Number.NaN]) {
+    assert.throws(
+      () => createFileExecutionMaterialStore({ dataDir: dir, maxTerminalMaterials: bad }),
+      { code: "invalid_input" },
+    );
+  }
+
+  let now = 1_700_000_000_000;
+  const store = createFileExecutionMaterialStore({
+    dataDir: dir,
+    retentionMs: 0,
+    maxTerminalMaterials: 2,
+    pruneIntervalMs: 0,
+    clock: () => now,
+  });
+
+  const base = material();
+  await store.create({
+    ...base,
+    materialRef: "mat_pending",
+    executionId: "exec_pending",
+    createdAt: now,
+    updatedAt: now,
+    report: { ...base.report, materialRef: "mat_pending", status: "running" },
+  });
+
+  for (const index of [1, 2, 3, 4]) {
+    now += 1_000;
+    const ref = `mat_done_${index}`;
+    await store.create({
+      ...base,
+      materialRef: ref,
+      executionId: `exec_done_${index}`,
+      createdAt: now,
+      updatedAt: now,
+      report: { ...base.report, materialRef: ref, status: "completed" },
+    });
+  }
+
+  assert.equal(await store.get("mat_done_1"), null);
+  assert.equal(await store.findByExecutionId("exec_done_1"), null);
+  assert.equal(await store.get("mat_done_2"), null);
+  assert.ok(await store.get("mat_done_3"));
+  assert.ok(await store.get("mat_done_4"));
+  assert.ok(await store.get("mat_pending"));
+  assert.deepEqual((await readdir(dir)).sort(), [
+    "mat_done_3.json",
+    "mat_done_4.json",
+    "mat_pending.json",
+  ]);
+});

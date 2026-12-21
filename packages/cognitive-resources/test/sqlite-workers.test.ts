@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -110,4 +110,47 @@ test("pending calls reject after worker exit and idle workers allow the process 
   await run(process.execPath, ["--eval", open + `
     for (const p of providers) assert.equal((await p.health()).status, "healthy");
   `], { timeout: 10_000 });
+});
+
+test("live workers truncate oversized WAL files after checkpoint and on close", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-worker-wal-truncate-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filePath = join(directory, "knowledge.sqlite");
+  const walPath = `${filePath}-wal`;
+  const walSize = async (): Promise<number> => {
+    try {
+      return (await stat(walPath)).size;
+    } catch {
+      return 0;
+    }
+  };
+  const provider = await createWorkerSqliteKnowledgeProvider({
+    filePath,
+    checkpointIntervalMs: 300,
+  });
+  try {
+    // Write ~5 MiB (> 1,000 4 KiB WAL frames) in a burst before the checkpoint tick fires.
+    const chunk = "k".repeat(32 * 1024);
+    for (let i = 0; i < 160; i += 1) {
+      await provider.ingest({
+        domain: { domainId: "test", authority: "unknown" },
+        source: { canonicalId: `doc-${i}`, authority: "unknown", fetchedAt: i + 1 },
+        content: `${i}:${chunk}`,
+      }, context);
+    }
+    await t.waitFor(async () => {
+      assert.equal(await walSize(), 0, "oversized WAL must be truncated back to 0 bytes while open");
+    });
+
+    // Write one small document so WAL becomes non-empty, then verify close() truncates it.
+    await provider.ingest({
+      domain: { domainId: "test", authority: "unknown" },
+      source: { canonicalId: "doc-final", authority: "unknown", fetchedAt: 999 },
+      content: "final small entry",
+    }, context);
+    assert.ok((await walSize()) > 0, "small write should populate WAL before close");
+  } finally {
+    await provider.close();
+  }
+  assert.equal(await walSize(), 0, "WAL file must be truncated on worker close");
 });

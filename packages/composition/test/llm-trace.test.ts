@@ -13,6 +13,8 @@ import type { ModelResponse } from "@ludensagent/core/protocol";
 
 import {
   createLlmTraceRecorder,
+  DEFAULT_LLM_TRACE_MAX_TOTAL_BYTES,
+  DEFAULT_LLM_TRACE_MAX_TRACES,
   DEFAULT_LLM_TRACE_RETENTION_MS,
 } from "@ludensagent/composition/llm-trace";
 
@@ -847,5 +849,113 @@ describe("LLM trace isolation and edge cases", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("enforces maxTraces and maxTotalBytes bounds oldest-first while preserving in-flight traces", async (t) => {
+    assert.equal(DEFAULT_LLM_TRACE_MAX_TOTAL_BYTES, 512 * 1024 * 1024);
+    assert.equal(DEFAULT_LLM_TRACE_MAX_TRACES, 4_000);
+    const dir = await mkdtemp(join(tmpdir(), "ludens-llm-trace-caps-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+
+    for (const [label, invalidOpts] of [
+      ["negative maxTotalBytes", { maxTotalBytes: -1 }],
+      ["NaN maxTotalBytes", { maxTotalBytes: Number.NaN }],
+      ["negative maxTraces", { maxTraces: -1 }],
+      ["non-integer maxTraces", { maxTraces: 2.5 }],
+    ] as const) {
+      assert.throws(
+        () =>
+          createLlmTraceRecorder({
+            dataDir: dir,
+            sessionKey: "invalid",
+            ...invalidOpts,
+          }),
+        TypeError,
+        `expected TypeError for ${label}`
+      );
+    }
+
+    // 1. maxTraces cap evicts oldest completed traces and preserves in-flight trace.
+    let now = NOW;
+    const countRecorder = createLlmTraceRecorder({
+      dataDir: dir,
+      sessionKey: "count-cap",
+      clock: () => now,
+      retentionMs: 0,
+      maxTotalBytes: 0,
+      maxTraces: 2,
+      pruneIntervalMs: 0,
+    });
+    let releaseInFlight!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseInFlight = resolve;
+    });
+    const countWrapped = countRecorder.wrap(
+      provider(async (request) => {
+        if (request.requestId === "c_inflight") await gate;
+        return response();
+      })
+    );
+    const inFlight = countWrapped.generate({
+      requestId: "c_inflight",
+      model: "fast",
+      messages: [],
+      tools: [],
+      maxOutputTokens: 8,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    for (const id of ["c_1", "c_2", "c_3", "c_4"]) {
+      now += 1_000;
+      await countWrapped.generate({
+        requestId: id,
+        model: "fast",
+        messages: [],
+        tools: [],
+        maxOutputTokens: 8,
+      });
+    }
+    const countRoot = join(dir, "sessions", "count-cap", "llm-traces");
+    assert.deepEqual(
+      (await countRecorder.list(10)).map((entry) => entry.callId),
+      ["c_4", "c_3"]
+    );
+    assert.equal(existsSync(join(countRoot, "c_1")), false);
+    assert.equal(existsSync(join(countRoot, "c_2")), false);
+    assert.equal(existsSync(join(countRoot, "c_inflight")), true);
+    const countRanks = await readFile(join(countRoot, "@ranks-v1.jsonl"), "utf8");
+    assert.ok(!countRanks.includes("c_1") && !countRanks.includes("c_2"));
+    releaseInFlight();
+    await inFlight;
+
+    // 2. maxTotalBytes cap evicts oldest completed traces by disk bytes while keeping newest trace.
+    const bigPayload = "x".repeat(4_000);
+    const byteRecorder = createLlmTraceRecorder({
+      dataDir: dir,
+      sessionKey: "byte-cap",
+      clock: () => now,
+      retentionMs: 0,
+      maxTraces: 0,
+      maxTotalBytes: 6_500,
+      pruneIntervalMs: 0,
+    });
+    const byteWrapped = byteRecorder.wrap(provider(async () => response()));
+    for (const id of ["b_1", "b_2", "b_3"]) {
+      now += 1_000;
+      await byteWrapped.generate({
+        requestId: id,
+        model: "fast",
+        messages: [{ id: "m", role: "user", content: bigPayload, createdAt: now }],
+        tools: [],
+        maxOutputTokens: 8,
+      });
+    }
+    const byteRoot = join(dir, "sessions", "byte-cap", "llm-traces");
+    assert.deepEqual(
+      (await byteRecorder.list(10)).map((entry) => entry.callId),
+      ["b_3"]
+    );
+    assert.equal(existsSync(join(byteRoot, "b_1")), false);
+    assert.equal(existsSync(join(byteRoot, "b_2")), false);
+    assert.equal(existsSync(join(byteRoot, "b_3")), true);
   });
 });
