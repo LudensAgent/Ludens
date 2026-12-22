@@ -28,6 +28,7 @@ import type {
   EvaluationEvaluatorMetaView,
   EvaluationHistoryPointView,
   EvaluationMetricView,
+  EvaluationReportLocaleOverlayView,
   EvaluationReportView,
   ExecuteSessionMigrationResultView,
   ExecutionView,
@@ -4559,6 +4560,147 @@ function parseEvaluationDiagnostic(
   };
 }
 
+function parseStringRecord(
+  value: unknown,
+  path: string
+): Readonly<Record<string, string>> {
+  const entry = object(value, path);
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(entry)) {
+    out[k] = text(v, `${path}.${k}`);
+  }
+  return out;
+}
+
+function parseLocaleOverlay(
+  value: unknown,
+  path: string
+): EvaluationReportLocaleOverlayView {
+  const entry = object(value, path);
+  let dimensions:
+    | Record<string, { readonly label?: string; readonly note?: string }>
+    | undefined;
+  if (entry["dimensions"] !== undefined) {
+    const raw = object(entry["dimensions"], `${path}.dimensions`);
+    dimensions = {};
+    for (const [id, item] of Object.entries(raw)) {
+      const rec = object(item, `${path}.dimensions.${id}`);
+      dimensions[id] = {
+        ...(rec["label"] === undefined
+          ? {}
+          : { label: text(rec["label"], `${path}.dimensions.${id}.label`) }),
+        ...(rec["note"] === undefined
+          ? {}
+          : { note: text(rec["note"], `${path}.dimensions.${id}.note`) }),
+      };
+    }
+  }
+  let metrics:
+    | Record<
+        string,
+        {
+          readonly label?: string;
+          readonly formattedValue?: string;
+          readonly targetLabel?: string;
+        }
+      >
+    | undefined;
+  if (entry["metrics"] !== undefined) {
+    const raw = object(entry["metrics"], `${path}.metrics`);
+    metrics = {};
+    for (const [id, item] of Object.entries(raw)) {
+      const rec = object(item, `${path}.metrics.${id}`);
+      metrics[id] = {
+        ...(rec["label"] === undefined
+          ? {}
+          : { label: text(rec["label"], `${path}.metrics.${id}.label`) }),
+        ...(rec["formattedValue"] === undefined
+          ? {}
+          : {
+              formattedValue: text(
+                rec["formattedValue"],
+                `${path}.metrics.${id}.formattedValue`
+              ),
+            }),
+        ...(rec["targetLabel"] === undefined
+          ? {}
+          : {
+              targetLabel: text(
+                rec["targetLabel"],
+                `${path}.metrics.${id}.targetLabel`
+              ),
+            }),
+      };
+    }
+  }
+  let diagnostics:
+    | Record<string, { readonly title?: string; readonly detail?: string }>
+    | undefined;
+  if (entry["diagnostics"] !== undefined) {
+    const raw = object(entry["diagnostics"], `${path}.diagnostics`);
+    diagnostics = {};
+    for (const [code, item] of Object.entries(raw)) {
+      const rec = object(item, `${path}.diagnostics.${code}`);
+      diagnostics[code] = {
+        ...(rec["title"] === undefined
+          ? {}
+          : { title: text(rec["title"], `${path}.diagnostics.${code}.title`) }),
+        ...(rec["detail"] === undefined
+          ? {}
+          : {
+              detail: text(rec["detail"], `${path}.diagnostics.${code}.detail`),
+            }),
+      };
+    }
+  }
+  return {
+    ...(entry["evaluatorName"] === undefined
+      ? {}
+      : { evaluatorName: text(entry["evaluatorName"], `${path}.evaluatorName`) }),
+    ...(entry["gameTimeLabel"] === undefined
+      ? {}
+      : { gameTimeLabel: text(entry["gameTimeLabel"], `${path}.gameTimeLabel`) }),
+    ...(entry["overallLabel"] === undefined
+      ? {}
+      : { overallLabel: text(entry["overallLabel"], `${path}.overallLabel`) }),
+    ...(entry["overallSummary"] === undefined
+      ? {}
+      : {
+          overallSummary: text(
+            entry["overallSummary"],
+            `${path}.overallSummary`
+          ),
+        }),
+    ...(dimensions === undefined ? {} : { dimensions }),
+    ...(metrics === undefined ? {} : { metrics }),
+    ...(diagnostics === undefined ? {} : { diagnostics }),
+    ...(entry["metadataLabels"] === undefined
+      ? {}
+      : {
+          metadataLabels: parseStringRecord(
+            entry["metadataLabels"],
+            `${path}.metadataLabels`
+          ),
+        }),
+    ...(entry["metadataValues"] === undefined
+      ? {}
+      : {
+          metadataValues: parseStringRecord(
+            entry["metadataValues"],
+            `${path}.metadataValues`
+          ),
+        }),
+    ...(entry["tierLabels"] === undefined
+      ? {}
+      : {
+          tierLabels: parseStringRecord(
+            entry["tierLabels"],
+            `${path}.tierLabels`
+          ),
+        }),
+  };
+}
+
 function parseEvaluationReport(value: unknown, path: string): EvaluationReportView {
   const entry = object(value, path);
   if (entry["schemaVersion"] !== 1) {
@@ -4578,6 +4720,17 @@ function parseEvaluationReport(value: unknown, path: string): EvaluationReportVi
       ) {
         metadata[k] = v;
       }
+    }
+  }
+  let locales: Record<string, EvaluationReportLocaleOverlayView> | undefined;
+  if (entry["locales"] !== undefined) {
+    const rawLocales = object(entry["locales"], `${path}.locales`);
+    locales = {};
+    for (const [tag, overlay] of Object.entries(rawLocales)) {
+      if (tag.trim().length === 0) {
+        fail(`${path}.locales`, "non-empty locale tags");
+      }
+      locales[tag] = parseLocaleOverlay(overlay, `${path}.locales.${tag}`);
     }
   }
   return {
@@ -4611,6 +4764,7 @@ function parseEvaluationReport(value: unknown, path: string): EvaluationReportVi
       parseEvaluationDiagnostic
     ),
     ...(metadata === undefined ? {} : { metadata }),
+    ...(locales === undefined ? {} : { locales }),
   };
 }
 

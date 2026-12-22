@@ -578,6 +578,13 @@ test("Control plane HTTP evaluation routes validate uploads, redact base64 from 
           grade: input.uploadedSave ? "S" : "C",
           label: "GW-Score",
         },
+        locales: {
+          zh: {
+            evaluatorName: "网格世界评分",
+            overallLabel: "网格总分",
+            metadataLabels: { mode: "模式" },
+          },
+        },
       }),
   };
   const evalModule: GameAdapterModule = {
@@ -666,14 +673,29 @@ test("Control plane HTTP evaluation routes validate uploads, redact base64 from 
   });
   assert.equal(runRes.status, 200);
   const runBody = (await runRes.json()) as {
-    latest: { overall: { score: number; grade: string }; sourceRef: string; provenance: string };
+    latest: {
+      overall: { score: number; grade: string };
+      sourceRef: string;
+      provenance: string;
+      locales?: Record<string, { evaluatorName?: string; overallLabel?: string }>;
+    };
     history: unknown[];
   };
   assert.equal(runBody.latest.overall.score, 91.5);
   assert.equal(runBody.latest.overall.grade, "S");
   assert.equal(runBody.latest.sourceRef, `empire_2230.sav:${secretSaveBytes.byteLength}`);
   assert.equal(runBody.latest.provenance, "omniscient_save");
+  assert.equal(runBody.latest.locales?.["zh"]?.evaluatorName, "网格世界评分");
+  assert.equal(runBody.latest.locales?.["zh"]?.overallLabel, "网格总分");
   assert.equal(runBody.history.length, 1);
+
+  // Persisted report reloads locales intact on subsequent GET /evaluation.
+  const getAfterRun = await fetch(`${harness.url}/api/v1/sessions/eval-sess/evaluation`, { headers: AUTH });
+  assert.equal(getAfterRun.status, 200);
+  const reloadedBody = (await getAfterRun.json()) as {
+    latest: { locales?: Record<string, { overallLabel?: string }> } | null;
+  };
+  assert.equal(reloadedBody.latest?.locales?.["zh"]?.overallLabel, "网格总分");
 
   // Verify audit log recorded redacted metadata and did NOT leak contentBase64.
   const auditRes = await fetch(`${harness.url}/api/v1/audit`, { headers: AUTH });

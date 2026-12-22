@@ -127,6 +127,9 @@ const zhMessages = {
   "error.adapter_version_not_enabled": "目标适配器版本尚未启用，请先在适配器页面启用后再试。",
   "error.host_incompatible": "该适配器版本与当前 Ludens 主程序版本不兼容，请先升级 Ludens 或选择兼容的适配器版本。",
   "error.integrity_failed": "备份完整性校验失败（文件缺失或校验和不匹配），已中止恢复以保护当前数据。",
+  "error.evaluation_failed": "评分评估失败",
+  "error.evaluation_invalid": "适配器返回的评分报告不符合契约规范。",
+  "error.not_supported": "当前适配器不支持该能力。",
   "error.internal_error": "控制面内部错误，请查看服务日志。",
 } as const;
 
@@ -247,6 +250,9 @@ const enMessages: Readonly<Record<MessageKey, string>> = {
   "error.adapter_version_not_enabled": "The target adapter version is not enabled yet. Enable it on the Adapters page first.",
   "error.host_incompatible": "This adapter version is incompatible with the current Ludens host version. Update Ludens or pick a compatible adapter version.",
   "error.integrity_failed": "Backup integrity verification failed (missing file or checksum mismatch). Restore aborted to protect current data.",
+  "error.evaluation_failed": "Evaluation failed",
+  "error.evaluation_invalid": "Adapter produced an invalid evaluation report.",
+  "error.not_supported": "This capability is not supported by the current adapter.",
   "error.internal_error": "Internal control plane error. Check server logs.",
 };
 

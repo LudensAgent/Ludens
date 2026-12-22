@@ -56,6 +56,8 @@ const CODE_MESSAGES: Readonly<Record<string, MessageKey>> = {
   adapter_version_not_enabled: "error.adapter_version_not_enabled",
   host_incompatible: "error.host_incompatible",
   integrity_failed: "error.integrity_failed",
+  evaluation_invalid: "error.evaluation_invalid",
+  not_supported: "error.not_supported",
   internal_error: "error.internal_error",
 };
 
@@ -69,6 +71,13 @@ export function describeApiError(error: unknown): string {
   }
   if (error.status === 401 && error.code === "unauthorized") {
     return t("error.unauthorized");
+  }
+  if (error.code === "evaluation_failed") {
+    const prefix = t("error.evaluation_failed");
+    const detail = error.message.trim();
+    return detail.length > 0
+      ? tr(`${prefix}：${detail}（${error.code}）`, `${prefix}: ${detail} (${error.code})`)
+      : tr(`${prefix}（${error.code}）`, `${prefix} (${error.code})`);
   }
   const key = CODE_MESSAGES[error.code];
   if (key !== undefined) {

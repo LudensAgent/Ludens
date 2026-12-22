@@ -42,6 +42,21 @@ describe("describeApiError", () => {
         contains: ["Idempotency-Key", "idempotency_key_required"],
       },
       {
+        name: "evaluation failed keeps adapter detail",
+        error: new ApiError(422, "evaluation_failed", "No save archive found"),
+        contains: ["评分评估失败", "No save archive found", "evaluation_failed"],
+      },
+      {
+        name: "evaluation invalid",
+        error: new ApiError(500, "evaluation_invalid", "bad schema"),
+        contains: ["评分报告不符合契约", "evaluation_invalid"],
+      },
+      {
+        name: "not supported",
+        error: new ApiError(422, "not_supported", "adapter lacks evaluation"),
+        contains: ["不支持该能力", "not_supported"],
+      },
+      {
         name: "unknown code keeps diagnostics",
         error: new ApiError(400, "custom_code", "details"),
         contains: ["custom_code", "details"],

@@ -600,6 +600,26 @@ export const sessionEvaluationSample = {
       },
     ],
     metadata: { difficulty: "ensign" },
+    locales: {
+      zh: {
+        evaluatorName: "示例综合评分器",
+        overallLabel: "综合分",
+        overallSummary: "扩张稳健，科研略有滞后",
+        dimensions: {
+          l1: { label: "执行健康度" },
+          l3: { label: "同图对比分位", note: "实时模式暂不可用" },
+        },
+        metrics: {
+          success_rate: { label: "操作成功率", formattedValue: "92%", targetLabel: "≥ 85%" },
+        },
+        diagnostics: {
+          science_lag: { title: "科研落后于基准", detail: "月科研 18，目标 45。" },
+        },
+        metadataLabels: { difficulty: "游戏难度" },
+        metadataValues: { difficulty: "少尉" },
+        tierLabels: { competent: "合格" },
+      },
+    },
   },
   history: [
     {

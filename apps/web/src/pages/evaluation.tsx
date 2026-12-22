@@ -3,14 +3,14 @@ import type {
   EvaluationDiagnosticView,
   EvaluationDimensionView,
   EvaluationHistoryPointView,
+  EvaluationReportLocaleOverlayView,
   EvaluationReportView,
   SessionEvaluationView,
 } from "@ludensagent/control-plane/api-types";
 import { describeApiError } from "@ludensagent/web/api/errors";
 import { useResource } from "@ludensagent/web/api/use-resource";
 import { useConsole } from "@ludensagent/web/console-context";
-import { formatTime } from "@ludensagent/web/format";
-import { tr, useLocale } from "@ludensagent/web/i18n";
+import { tr, useLocale, type Locale } from "@ludensagent/web/i18n";
 import {
   IconArrowUpRight,
   IconGauge,
@@ -134,6 +134,43 @@ function formatMetaKey(key: string): string {
   return spaced.charAt(0).toUpperCase() + spaced.slice(1);
 }
 
+/**
+ * Resolves the best matching optional adapter-supplied locale overlay for the
+ * active console locale (`"zh-CN"` matches `"zh-CN"` first, then `"zh"`).
+ */
+export function resolveReportLocaleOverlay(
+  report: Pick<EvaluationReportView, "locales">,
+  locale: Locale
+): EvaluationReportLocaleOverlayView | undefined {
+  const locales = report.locales;
+  if (locales === undefined) return undefined;
+  if (locales[locale] !== undefined) return locales[locale];
+  const lower = locale.toLowerCase();
+  const base = lower.split("-")[0] ?? lower;
+  let baseMatch: EvaluationReportLocaleOverlayView | undefined;
+  for (const [tag, overlay] of Object.entries(locales)) {
+    const normalized = tag.toLowerCase();
+    if (normalized === lower) return overlay;
+    if (baseMatch === undefined && normalized === base) {
+      baseMatch = overlay;
+    }
+  }
+  return baseMatch;
+}
+
+function formatTierLabel(
+  raw: string,
+  overlay: EvaluationReportLocaleOverlayView | undefined
+): string {
+  return overlay?.tierLabels?.[raw] ?? formatStatusLabel(raw);
+}
+
+function shortSourceLabel(sourceKind: "save_file" | "live_memory" | "hybrid"): string {
+  if (sourceKind === "save_file") return tr("存档", "Save");
+  if (sourceKind === "hybrid") return tr("混合", "Hybrid");
+  return tr("实时", "Live");
+}
+
 function sourceLabel(sourceKind: "save_file" | "live_memory" | "hybrid"): string {
   if (sourceKind === "save_file") return tr("存档解析", "Save File");
   if (sourceKind === "live_memory") return tr("实时内存", "Live Memory");
@@ -167,7 +204,7 @@ export function SessionScoreCapsule({
   readonly sessionKey: string;
   readonly supportsEvaluation?: boolean;
 }) {
-  useLocale();
+  const locale = useLocale();
   const { api, stream } = useConsole();
   const snapshot = useStreamSnapshot(stream);
   const lastEvalEventId = useMemo(() => {
@@ -188,6 +225,10 @@ export function SessionScoreCapsule({
 
   if (!supportsEvaluation) return null;
   const latest = res.data?.latest ?? null;
+  const overlay = latest === null ? undefined : resolveReportLocaleOverlay(latest, locale);
+  const evaluatorName = overlay?.evaluatorName ?? latest?.evaluatorName ?? "";
+  const overallLabel = overlay?.overallLabel ?? latest?.overall.label ?? "";
+  const gameTimeLabel = overlay?.gameTimeLabel ?? latest?.gameTimeLabel ?? "";
   return (
     <a
       className={styles.scoreCapsule}
@@ -195,7 +236,7 @@ export function SessionScoreCapsule({
       title={
         latest === null
           ? tr("前往得分分析台运行实时/存档评分", "Open Score Analyzer to evaluate this session")
-          : `${latest.evaluatorName} · ${sourceLabel(latest.sourceKind)} · ${latest.sourceRef}`
+          : `${evaluatorName} · ${sourceLabel(latest.sourceKind)} · ${latest.sourceRef}`
       }
     >
       <IconGauge size={13} />
@@ -204,12 +245,12 @@ export function SessionScoreCapsule({
       ) : (
         <>
           <span>
-            {latest.overall.label} {latest.overall.score.toFixed(1)}
+            {overallLabel} {latest.overall.score.toFixed(1)}
             {latest.overall.grade ? ` (${latest.overall.grade})` : ""}
           </span>
-          <span style={{ opacity: 0.7 }}>· {latest.gameTimeLabel}</span>
+          <span style={{ opacity: 0.7 }}>· {gameTimeLabel}</span>
           <Badge tone={latest.sourceKind === "save_file" ? "info" : "neutral"}>
-            {latest.sourceKind === "save_file" ? tr("存档", "Save") : tr("实时", "Live")}
+            {shortSourceLabel(latest.sourceKind)}
           </Badge>
         </>
       )}
@@ -267,9 +308,11 @@ function ScoreGauge({
 function EvaluationTrendCard({
   latest,
   history,
+  overlay,
 }: {
   readonly latest: EvaluationReportView;
   readonly history: readonly EvaluationHistoryPointView[];
+  readonly overlay: EvaluationReportLocaleOverlayView | undefined;
 }) {
   const locale = useLocale();
   const hasTrend = history.length >= 2;
@@ -308,7 +351,7 @@ function EvaluationTrendCard({
     latest.dimensions.slice(0, SERIES_COLORS.length - 1).forEach((dim, idx) => {
       list.push({
         id: dim.id,
-        label: dim.label,
+        label: overlay?.dimensions?.[dim.id]?.label ?? dim.label,
         color: SERIES_COLORS[idx + 1]!,
         values: history.map((pt) => {
           const val = pt.dimensionScores[dim.id];
@@ -318,7 +361,7 @@ function EvaluationTrendCard({
       });
     });
     return list;
-  }, [history, latest.dimensions, locale]);
+  }, [history, latest.dimensions, overlay, locale]);
 
   const safeHoveredIdx =
     hoveredIdx !== null && hoveredIdx < history.length ? hoveredIdx : null;
@@ -384,7 +427,9 @@ function EvaluationTrendCard({
         <div className={styles.chartTitleGroup}>
           <h2>{tr("实时演进趋势（0–100 归一化）", "Score Trend (0–100 Normalized)")}</h2>
           <span className={styles.pointCountPill}>
-            {tr(`${history.length} 个采样点`, `${history.length} samples`)}
+            {history.length === 1
+              ? tr("1 个采样点", "1 sample")
+              : tr(`${history.length} 个采样点`, `${history.length} samples`)}
           </span>
         </div>
 
@@ -597,15 +642,16 @@ function EvaluationTrendCard({
       <div className={styles.dimSummaryStrip}>
         {latest.dimensions.map((dim, idx) => {
           const color = SERIES_COLORS[(idx + 1) % SERIES_COLORS.length]!;
+          const dimLabel = overlay?.dimensions?.[dim.id]?.label ?? dim.label;
           const pct =
             dim.score === null || dim.maxScore <= 0
               ? null
               : Math.max(0, Math.min(100, (dim.score / dim.maxScore) * 100));
           return (
-            <div key={dim.id} className={styles.dimSummaryTile} title={dim.label}>
+            <div key={dim.id} className={styles.dimSummaryTile} title={dimLabel}>
               <div className={styles.dimSummaryTop}>
                 <span className={styles.legendDot} style={{ background: color }} />
-                <span className={styles.dimSummaryName}>{dim.label}</span>
+                <span className={styles.dimSummaryName}>{dimLabel}</span>
               </div>
               <div className={styles.dimSummaryScoreRow}>
                 <span className={styles.dimSummaryVal}>
@@ -615,7 +661,7 @@ function EvaluationTrendCard({
                   <Badge tone={statusTone(dim.status)}>{dim.grade}</Badge>
                 ) : dim.tier !== undefined ? (
                   <Badge tone={statusTone(dim.status)}>
-                    {formatStatusLabel(dim.tier)}
+                    {formatTierLabel(dim.tier, overlay)}
                   </Badge>
                 ) : null}
               </div>
@@ -637,7 +683,12 @@ function EvaluationTrendCard({
         {activePoint !== undefined ? (
           <div className={styles.chartReadout}>
             <span>
-              <strong>{activePoint.gameTimeLabel}</strong>
+              <strong>
+                {activePoint.evaluatedAt === latest.evaluatedAt &&
+                overlay?.gameTimeLabel !== undefined
+                  ? overlay.gameTimeLabel
+                  : activePoint.gameTimeLabel}
+              </strong>
             </span>
             <span>
               {tr("总分", "Score")}: <strong>{activePoint.score.toFixed(1)}</strong>/{activePoint.maxScore}
@@ -673,10 +724,15 @@ function estimateDimensionWeight(dim: EvaluationDimensionView): number {
 function DimensionCard({
   dimension,
   accentColor,
+  overlay,
 }: {
   readonly dimension: EvaluationDimensionView;
   readonly accentColor: string;
+  readonly overlay: EvaluationReportLocaleOverlayView | undefined;
 }) {
+  const dimOverlay = overlay?.dimensions?.[dimension.id];
+  const dimLabel = dimOverlay?.label ?? dimension.label;
+  const dimNote = dimOverlay?.note ?? dimension.note;
   const pct =
     dimension.score === null || dimension.maxScore <= 0
       ? null
@@ -699,18 +755,25 @@ function DimensionCard({
           m.targetLabel === undefined
       );
 
+  const metricBadgeText = (m: EvaluationDimensionView["metrics"][number]): string | undefined =>
+    m.tier !== undefined
+      ? formatTierLabel(m.tier, overlay)
+      : m.status !== undefined
+        ? formatStatusLabel(m.status)
+        : undefined;
+
   return (
     <article className={styles.dimensionCard}>
       <div className={styles.dimensionHead}>
         <div className={styles.dimensionTitle}>
           <span className={styles.dimDot} style={{ background: accentColor }} />
-          <h3>{dimension.label}</h3>
+          <h3>{dimLabel}</h3>
           {dimension.grade !== undefined && (
             <Badge tone={statusTone(dimension.status)}>{dimension.grade}</Badge>
           )}
           {dimension.tier !== undefined && (
             <Badge tone={statusTone(dimension.status)}>
-              {formatStatusLabel(dimension.tier)}
+              {formatTierLabel(dimension.tier, overlay)}
             </Badge>
           )}
           {dimension.weight !== undefined && (
@@ -744,7 +807,7 @@ function DimensionCard({
       {dimension.score === null && dimension.metrics.length === 0 ? (
         <div className={styles.unavailableBox}>
           <span>
-            {dimension.note ??
+            {dimNote ??
               tr(
                 "当前评估模式下该维度暂不可用。",
                 "This dimension is unavailable in the current evaluation mode."
@@ -761,32 +824,34 @@ function DimensionCard({
         </div>
       ) : (
         <>
-          {dimension.note !== undefined && (
-            <p className={styles.dimensionNote}>{dimension.note}</p>
+          {dimNote !== undefined && (
+            <p className={styles.dimensionNote}>{dimNote}</p>
           )}
 
           {isCompactTileMode && (
             <div className={styles.statTileGrid}>
               {dimension.metrics.map((m) => {
+                const metricOverlay = overlay?.metrics?.[m.id];
+                const metricLabel = metricOverlay?.label ?? m.label;
+                const metricValue = metricOverlay?.formattedValue ?? m.formattedValue;
+                const metricTarget = metricOverlay?.targetLabel ?? m.targetLabel;
                 const metricPct =
                   m.percentile !== undefined && m.percentile !== null
                     ? Math.max(0, Math.min(100, m.percentile))
                     : null;
-                const badgeText = m.tier ?? m.status;
+                const badgeText = metricBadgeText(m);
                 return (
                   <div key={m.id} className={styles.statTile}>
                     <div className={styles.statTileHead}>
-                      <span className={styles.statTileLabel} title={m.label}>
-                        {m.label}
+                      <span className={styles.statTileLabel} title={metricLabel}>
+                        {metricLabel}
                       </span>
                       {badgeText !== undefined && (
-                        <Badge tone={statusTone(m.status)}>
-                          {formatStatusLabel(badgeText)}
-                        </Badge>
+                        <Badge tone={statusTone(m.status)}>{badgeText}</Badge>
                       )}
                     </div>
-                    <div className={styles.statTileValue} title={m.formattedValue}>
-                      {m.formattedValue}
+                    <div className={styles.statTileValue} title={metricValue}>
+                      {metricValue}
                     </div>
                     {metricPct !== null ? (
                       <div className={styles.statTileFoot}>
@@ -801,12 +866,12 @@ function DimensionCard({
                         </span>
                         <span>
                           P{Math.round(metricPct)}
-                          {m.targetLabel ? ` · ${m.targetLabel}` : ""}
+                          {metricTarget ? ` · ${metricTarget}` : ""}
                         </span>
                       </div>
-                    ) : m.targetLabel !== undefined ? (
+                    ) : metricTarget !== undefined ? (
                       <div className={styles.statTileFoot}>
-                        <span>{m.targetLabel}</span>
+                        <span>{metricTarget}</span>
                       </div>
                     ) : null}
                   </div>
@@ -816,19 +881,23 @@ function DimensionCard({
           )}
 
           {benchmarkedMetrics.length > 0 && (
-            <div className={styles.metricList} role="list" aria-label={dimension.label}>
+            <div className={styles.metricList} role="list" aria-label={dimLabel}>
               {benchmarkedMetrics.map((m) => {
+                const metricOverlay = overlay?.metrics?.[m.id];
+                const metricLabel = metricOverlay?.label ?? m.label;
+                const metricValue = metricOverlay?.formattedValue ?? m.formattedValue;
+                const metricTarget = metricOverlay?.targetLabel ?? m.targetLabel;
                 const metricPct =
                   m.percentile !== undefined && m.percentile !== null
                     ? Math.max(0, Math.min(100, m.percentile))
                     : null;
-                const badgeText = m.tier ?? m.status;
+                const badgeText = metricBadgeText(m);
                 return (
                   <div key={m.id} className={styles.metricRow} role="listitem">
                     <div className={styles.metricInfo}>
-                      <span className={styles.metricName}>{m.label}</span>
-                      {m.targetLabel !== undefined && (
-                        <span className={styles.metricSub}>{m.targetLabel}</span>
+                      <span className={styles.metricName}>{metricLabel}</span>
+                      {metricTarget !== undefined && (
+                        <span className={styles.metricSub}>{metricTarget}</span>
                       )}
                     </div>
 
@@ -848,11 +917,9 @@ function DimensionCard({
                     )}
 
                     <div className={styles.metricRight}>
-                      <span className={styles.metricValue}>{m.formattedValue}</span>
+                      <span className={styles.metricValue}>{metricValue}</span>
                       {badgeText !== undefined && (
-                        <Badge tone={statusTone(m.status)}>
-                          {formatStatusLabel(badgeText)}
-                        </Badge>
+                        <Badge tone={statusTone(m.status)}>{badgeText}</Badge>
                       )}
                     </div>
                   </div>
@@ -863,22 +930,27 @@ function DimensionCard({
 
           {snapshotMetrics.length > 0 && (
             <div className={styles.kpiStrip}>
-              {snapshotMetrics.map((m) => (
-                <div
-                  key={m.id}
-                  className={styles.kpiChip}
-                  title={`${m.label}: ${m.formattedValue}`}
-                >
-                  <div className={styles.kpiChipTop}>
-                    <span
-                      className={styles.statusDot}
-                      style={{ background: statusColor(m.status, null) }}
-                    />
-                    <span className={styles.kpiChipLabel}>{m.label}</span>
+              {snapshotMetrics.map((m) => {
+                const metricOverlay = overlay?.metrics?.[m.id];
+                const metricLabel = metricOverlay?.label ?? m.label;
+                const metricValue = metricOverlay?.formattedValue ?? m.formattedValue;
+                return (
+                  <div
+                    key={m.id}
+                    className={styles.kpiChip}
+                    title={`${metricLabel}: ${metricValue}`}
+                  >
+                    <div className={styles.kpiChipTop}>
+                      <span
+                        className={styles.statusDot}
+                        style={{ background: statusColor(m.status, null) }}
+                      />
+                      <span className={styles.kpiChipLabel}>{metricLabel}</span>
+                    </div>
+                    <span className={styles.kpiChipValue}>{metricValue}</span>
                   </div>
-                  <span className={styles.kpiChipValue}>{m.formattedValue}</span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </>
@@ -996,24 +1068,39 @@ export function EvaluationPage({ sessionKey }: { readonly sessionKey?: string })
   const readError = sessions.error ?? evalRes.error;
   const errorText = actionError || (readError ? describeApiError(readError) : "");
 
+  const overlay = useMemo(
+    () => (latest === null ? undefined : resolveReportLocaleOverlay(latest, locale)),
+    [latest, locale]
+  );
+
   const metadataEntries = useMemo(() => {
     if (latest === null) return [];
     const items: Array<{ readonly key: string; readonly label: string; readonly value: string }> = [
-      { key: "__gameTime", label: tr("游戏时间", "Game Time"), value: latest.gameTimeLabel },
-      { key: "__evaluatedAt", label: tr("评估时间", "Evaluated"), value: formatTime(latest.evaluatedAt) },
+      {
+        key: "__gameTime",
+        label: tr("游戏时间", "Game Time"),
+        value: overlay?.gameTimeLabel ?? latest.gameTimeLabel,
+      },
+      {
+        key: "__evaluatedAt",
+        label: tr("评估时间", "Evaluated"),
+        value: new Date(latest.evaluatedAt).toLocaleString(locale),
+      },
     ];
     if (latest.metadata !== undefined) {
       for (const [k, v] of Object.entries(latest.metadata)) {
         if (v === null) continue;
         items.push({
           key: k,
-          label: formatMetaKey(k),
-          value: typeof v === "boolean" ? (v ? tr("是", "Yes") : tr("否", "No")) : String(v),
+          label: overlay?.metadataLabels?.[k] ?? formatMetaKey(k),
+          value:
+            overlay?.metadataValues?.[k] ??
+            (typeof v === "boolean" ? (v ? tr("是", "Yes") : tr("否", "No")) : String(v)),
         });
       }
     }
     return items;
-  }, [latest, locale]);
+  }, [latest, overlay, locale]);
 
   const balancedColumns = useMemo(() => {
     const left: Array<{ readonly dim: EvaluationDimensionView; readonly color: string }> = [];
@@ -1221,7 +1308,9 @@ export function EvaluationPage({ sessionKey }: { readonly sessionKey?: string })
                 />
                 <div className={styles.scoreHeadline}>
                   <div className={styles.scoreLabelRow}>
-                    <span className={styles.scoreLabel}>{latest.overall.label}</span>
+                    <span className={styles.scoreLabel}>
+                      {overlay?.overallLabel ?? latest.overall.label}
+                    </span>
                     {latest.overall.grade !== undefined && (
                       <span className={`${styles.gradeBadge} ${gradeClass(latest.overall.grade)}`}>
                         {latest.overall.grade}
@@ -1229,7 +1318,7 @@ export function EvaluationPage({ sessionKey }: { readonly sessionKey?: string })
                     )}
                     {latest.overall.tier !== undefined && (
                       <Badge tone={tierTone(latest.overall.tier)}>
-                        {formatStatusLabel(latest.overall.tier)}
+                        {formatTierLabel(latest.overall.tier, overlay)}
                       </Badge>
                     )}
                   </div>
@@ -1246,11 +1335,13 @@ export function EvaluationPage({ sessionKey }: { readonly sessionKey?: string })
               </div>
 
               <div className={styles.summaryBox}>
-                {latest.overall.summary !== undefined && (
-                  <p className={styles.summaryText}>{latest.overall.summary}</p>
+                {(overlay?.overallSummary ?? latest.overall.summary) !== undefined && (
+                  <p className={styles.summaryText}>
+                    {overlay?.overallSummary ?? latest.overall.summary}
+                  </p>
                 )}
                 <div className={styles.sourceLine}>
-                  <span>{latest.evaluatorName}</span>
+                  <span>{overlay?.evaluatorName ?? latest.evaluatorName}</span>
                   <code className={styles.sourceCode} title={latest.sourceRef}>
                     {latest.sourceRef}
                   </code>
@@ -1267,7 +1358,7 @@ export function EvaluationPage({ sessionKey }: { readonly sessionKey?: string })
               </div>
             </section>
 
-            <EvaluationTrendCard latest={latest} history={history} />
+            <EvaluationTrendCard latest={latest} history={history} overlay={overlay} />
           </div>
 
           {latest.diagnostics.length > 0 && (
@@ -1284,29 +1375,36 @@ export function EvaluationPage({ sessionKey }: { readonly sessionKey?: string })
                 </h2>
               </div>
               <div className={styles.diagnosticsList}>
-                {latest.diagnostics.map((item: EvaluationDiagnosticView, idx) => (
-                  <div
-                    key={`${item.code}-${idx}`}
-                    className={styles.diagnosticItem}
-                    data-severity={item.severity}
-                  >
-                    <Badge
-                      tone={
-                        item.severity === "critical"
-                          ? "critical"
-                          : item.severity === "warn"
-                            ? "warning"
-                            : "info"
-                      }
+                {latest.diagnostics.map((item: EvaluationDiagnosticView, idx) => {
+                  const diagOverlay = overlay?.diagnostics?.[item.code];
+                  return (
+                    <div
+                      key={`${item.code}-${idx}`}
+                      className={styles.diagnosticItem}
+                      data-severity={item.severity}
                     >
-                      {formatStatusLabel(item.severity)}
-                    </Badge>
-                    <div className={styles.diagnosticBody}>
-                      <div className={styles.diagnosticTitle}>{item.title}</div>
-                      <div className={styles.diagnosticDetail}>{item.detail}</div>
+                      <Badge
+                        tone={
+                          item.severity === "critical"
+                            ? "critical"
+                            : item.severity === "warn"
+                              ? "warning"
+                              : "info"
+                        }
+                      >
+                        {formatStatusLabel(item.severity)}
+                      </Badge>
+                      <div className={styles.diagnosticBody}>
+                        <div className={styles.diagnosticTitle}>
+                          {diagOverlay?.title ?? item.title}
+                        </div>
+                        <div className={styles.diagnosticDetail}>
+                          {diagOverlay?.detail ?? item.detail}
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </section>
           )}
@@ -1317,12 +1415,22 @@ export function EvaluationPage({ sessionKey }: { readonly sessionKey?: string })
           >
             <div className={styles.dimensionCol}>
               {balancedColumns.left.map(({ dim, color }) => (
-                <DimensionCard key={dim.id} dimension={dim} accentColor={color} />
+                <DimensionCard
+                  key={dim.id}
+                  dimension={dim}
+                  accentColor={color}
+                  overlay={overlay}
+                />
               ))}
             </div>
             <div className={styles.dimensionCol}>
               {balancedColumns.right.map(({ dim, color }) => (
-                <DimensionCard key={dim.id} dimension={dim} accentColor={color} />
+                <DimensionCard
+                  key={dim.id}
+                  dimension={dim}
+                  accentColor={color}
+                  overlay={overlay}
+                />
               ))}
             </div>
           </section>

@@ -94,6 +94,44 @@ export interface EvaluationOverallScore {
   readonly summary?: string;
 }
 
+export interface EvaluationDimensionLocaleOverlay {
+  readonly label?: string;
+  readonly note?: string;
+}
+
+export interface EvaluationMetricLocaleOverlay {
+  readonly label?: string;
+  readonly formattedValue?: string;
+  readonly targetLabel?: string;
+}
+
+export interface EvaluationDiagnosticLocaleOverlay {
+  readonly title?: string;
+  readonly detail?: string;
+}
+
+/**
+ * Optional localized display overrides for one locale tag (for example `"zh"`
+ * or `"zh-CN"`). Keeps Ludens core and web game-agnostic while letting the
+ * console switch languages instantly without re-running adapter evaluation.
+ */
+export interface EvaluationReportLocaleOverlay {
+  readonly evaluatorName?: string;
+  readonly gameTimeLabel?: string;
+  readonly overallLabel?: string;
+  readonly overallSummary?: string;
+  readonly dimensions?: Readonly<
+    Record<string, EvaluationDimensionLocaleOverlay>
+  >;
+  readonly metrics?: Readonly<Record<string, EvaluationMetricLocaleOverlay>>;
+  readonly diagnostics?: Readonly<
+    Record<string, EvaluationDiagnosticLocaleOverlay>
+  >;
+  readonly metadataLabels?: Readonly<Record<string, string>>;
+  readonly metadataValues?: Readonly<Record<string, string>>;
+  readonly tierLabels?: Readonly<Record<string, string>>;
+}
+
 /** Normalized developer-facing score report produced by a game adapter. */
 export interface AdapterEvaluationReport {
   readonly schemaVersion: 1;
@@ -109,6 +147,7 @@ export interface AdapterEvaluationReport {
   readonly dimensions: readonly EvaluationDimension[];
   readonly diagnostics: readonly EvaluationDiagnostic[];
   readonly metadata?: Readonly<Record<string, string | number | boolean | null>>;
+  readonly locales?: Readonly<Record<string, EvaluationReportLocaleOverlay>>;
 }
 
 /** Lightweight stat-only fingerprint of the latest discovered save artifact. */
@@ -152,6 +191,104 @@ export interface AdapterEvaluationSpec {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateOptionalStringField(
+  obj: Record<string, unknown>,
+  field: string,
+  path: string
+): string | undefined {
+  const value = obj[field];
+  if (value !== undefined && typeof value !== "string") {
+    return `${path}.${field} must be a string`;
+  }
+  return undefined;
+}
+
+function validateStringRecordField(
+  value: unknown,
+  path: string
+): string | undefined {
+  if (!isRecord(value)) return `${path} must be an object`;
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry !== "string") {
+      return `${path}.${key} must be a string`;
+    }
+  }
+  return undefined;
+}
+
+function validateNestedOverlayRecord(
+  value: unknown,
+  fields: readonly string[],
+  path: string
+): string | undefined {
+  if (!isRecord(value)) return `${path} must be an object`;
+  for (const [entryKey, entryVal] of Object.entries(value)) {
+    if (!isRecord(entryVal)) return `${path}.${entryKey} must be an object`;
+    for (const field of fields) {
+      const issue = validateOptionalStringField(
+        entryVal,
+        field,
+        `${path}.${entryKey}`
+      );
+      if (issue !== undefined) return issue;
+    }
+  }
+  return undefined;
+}
+
+function validateReportLocales(locales: unknown): string | undefined {
+  if (!isRecord(locales)) {
+    return "evaluation report.locales must be an object";
+  }
+  for (const [tag, overlay] of Object.entries(locales)) {
+    if (tag.trim().length === 0) {
+      return "evaluation report.locales keys must be non-empty locale tags";
+    }
+    const basePath = `evaluation report.locales.${tag}`;
+    if (!isRecord(overlay)) {
+      return `${basePath} must be an object`;
+    }
+    for (const field of [
+      "evaluatorName",
+      "gameTimeLabel",
+      "overallLabel",
+      "overallSummary",
+    ] as const) {
+      const issue = validateOptionalStringField(overlay, field, basePath);
+      if (issue !== undefined) return issue;
+    }
+    const nestedSpecs: readonly (readonly [string, readonly string[]])[] = [
+      ["dimensions", ["label", "note"]],
+      ["metrics", ["label", "formattedValue", "targetLabel"]],
+      ["diagnostics", ["title", "detail"]],
+    ];
+    for (const [section, fields] of nestedSpecs) {
+      if (overlay[section] !== undefined) {
+        const issue = validateNestedOverlayRecord(
+          overlay[section],
+          fields,
+          `${basePath}.${section}`
+        );
+        if (issue !== undefined) return issue;
+      }
+    }
+    for (const mapField of [
+      "metadataLabels",
+      "metadataValues",
+      "tierLabels",
+    ] as const) {
+      if (overlay[mapField] !== undefined) {
+        const issue = validateStringRecordField(
+          overlay[mapField],
+          `${basePath}.${mapField}`
+        );
+        if (issue !== undefined) return issue;
+      }
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -395,6 +532,10 @@ export function validateAdapterEvaluationReport(
     ) {
       return "evaluation diagnostic requires non-empty code, title, and detail";
     }
+  }
+  if (report["locales"] !== undefined) {
+    const localeIssue = validateReportLocales(report["locales"]);
+    if (localeIssue !== undefined) return localeIssue;
   }
   return undefined;
 }

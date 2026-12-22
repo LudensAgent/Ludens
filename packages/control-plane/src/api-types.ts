@@ -2014,6 +2014,39 @@ export interface EvaluationDiagnosticView {
   readonly detail: string;
 }
 
+export interface EvaluationDimensionLocaleOverlayView {
+  readonly label?: string;
+  readonly note?: string;
+}
+
+export interface EvaluationMetricLocaleOverlayView {
+  readonly label?: string;
+  readonly formattedValue?: string;
+  readonly targetLabel?: string;
+}
+
+export interface EvaluationDiagnosticLocaleOverlayView {
+  readonly title?: string;
+  readonly detail?: string;
+}
+
+export interface EvaluationReportLocaleOverlayView {
+  readonly evaluatorName?: string;
+  readonly gameTimeLabel?: string;
+  readonly overallLabel?: string;
+  readonly overallSummary?: string;
+  readonly dimensions?: Readonly<
+    Record<string, EvaluationDimensionLocaleOverlayView>
+  >;
+  readonly metrics?: Readonly<Record<string, EvaluationMetricLocaleOverlayView>>;
+  readonly diagnostics?: Readonly<
+    Record<string, EvaluationDiagnosticLocaleOverlayView>
+  >;
+  readonly metadataLabels?: Readonly<Record<string, string>>;
+  readonly metadataValues?: Readonly<Record<string, string>>;
+  readonly tierLabels?: Readonly<Record<string, string>>;
+}
+
 export interface EvaluationReportView {
   readonly schemaVersion: 1;
   readonly evaluatorId: string;
@@ -2035,6 +2068,7 @@ export interface EvaluationReportView {
   readonly dimensions: readonly EvaluationDimensionView[];
   readonly diagnostics: readonly EvaluationDiagnosticView[];
   readonly metadata?: Readonly<Record<string, string | number | boolean | null>>;
+  readonly locales?: Readonly<Record<string, EvaluationReportLocaleOverlayView>>;
 }
 
 export interface EvaluationHistoryPointView {

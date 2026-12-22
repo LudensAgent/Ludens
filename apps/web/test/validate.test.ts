@@ -655,7 +655,15 @@ describe("developer evaluation response validation", () => {
     expect(parsed.latest?.overall.score).toBe(68.4);
     expect(parsed.latest?.dimensions[1]?.score).toBeNull();
     expect(parsed.latest?.dimensions[1]?.status).toBe("unavailable");
+    expect(parsed.latest?.locales?.["zh"]?.overallLabel).toBe("综合分");
+    expect(parsed.latest?.locales?.["zh"]?.metadataValues?.["difficulty"]).toBe("少尉");
     expect(parsed.history).toHaveLength(1);
+
+    const withoutLocales = parseSessionEvaluation({
+      ...sessionEvaluationSample,
+      latest: { ...sessionEvaluationSample.latest, locales: undefined },
+    });
+    expect(withoutLocales.latest?.locales).toBeUndefined();
 
     expect(
       parseSessionEvaluation({
@@ -712,6 +720,33 @@ describe("developer evaluation response validation", () => {
       input: {
         ...sessionEvaluationSample,
         history: [{ ...sessionEvaluationSample.history[0], score: "high" }],
+      },
+    },
+    {
+      name: "blank locale tag",
+      input: {
+        ...sessionEvaluationSample,
+        latest: { ...sessionEvaluationSample.latest, locales: { "  ": {} } },
+      },
+    },
+    {
+      name: "malformed locale dimension overlay",
+      input: {
+        ...sessionEvaluationSample,
+        latest: {
+          ...sessionEvaluationSample.latest,
+          locales: { zh: { dimensions: { l1: { label: 123 } } } },
+        },
+      },
+    },
+    {
+      name: "malformed locale metadataLabels",
+      input: {
+        ...sessionEvaluationSample,
+        latest: {
+          ...sessionEvaluationSample.latest,
+          locales: { zh: { metadataLabels: { difficulty: 99 } } },
+        },
       },
     },
   ])("rejects $name", ({ input }) => {

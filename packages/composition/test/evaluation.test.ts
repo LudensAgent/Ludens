@@ -348,6 +348,84 @@ test("validateAdapterEvaluationReport rejects malformed adapter outputs and acce
       report: { ...base, diagnostics: [{ severity: "warn", code: "", title: "x", detail: "x" }] },
       expectedMatch: /requires non-empty code, title, and detail/,
     },
+    {
+      label: "valid report with complete locales overlay",
+      report: {
+        ...base,
+        locales: {
+          zh: {
+            evaluatorName: "示例评分器",
+            gameTimeLabel: "第 12 天",
+            overallLabel: "综合指数",
+            overallSummary: "稳步扩张",
+            dimensions: {
+              economy: { label: "经济", note: "产出稳定" },
+              peers: { label: "同图分位" },
+            },
+            metrics: {
+              output: { label: "月产出", formattedValue: "+120/月", targetLabel: "权重 50%" },
+            },
+            diagnostics: {
+              hoard: { title: "资源囤积", detail: "库存过高" },
+            },
+            metadataLabels: { difficulty: "难度" },
+            metadataValues: { difficulty: "少尉" },
+            tierLabels: { competent: "合格" },
+          },
+        },
+      },
+      expectedMatch: undefined,
+    },
+    {
+      label: "locales not object",
+      report: { ...base, locales: [] },
+      expectedMatch: /report\.locales must be an object/,
+    },
+    {
+      label: "locales blank tag",
+      report: { ...base, locales: { "   ": {} } },
+      expectedMatch: /non-empty locale tags/,
+    },
+    {
+      label: "locales overlay not object",
+      report: { ...base, locales: { zh: "bad" } },
+      expectedMatch: /report\.locales\.zh must be an object/,
+    },
+    {
+      label: "locales scalar field non-string",
+      report: { ...base, locales: { zh: { overallLabel: 123 } } },
+      expectedMatch: /report\.locales\.zh\.overallLabel must be a string/,
+    },
+    {
+      label: "locales dimensions not object",
+      report: { ...base, locales: { zh: { dimensions: [] } } },
+      expectedMatch: /report\.locales\.zh\.dimensions must be an object/,
+    },
+    {
+      label: "locales dimension entry not object",
+      report: { ...base, locales: { zh: { dimensions: { economy: "经济" } } } },
+      expectedMatch: /report\.locales\.zh\.dimensions\.economy must be an object/,
+    },
+    {
+      label: "locales metric field non-string",
+      report: { ...base, locales: { zh: { metrics: { output: { label: 42 } } } } },
+      expectedMatch: /report\.locales\.zh\.metrics\.output\.label must be a string/,
+    },
+    {
+      label: "locales diagnostic field non-string",
+      report: { ...base, locales: { zh: { diagnostics: { hoard: { detail: null } } } } },
+      expectedMatch: /report\.locales\.zh\.diagnostics\.hoard\.detail must be a string/,
+    },
+    {
+      label: "locales metadataLabels not object",
+      report: { ...base, locales: { zh: { metadataLabels: "bad" } } },
+      expectedMatch: /report\.locales\.zh\.metadataLabels must be an object/,
+    },
+    {
+      label: "locales tierLabels non-string value",
+      report: { ...base, locales: { zh: { tierLabels: { strong: 100 } } } },
+      expectedMatch: /report\.locales\.zh\.tierLabels\.strong must be a string/,
+    },
   ];
 
   for (const row of cases) {
