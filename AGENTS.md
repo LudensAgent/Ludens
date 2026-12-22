@@ -247,7 +247,7 @@ The review must inspect the actual diff and the relevant surrounding code. Keep 
 -   **Standards allowlist:** Pass `CODING_STANDARDS.md` as the primary standards source (plus at most one directly affected contract/ADR file when public contracts change). Do **not** let sub-agents scan `docs/`, `ops/`, or `dev/`.
 -   **Explicit Spec input:** Pass the exact spec file path or a concise 5--10 line acceptance summary inline; if no spec exists (typical for live-testing bug fixes), explicitly declare `no spec` so the Spec axis is skipped cleanly. Never let a sub-agent search the repository blindly for a spec.
 -   **Narrow diff & clean context:** Pass the exact diff range (or inline the diff when small) and exclude lockfiles or generated artifacts from manual review input.
--   **Sub-agent efficiency:** Run enabled axes in parallel; prefer a faster model or moderate reasoning effort for review sub-agents when supported by the runtime.
+-   **Sub-agent efficiency:** Run enabled axes in parallel. Default review sub-agents to **Neon lowest reasoning tier** (`delegate_task` with `model: "gemini-4-neon"` and `options: { thought_level: "low" }` in T3 Code; or `Model: "Gemini Neon (Low)"` when falling back to native `invoke_subagent`). Never inherit High/Extra High reasoning or use `Model: "flash"` for routine `code-review` runs unless the user explicitly asks for a heavier tier.
 
 Review applicable areas, including:
 
