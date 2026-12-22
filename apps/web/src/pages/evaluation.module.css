@@ -313,17 +313,17 @@
 .kvGrid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  margin-top: auto;
+  gap: 6px;
 }
 
 .kvCell {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
   min-width: 0;
-  padding: 7px 10px;
-  border-radius: var(--radius-sm);
+  padding: 5px 9px;
+  border-radius: 7px;
   border: 1px solid var(--line);
   background: var(--fill-subtle);
 }
@@ -332,18 +332,19 @@
   font-size: 11px;
   color: var(--muted);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex: 0 0 auto;
 }
 
 .kvVal {
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 620;
   color: var(--ink);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  text-align: right;
+  min-width: 0;
 }
 
 /* ── Trend & Snapshot Card ────────────────────────────────────────────────── */
@@ -462,84 +463,115 @@
   position: relative;
   width: 100%;
   flex: 1;
-  min-height: 210px;
+  min-height: 196px;
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  justify-content: center;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+  padding: 10px 10px 6px;
 }
 
 .chartSvg {
   width: 100%;
-  height: 220px;
+  height: 186px;
   display: block;
 }
 
-.snapshotBars {
+.skeletonOverlay {
+  position: absolute;
+  inset: 0;
   display: flex;
-  flex-direction: column;
-  gap: 12px;
-  flex: 1;
-  justify-content: center;
-  padding: 4px 0;
-}
-
-.snapRow {
-  display: grid;
-  grid-template-columns: minmax(140px, 210px) minmax(0, 1fr) 74px;
   align-items: center;
-  gap: 12px;
+  justify-content: center;
+  pointer-events: none;
+  padding: 12px;
 }
 
-@media (max-width: 640px) {
-  .snapRow {
-    grid-template-columns: 1fr;
-    gap: 4px;
-  }
-}
-
-.snapLabel {
-  display: flex;
+.skeletonPill {
+  display: inline-flex;
   align-items: center;
   gap: 8px;
-  min-width: 0;
-  font-size: 13px;
-  font-weight: 560;
-  color: var(--ink);
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  box-shadow: var(--shadow-sm);
+  font-size: 12px;
+  font-weight: 540;
+  color: var(--ink-secondary);
+  backdrop-filter: blur(4px);
 }
 
-.snapLabelText {
+.skeletonPulseDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.dimSummaryStrip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.dimSummaryTile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+}
+
+.dimSummaryTop {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dimSummaryName {
+  font-size: 11.5px;
+  font-weight: 560;
+  color: var(--ink-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.snapTrack {
-  height: 10px;
+.dimSummaryScoreRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.dimSummaryVal {
+  font-family: var(--mono);
+  font-size: 16px;
+  font-weight: 720;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.dimSummaryTrack {
+  width: 100%;
+  height: 4px;
   border-radius: 999px;
   background: var(--fill);
   overflow: hidden;
 }
 
-.snapTrackDashed {
-  height: 10px;
-  border-radius: 999px;
-  border: 1px dashed var(--line-strong);
-  background: var(--fill-subtle);
-}
-
-.snapFill {
+.dimSummaryFill {
   height: 100%;
   border-radius: 999px;
-  transition: width 280ms var(--ease-out);
-}
-
-.snapScore {
-  text-align: right;
-  font-family: var(--mono);
-  font-size: 13px;
-  font-weight: 650;
-  color: var(--ink);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 
 .chartFooter {
@@ -648,17 +680,24 @@
   overflow-wrap: anywhere;
 }
 
-/* ── Dimensions 2-Col Bento Grid ──────────────────────────────────────────── */
+/* ── Dimensions Balanced 2-Col Masonry Grid ─────────────────────────────────── */
 
-.dimensionsGrid {
+.dimensionsColumns {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
   align-items: start;
 }
 
+.dimensionCol {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
 @media (max-width: 1080px) {
-  .dimensionsGrid {
+  .dimensionsColumns {
     grid-template-columns: 1fr;
   }
 }
@@ -666,7 +705,7 @@
 .dimensionCard {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
   min-width: 0;
   overflow: hidden;
   padding: 18px 20px;
@@ -678,7 +717,7 @@
 
 .dimensionHead {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
@@ -701,7 +740,8 @@
 .dimensionTitle h3 {
   margin: 0;
   font-size: 15px;
-  font-weight: 650;
+  font-weight: 660;
+  letter-spacing: -0.01em;
   color: var(--ink);
   line-height: 1.3;
 }
@@ -723,8 +763,9 @@
 
 .dimensionScore {
   font-family: var(--mono);
-  font-size: 18px;
-  font-weight: 720;
+  font-size: 19px;
+  font-weight: 740;
+  letter-spacing: -0.02em;
   color: var(--ink);
   line-height: 1.1;
 }
@@ -750,10 +791,10 @@
 
 .dimensionNote {
   margin: 0;
-  padding: 8px 11px;
+  padding: 8px 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line);
-  border-inline-start: 3px solid var(--line-strong);
+  border-inline-start: 3px solid var(--accent);
   background: var(--fill-subtle);
   font-size: 12.5px;
   line-height: 1.45;
@@ -762,6 +803,9 @@
 }
 
 .unavailableBox {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   padding: 14px 16px;
   border-radius: var(--radius-sm);
   border: 1px dashed var(--line-strong);
@@ -771,122 +815,260 @@
   color: var(--muted);
 }
 
-/* ── Structured Metric Rows (Zero Table Overflow) ─────────────────────────── */
+.skeletonRows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  opacity: 0.55;
+}
+
+.skeletonRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.skeletonBar {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--fill-hover);
+}
+
+/* ── Compact Stat Tiles (Dimensions with <= 4 Metrics) ────────────────────── */
+
+.statTileGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 560px) {
+  .statTileGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.statTile {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+  transition: border-color var(--motion-fast);
+}
+
+.statTile:hover {
+  border-color: var(--line-strong);
+}
+
+.statTileHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.statTileLabel {
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.statTileValue {
+  font-family: var(--mono);
+  font-size: 18px;
+  font-weight: 720;
+  letter-spacing: -0.025em;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.statTileFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* ── Scannable Metric Rows (Rich Benchmarked Dimensions) ──────────────────── */
 
 .metricList {
   display: flex;
   flex-direction: column;
-  border-top: 1px solid var(--line);
-}
-
-.metricHeader {
-  display: grid;
-  grid-template-columns: minmax(110px, 1.2fr) minmax(84px, auto) minmax(115px, 1.3fr) minmax(68px, auto);
-  align-items: center;
-  gap: 10px;
-  padding: 8px 4px 6px;
-  font-size: 11.5px;
-  font-weight: 560;
-  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--panel);
 }
 
 .metricRow {
-  display: grid;
-  grid-template-columns: minmax(110px, 1.2fr) minmax(84px, auto) minmax(115px, 1.3fr) minmax(68px, auto);
+  display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 9px 4px;
-  border-top: 1px solid var(--line);
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 14px;
   transition: background-color var(--motion-fast);
+}
+
+.metricRow + .metricRow {
+  border-top: 1px solid var(--line);
 }
 
 .metricRow:hover {
   background: var(--fill-subtle);
-  border-radius: 6px;
+}
+
+.metricInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .metricName {
   font-size: 13px;
-  font-weight: 540;
+  font-weight: 580;
   color: var(--ink);
-  line-height: 1.35;
-  min-width: 0;
-  overflow-wrap: break-word;
+  line-height: 1.3;
 }
 
-.metricValue {
-  text-align: right;
-  font-family: var(--mono);
-  font-size: 13px;
-  font-weight: 650;
-  color: var(--ink);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.metricTarget {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 3px;
-  min-width: 0;
-  text-align: right;
-}
-
-.metricTargetText {
+.metricSub {
   font-size: 11.5px;
   line-height: 1.35;
   color: var(--muted);
-  white-space: normal;
-  word-break: break-word;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: break-word;
 }
 
-.pctBarWrap {
-  display: inline-flex;
+.metricMeter {
+  display: flex;
   align-items: center;
-  gap: 6px;
-  font-family: var(--mono);
-  font-size: 12px;
-  font-weight: 620;
-  color: var(--ink-secondary);
-  font-variant-numeric: tabular-nums;
+  gap: 8px;
+  flex: 0 0 132px;
 }
 
 .pctBar {
-  width: 54px;
-  height: 6px;
+  flex: 1;
+  height: 7px;
   border-radius: 999px;
   background: var(--fill);
+  border: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
   overflow: hidden;
-  flex: 0 0 auto;
 }
 
 .pctFill {
   height: 100%;
   border-radius: 999px;
+  min-width: 2px;
+  transition: width 240ms var(--ease-out);
 }
 
-.metricStatus {
-  display: flex;
-  justify-content: flex-end;
-}
-
-.headerRight {
+.pctLabel {
+  flex: 0 0 32px;
   text-align: right;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
-@media (max-width: 600px) {
-  .metricHeader {
-    display: none;
-  }
+.metricRight {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex: 0 0 auto;
+}
+
+.metricValue {
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 13.5px;
+  font-weight: 680;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
   .metricRow {
-    grid-template-columns: 1fr auto;
-    gap: 4px 10px;
+    flex-wrap: wrap;
+    gap: 8px;
   }
-  .metricTarget {
-    align-items: flex-start;
-    text-align: left;
+  .metricMeter {
+    flex: 1 1 100%;
+    order: 3;
   }
+}
+
+/* ── Bottom KPI Strip (Unbenchmarked Snapshot Metrics) ────────────────────── */
+
+.kpiStrip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 8px;
+}
+
+.kpiChip {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+}
+
+.kpiChipTop {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.statusDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+}
+
+.kpiChipLabel {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kpiChipValue {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* ── Session Detail Header Live Score Capsule ─────────────────────────────── */

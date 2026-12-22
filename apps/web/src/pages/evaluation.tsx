@@ -273,15 +273,8 @@ function EvaluationTrendCard({
 }) {
   const locale = useLocale();
   const hasTrend = history.length >= 2;
-  const [viewMode, setViewMode] = useState<"trend" | "bars">(() =>
-    hasTrend ? "trend" : "bars"
-  );
   const [hidden, setHidden] = useState<ReadonlySet<string>>(() => new Set());
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
-
-  useEffect(() => {
-    setViewMode(hasTrend ? "trend" : "bars");
-  }, [hasTrend]);
 
   useEffect(() => {
     setHoveredIdx((prev) => (prev !== null && prev < history.length ? prev : null));
@@ -327,18 +320,17 @@ function EvaluationTrendCard({
     return list;
   }, [history, latest.dimensions, locale]);
 
-  const showTrend = viewMode === "trend" && hasTrend;
   const safeHoveredIdx =
     hoveredIdx !== null && hoveredIdx < history.length ? hoveredIdx : null;
   const activePoint =
     safeHoveredIdx !== null ? history[safeHoveredIdx] : history[history.length - 1];
 
   const W = 720;
-  const H = 220;
-  const padL = 36;
-  const padR = 18;
-  const padT = 16;
-  const padB = 28;
+  const H = 186;
+  const padL = 34;
+  const padR = 16;
+  const padT = 14;
+  const padB = 26;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
@@ -348,7 +340,7 @@ function EvaluationTrendCard({
   const spanX = maxX > minX ? maxX - minX : 1;
 
   const mapX = (index: number): number => {
-    if (history.length <= 1) return padL + plotW / 2;
+    if (history.length <= 1) return padL + 24;
     if (maxX > minX) {
       return padL + ((xs[index]! - minX) / spanX) * plotW;
     }
@@ -359,7 +351,7 @@ function EvaluationTrendCard({
 
   const overallSeries = series[0]!;
   const overallAreaPath = useMemo(() => {
-    if (!showTrend || hidden.has("__overall__")) return "";
+    if (!hasTrend || hidden.has("__overall__")) return "";
     const coords: Array<{ readonly x: string; readonly y: string }> = [];
     overallSeries.values.forEach((val, idx) => {
       if (val !== null) {
@@ -371,50 +363,32 @@ function EvaluationTrendCard({
     const lastX = coords[coords.length - 1]!.x;
     const baseY = mapY(0).toFixed(1);
     return `M${firstX},${baseY} L${coords.map((c) => `${c.x},${c.y}`).join(" L")} L${lastX},${baseY} Z`;
-  }, [showTrend, hidden, overallSeries, history]);
+  }, [hasTrend, hidden, overallSeries, history]);
+
+  // Single-point skeleton trajectory anchored at sample #1 to preview the chart layout cleanly.
+  const firstScorePct =
+    history[0] !== undefined && history[0].maxScore > 0
+      ? Math.max(0, Math.min(100, (history[0].score / history[0].maxScore) * 100))
+      : 50;
+  const anchorX = padL + 24;
+  const anchorY = mapY(firstScorePct);
+  const ghostPath = `M${anchorX.toFixed(1)},${anchorY.toFixed(1)} C${(anchorX + plotW * 0.25).toFixed(1)},${anchorY.toFixed(1)} ${(anchorX + plotW * 0.45).toFixed(1)},${mapY(Math.min(88, firstScorePct + 8)).toFixed(1)} ${(W - padR).toFixed(1)},${mapY(Math.min(92, firstScorePct + 14)).toFixed(1)}`;
+  const ghostArea = `${ghostPath} L${(W - padR).toFixed(1)},${mapY(0).toFixed(1)} L${anchorX.toFixed(1)},${mapY(0).toFixed(1)} Z`;
 
   return (
-    <section className={styles.chartCard} aria-label={tr("得分分布与演进趋势", "Score Overview and Trend")}>
+    <section
+      className={styles.chartCard}
+      aria-label={tr("得分演进与维度总览", "Score Trend and Dimension Overview")}
+    >
       <div className={styles.chartHeader}>
         <div className={styles.chartTitleGroup}>
-          <h2>
-            {showTrend
-              ? tr("实时演进趋势（0–100 归一化）", "Score Trend (0–100 Normalized)")
-              : tr("当前维度得分总览（0–100）", "Dimension Score Overview (0–100)")}
-          </h2>
+          <h2>{tr("实时演进趋势（0–100 归一化）", "Score Trend (0–100 Normalized)")}</h2>
           <span className={styles.pointCountPill}>
             {tr(`${history.length} 个采样点`, `${history.length} samples`)}
           </span>
         </div>
 
-        {history.length >= 2 && (
-          <div className={styles.segmented} role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === "trend"}
-              className={styles.segBtn}
-              data-active={viewMode === "trend" || undefined}
-              onClick={() => setViewMode("trend")}
-            >
-              {tr("演进曲线", "Trend")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === "bars"}
-              className={styles.segBtn}
-              data-active={viewMode === "bars" || undefined}
-              onClick={() => setViewMode("bars")}
-            >
-              {tr("维度对比", "Breakdown")}
-            </button>
-          </div>
-        )}
-      </div>
-
-      {showTrend ? (
-        <>
+        {hasTrend && (
           <div className={styles.legend}>
             {series.map((s) => (
               <button
@@ -430,46 +404,54 @@ function EvaluationTrendCard({
               </button>
             ))}
           </div>
+        )}
+      </div>
 
-          <div className={styles.chartWrap}>
-            <svg
-              className={styles.chartSvg}
-              viewBox={`0 0 ${W} ${H}`}
-              role="img"
-              aria-label={tr("得分历史趋势折线图", "Evaluation score trend line chart")}
-            >
-              <defs>
-                <linearGradient id="ludensEvalArea" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor={SERIES_COLORS[0]} stopOpacity="0.18" />
-                  <stop offset="100%" stopColor={SERIES_COLORS[0]} stopOpacity="0.01" />
-                </linearGradient>
-              </defs>
+      <div className={styles.chartWrap}>
+        <svg
+          className={styles.chartSvg}
+          viewBox={`0 0 ${W} ${H}`}
+          role="img"
+          aria-label={tr("得分历史趋势折线图", "Evaluation score trend line chart")}
+        >
+          <defs>
+            <linearGradient id="ludensEvalArea" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={SERIES_COLORS[0]} stopOpacity="0.2" />
+              <stop offset="100%" stopColor={SERIES_COLORS[0]} stopOpacity="0.01" />
+            </linearGradient>
+            <linearGradient id="ludensEvalGhost" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stopColor={SERIES_COLORS[0]} stopOpacity="0.14" />
+              <stop offset="100%" stopColor={SERIES_COLORS[0]} stopOpacity="0.02" />
+            </linearGradient>
+          </defs>
 
-              {[0, 25, 50, 75, 100].map((tick) => {
-                const y = mapY(tick);
-                return (
-                  <g key={tick}>
-                    <line
-                      x1={padL}
-                      y1={y}
-                      x2={W - padR}
-                      y2={y}
-                      stroke="var(--chart-grid)"
-                      strokeDasharray={tick === 0 ? undefined : "3 3"}
-                    />
-                    <text
-                      x={padL - 8}
-                      y={y + 3.5}
-                      textAnchor="end"
-                      fontSize="10.5"
-                      fill="var(--muted)"
-                    >
-                      {tick}
-                    </text>
-                  </g>
-                );
-              })}
+          {[0, 25, 50, 75, 100].map((tick) => {
+            const y = mapY(tick);
+            return (
+              <g key={tick}>
+                <line
+                  x1={padL}
+                  y1={y}
+                  x2={W - padR}
+                  y2={y}
+                  stroke="var(--chart-grid)"
+                  strokeDasharray={tick === 0 ? undefined : "3 3"}
+                />
+                <text
+                  x={padL - 8}
+                  y={y + 3.5}
+                  textAnchor="end"
+                  fontSize="10"
+                  fill="var(--muted)"
+                >
+                  {tick}
+                </text>
+              </g>
+            );
+          })}
 
+          {hasTrend ? (
+            <>
               {safeHoveredIdx !== null && (
                 <line
                   x1={mapX(safeHoveredIdx)}
@@ -506,7 +488,7 @@ function EvaluationTrendCard({
                         d={segments.join(" ")}
                         fill="none"
                         stroke={s.color}
-                        strokeWidth={isOverall ? 2.5 : 1.65}
+                        strokeWidth={isOverall ? 2.4 : 1.6}
                         strokeOpacity={isOverall ? 0.96 : 0.78}
                         strokeLinejoin="round"
                         strokeLinecap="round"
@@ -522,7 +504,7 @@ function EvaluationTrendCard({
                           key={`${s.id}-${idx}`}
                           cx={mapX(idx)}
                           cy={mapY(val)}
-                          r={isHot ? (isOverall ? 5.2 : 4) : isOverall ? 3.8 : 2.7}
+                          r={isHot ? (isOverall ? 5 : 3.8) : isOverall ? 3.6 : 2.6}
                           fill={isSave ? s.color : "var(--panel)"}
                           stroke={s.color}
                           strokeWidth={isSave ? 1.5 : 2}
@@ -544,65 +526,112 @@ function EvaluationTrendCard({
                     x={mapX(idx)}
                     y={H - 6}
                     textAnchor={idx === 0 ? "start" : idx === history.length - 1 ? "end" : "middle"}
-                    fontSize="10.5"
+                    fontSize="10"
                     fill="var(--muted)"
                   >
                     {history[idx]!.gameTimeLabel}
                   </text>
                 ))}
-            </svg>
-          </div>
-        </>
-      ) : (
-        <div className={styles.snapshotBars}>
-          {[
-            {
-              id: "__overall__",
-              label: `${latest.overall.label} ${tr("综合总分", "Overall")}`,
-              color: SERIES_COLORS[0],
-              score: latest.overall.score,
-              maxScore: latest.overall.maxScore,
-              grade: latest.overall.grade,
-            },
-            ...latest.dimensions.map((dim, idx) => ({
-              id: dim.id,
-              label: dim.label,
-              color: SERIES_COLORS[(idx + 1) % SERIES_COLORS.length]!,
-              score: dim.score,
-              maxScore: dim.maxScore,
-              grade: dim.grade,
-            })),
-          ].map((row) => {
-            const pct =
-              row.score === null || row.maxScore <= 0
-                ? null
-                : Math.max(0, Math.min(100, (row.score / row.maxScore) * 100));
-            return (
-              <div key={row.id} className={styles.snapRow}>
-                <div className={styles.snapLabel} title={row.label}>
-                  <span className={styles.legendDot} style={{ background: row.color }} />
-                  <span className={styles.snapLabelText}>{row.label}</span>
-                </div>
-                {pct === null ? (
-                  <div className={styles.snapTrackDashed} />
-                ) : (
-                  <div className={styles.snapTrack}>
-                    <div
-                      className={styles.snapFill}
-                      style={{ width: `${pct.toFixed(1)}%`, background: row.color }}
-                    />
-                  </div>
+            </>
+          ) : (
+            <g>
+              {/* Ghost skeleton curve holding the chart space cleanly until sample #2 arrives */}
+              <path d={ghostArea} fill="url(#ludensEvalGhost)" />
+              <path
+                d={ghostPath}
+                fill="none"
+                stroke={SERIES_COLORS[0]}
+                strokeOpacity={0.32}
+                strokeWidth={2}
+                strokeDasharray="6 6"
+              />
+              {series.slice(1).map((s) => {
+                const val = s.values[0];
+                if (val === undefined || val === null) return null;
+                return (
+                  <circle
+                    key={`anchor-${s.id}`}
+                    cx={anchorX}
+                    cy={mapY(val)}
+                    r={3.2}
+                    fill={s.color}
+                    opacity={0.75}
+                  />
+                );
+              })}
+              <circle
+                cx={anchorX}
+                cy={anchorY}
+                r={5.5}
+                fill={SERIES_COLORS[0]}
+                stroke="var(--panel)"
+                strokeWidth={2}
+              />
+              {history[0] !== undefined && (
+                <text x={anchorX} y={H - 6} textAnchor="start" fontSize="10" fill="var(--muted)">
+                  {history[0].gameTimeLabel}
+                </text>
+              )}
+              <text x={W - padR} y={H - 6} textAnchor="end" fontSize="10" fill="var(--muted)" opacity={0.65}>
+                {tr("待下一采样点", "Next sample")}
+              </text>
+            </g>
+          )}
+        </svg>
+
+        {!hasTrend && (
+          <div className={styles.skeletonOverlay}>
+            <span className={styles.skeletonPill}>
+              <span className={styles.skeletonPulseDot} />
+              <span>
+                {tr(
+                  "已锚定首个采样点 · 产生第 2 个存档或实时采样后自动绘制演进曲线",
+                  "Initial point anchored · Trend curve draws automatically on sample #2"
                 )}
-                <div className={styles.snapScore}>
-                  {row.score === null
-                    ? tr("暂缺", "N/A")
-                    : `${row.score.toFixed(1)}${row.grade ? ` ${row.grade}` : ""}`}
-                </div>
+              </span>
+            </span>
+          </div>
+        )}
+      </div>
+
+      <div className={styles.dimSummaryStrip}>
+        {latest.dimensions.map((dim, idx) => {
+          const color = SERIES_COLORS[(idx + 1) % SERIES_COLORS.length]!;
+          const pct =
+            dim.score === null || dim.maxScore <= 0
+              ? null
+              : Math.max(0, Math.min(100, (dim.score / dim.maxScore) * 100));
+          return (
+            <div key={dim.id} className={styles.dimSummaryTile} title={dim.label}>
+              <div className={styles.dimSummaryTop}>
+                <span className={styles.legendDot} style={{ background: color }} />
+                <span className={styles.dimSummaryName}>{dim.label}</span>
               </div>
-            );
-          })}
-        </div>
-      )}
+              <div className={styles.dimSummaryScoreRow}>
+                <span className={styles.dimSummaryVal}>
+                  {dim.score === null ? tr("暂缺", "N/A") : dim.score.toFixed(1)}
+                </span>
+                {dim.grade !== undefined ? (
+                  <Badge tone={statusTone(dim.status)}>{dim.grade}</Badge>
+                ) : dim.tier !== undefined ? (
+                  <Badge tone={statusTone(dim.status)}>
+                    {formatStatusLabel(dim.tier)}
+                  </Badge>
+                ) : null}
+              </div>
+              <div className={styles.dimSummaryTrack}>
+                <div
+                  className={styles.dimSummaryFill}
+                  style={{
+                    width: pct === null ? "0%" : `${pct.toFixed(1)}%`,
+                    background: color,
+                  }}
+                />
+              </div>
+            </div>
+          );
+        })}
+      </div>
 
       <div className={styles.chartFooter}>
         {activePoint !== undefined ? (
@@ -622,13 +651,23 @@ function EvaluationTrendCard({
           <span />
         )}
         <span>
-          {history.length < 2
-            ? tr("记录第 2 个采样点后自动切换为时间演进折线图", "Line chart unlocks automatically on the 2nd sample")
-            : tr("实心点=存档，空心点=实时内存", "Solid = Save file · Hollow = Live memory")}
+          {tr("实心点=存档 · 空心点=实时内存", "Solid = Save file · Hollow = Live memory")}
         </span>
       </div>
     </section>
   );
+}
+
+function estimateDimensionWeight(dim: EvaluationDimensionView): number {
+  if (dim.score === null && dim.metrics.length === 0) return 3.2;
+  if (dim.metrics.length <= 4) return 5.2 + (dim.note ? 1 : 0);
+  const benchmarked = dim.metrics.filter(
+    (m) =>
+      (m.percentile !== undefined && m.percentile !== null) ||
+      m.targetLabel !== undefined
+  ).length;
+  const snapshots = dim.metrics.length - benchmarked;
+  return 2.6 + benchmarked * 1.15 + Math.ceil(snapshots / 2) * 1.1 + (dim.note ? 1 : 0);
 }
 
 function DimensionCard({
@@ -643,6 +682,22 @@ function DimensionCard({
       ? null
       : Math.max(0, Math.min(100, (dimension.score / dimension.maxScore) * 100));
   const barColor = statusColor(dimension.status, pct);
+
+  const isCompactTileMode = dimension.metrics.length > 0 && dimension.metrics.length <= 4;
+  const benchmarkedMetrics = isCompactTileMode
+    ? []
+    : dimension.metrics.filter(
+        (m) =>
+          (m.percentile !== undefined && m.percentile !== null) ||
+          m.targetLabel !== undefined
+      );
+  const snapshotMetrics = isCompactTileMode
+    ? []
+    : dimension.metrics.filter(
+        (m) =>
+          (m.percentile === undefined || m.percentile === null) &&
+          m.targetLabel === undefined
+      );
 
   return (
     <article className={styles.dimensionCard}>
@@ -688,8 +743,21 @@ function DimensionCard({
 
       {dimension.score === null && dimension.metrics.length === 0 ? (
         <div className={styles.unavailableBox}>
-          {dimension.note ??
-            tr("当前评估模式下该维度暂不可用。", "This dimension is unavailable in the current evaluation mode.")}
+          <span>
+            {dimension.note ??
+              tr(
+                "当前评估模式下该维度暂不可用。",
+                "This dimension is unavailable in the current evaluation mode."
+              )}
+          </span>
+          <div className={styles.skeletonRows} aria-hidden="true">
+            {[72, 58, 66].map((w, i) => (
+              <div key={i} className={styles.skeletonRow}>
+                <span className={styles.skeletonBar} style={{ width: `${w}%` }} />
+                <span className={styles.skeletonBar} style={{ width: "44px" }} />
+              </div>
+            ))}
+          </div>
         </div>
       ) : (
         <>
@@ -697,21 +765,8 @@ function DimensionCard({
             <p className={styles.dimensionNote}>{dimension.note}</p>
           )}
 
-          {dimension.metrics.length > 0 && (
-            <div className={styles.metricList} role="table" aria-label={dimension.label}>
-              <div className={styles.metricHeader} role="row">
-                <span role="columnheader">{tr("指标", "Metric")}</span>
-                <span role="columnheader" className={styles.headerRight}>
-                  {tr("当前值", "Value")}
-                </span>
-                <span role="columnheader" className={styles.headerRight}>
-                  {tr("基准 / 分位", "Target / Pct")}
-                </span>
-                <span role="columnheader" className={styles.headerRight}>
-                  {tr("状态", "Status")}
-                </span>
-              </div>
-
+          {isCompactTileMode && (
+            <div className={styles.statTileGrid}>
               {dimension.metrics.map((m) => {
                 const metricPct =
                   m.percentile !== undefined && m.percentile !== null
@@ -719,50 +774,111 @@ function DimensionCard({
                     : null;
                 const badgeText = m.tier ?? m.status;
                 return (
-                  <div key={m.id} className={styles.metricRow} role="row">
-                    <span className={styles.metricName} role="cell">
-                      {m.label}
-                    </span>
-                    <span className={styles.metricValue} role="cell">
-                      {m.formattedValue}
-                    </span>
-                    <div className={styles.metricTarget} role="cell">
-                      {metricPct !== null ? (
-                        <>
-                          <span className={styles.pctBarWrap}>
-                            <span className={styles.pctBar}>
-                              <span
-                                className={styles.pctFill}
-                                style={{
-                                  width: `${metricPct}%`,
-                                  background: statusColor(m.status, metricPct),
-                                }}
-                              />
-                            </span>
-                            <span>P{Math.round(metricPct)}</span>
-                          </span>
-                          {m.targetLabel !== undefined && (
-                            <span className={styles.metricTargetText}>{m.targetLabel}</span>
-                          )}
-                        </>
-                      ) : (
-                        <span className={styles.metricTargetText}>
-                          {m.targetLabel ?? "—"}
-                        </span>
-                      )}
-                    </div>
-                    <div className={styles.metricStatus} role="cell">
-                      {badgeText !== undefined ? (
+                  <div key={m.id} className={styles.statTile}>
+                    <div className={styles.statTileHead}>
+                      <span className={styles.statTileLabel} title={m.label}>
+                        {m.label}
+                      </span>
+                      {badgeText !== undefined && (
                         <Badge tone={statusTone(m.status)}>
                           {formatStatusLabel(badgeText)}
                         </Badge>
-                      ) : (
-                        <span className={styles.metricTargetText}>—</span>
+                      )}
+                    </div>
+                    <div className={styles.statTileValue} title={m.formattedValue}>
+                      {m.formattedValue}
+                    </div>
+                    {metricPct !== null ? (
+                      <div className={styles.statTileFoot}>
+                        <span className={styles.pctBar}>
+                          <span
+                            className={styles.pctFill}
+                            style={{
+                              width: `${metricPct}%`,
+                              background: statusColor(m.status, metricPct),
+                            }}
+                          />
+                        </span>
+                        <span>
+                          P{Math.round(metricPct)}
+                          {m.targetLabel ? ` · ${m.targetLabel}` : ""}
+                        </span>
+                      </div>
+                    ) : m.targetLabel !== undefined ? (
+                      <div className={styles.statTileFoot}>
+                        <span>{m.targetLabel}</span>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {benchmarkedMetrics.length > 0 && (
+            <div className={styles.metricList} role="list" aria-label={dimension.label}>
+              {benchmarkedMetrics.map((m) => {
+                const metricPct =
+                  m.percentile !== undefined && m.percentile !== null
+                    ? Math.max(0, Math.min(100, m.percentile))
+                    : null;
+                const badgeText = m.tier ?? m.status;
+                return (
+                  <div key={m.id} className={styles.metricRow} role="listitem">
+                    <div className={styles.metricInfo}>
+                      <span className={styles.metricName}>{m.label}</span>
+                      {m.targetLabel !== undefined && (
+                        <span className={styles.metricSub}>{m.targetLabel}</span>
+                      )}
+                    </div>
+
+                    {metricPct !== null && (
+                      <div className={styles.metricMeter}>
+                        <span className={styles.pctBar}>
+                          <span
+                            className={styles.pctFill}
+                            style={{
+                              width: `${metricPct}%`,
+                              background: statusColor(m.status, metricPct),
+                            }}
+                          />
+                        </span>
+                        <span className={styles.pctLabel}>P{Math.round(metricPct)}</span>
+                      </div>
+                    )}
+
+                    <div className={styles.metricRight}>
+                      <span className={styles.metricValue}>{m.formattedValue}</span>
+                      {badgeText !== undefined && (
+                        <Badge tone={statusTone(m.status)}>
+                          {formatStatusLabel(badgeText)}
+                        </Badge>
                       )}
                     </div>
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {snapshotMetrics.length > 0 && (
+            <div className={styles.kpiStrip}>
+              {snapshotMetrics.map((m) => (
+                <div
+                  key={m.id}
+                  className={styles.kpiChip}
+                  title={`${m.label}: ${m.formattedValue}`}
+                >
+                  <div className={styles.kpiChipTop}>
+                    <span
+                      className={styles.statusDot}
+                      style={{ background: statusColor(m.status, null) }}
+                    />
+                    <span className={styles.kpiChipLabel}>{m.label}</span>
+                  </div>
+                  <span className={styles.kpiChipValue}>{m.formattedValue}</span>
+                </div>
+              ))}
             </div>
           )}
         </>
@@ -898,6 +1014,29 @@ export function EvaluationPage({ sessionKey }: { readonly sessionKey?: string })
     }
     return items;
   }, [latest, locale]);
+
+  const balancedColumns = useMemo(() => {
+    const left: Array<{ readonly dim: EvaluationDimensionView; readonly color: string }> = [];
+    const right: Array<{ readonly dim: EvaluationDimensionView; readonly color: string }> = [];
+    let leftWeight = 0;
+    let rightWeight = 0;
+    const dims = latest?.dimensions ?? [];
+    dims.forEach((dim, idx) => {
+      const item = {
+        dim,
+        color: SERIES_COLORS[(idx + 1) % SERIES_COLORS.length]!,
+      };
+      const weight = estimateDimensionWeight(dim);
+      if (leftWeight <= rightWeight) {
+        left.push(item);
+        leftWeight += weight;
+      } else {
+        right.push(item);
+        rightWeight += weight;
+      }
+    });
+    return { left, right };
+  }, [latest]);
 
   return (
     <section
@@ -1173,16 +1312,19 @@ export function EvaluationPage({ sessionKey }: { readonly sessionKey?: string })
           )}
 
           <section
-            className={styles.dimensionsGrid}
+            className={styles.dimensionsColumns}
             aria-label={tr("分维度指标", "Score Dimensions")}
           >
-            {latest.dimensions.map((dimension, idx) => (
-              <DimensionCard
-                key={dimension.id}
-                dimension={dimension}
-                accentColor={SERIES_COLORS[(idx + 1) % SERIES_COLORS.length]!}
-              />
-            ))}
+            <div className={styles.dimensionCol}>
+              {balancedColumns.left.map(({ dim, color }) => (
+                <DimensionCard key={dim.id} dimension={dim} accentColor={color} />
+              ))}
+            </div>
+            <div className={styles.dimensionCol}>
+              {balancedColumns.right.map(({ dim, color }) => (
+                <DimensionCard key={dim.id} dimension={dim} accentColor={color} />
+              ))}
+            </div>
           </section>
         </>
       )}
