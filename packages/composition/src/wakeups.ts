@@ -256,7 +256,10 @@ export function createScheduleWakeupTool(
           status: "failed",
           content:
             "A wakeup was already scheduled in this turn. End your turn now with plain text (no further tool calls).",
-          metadata: { errorCode: "duplicate_wakeup_in_turn" },
+          metadata: {
+            errorCode: "duplicate_wakeup_in_turn",
+            ...(afterSeconds > 0 ? { yieldTurn: true } : {}),
+          },
         };
       }
       if (await options.hasActiveExecution?.()) {

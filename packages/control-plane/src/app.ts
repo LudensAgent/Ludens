@@ -446,8 +446,10 @@ export async function createControlPlaneApp(
       clock,
     });
     const steh = createSessionStehStore({ dataDir: options.config.dataDir });
+    const sessionProviderIds = new Map<string, string>();
     const tokenUsage = createTokenUsageStore({
       dataDir: options.config.dataDir,
+      resolveProviderId: (sessionKey) => sessionProviderIds.get(sessionKey),
       ...(options.config.tokenUsage === undefined
         ? {}
         : {
@@ -469,6 +471,13 @@ export async function createControlPlaneApp(
         // the lifecycle action instead of reporting a successful start that a
         // console can never observe.
         throw new Error(`session ${sessionKey} has no runtime observer`);
+      }
+      const spec = await sessions.spec(sessionKey);
+      if (spec !== null) {
+        const profile = await profiles.get(spec.profileId);
+        if (profile !== null) {
+          sessionProviderIds.set(sessionKey, profile.models.provider.providerId);
+        }
       }
       projector.observe(sessionKey, port.observer, {
         coreSessionId: port.sessionId,
@@ -508,7 +517,10 @@ export async function createControlPlaneApp(
       driver,
       serialize: serializeSession,
       onSessionLive: attachSession,
-      onSessionStopped: (sessionKey) => projector.detach(sessionKey),
+      onSessionStopped: (sessionKey) => {
+        projector.detach(sessionKey);
+        sessionProviderIds.delete(sessionKey);
+      },
       onSessionState: (state, change) =>
         runEvents.observeState(state, change),
       clock,
@@ -693,7 +705,10 @@ export async function createControlPlaneApp(
         dataDir: options.config.dataDir,
         clock,
         onSessionLive: attachSession,
-        onSessionStopped: (sessionKey) => projector.detach(sessionKey),
+        onSessionStopped: (sessionKey) => {
+          projector.detach(sessionKey);
+          sessionProviderIds.delete(sessionKey);
+        },
         onSessionState: (state, change) =>
           runEvents.observeState(state, change),
       }),

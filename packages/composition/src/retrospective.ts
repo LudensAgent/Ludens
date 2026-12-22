@@ -648,9 +648,12 @@ export function createRetrospectiveCoordinator(
         ? { checkpointScoped: true }
         : {}),
     };
-    pendingProposals = [...pendingProposals, entry].slice(
-      -MAX_PENDING_PROPOSALS
-    );
+    pendingProposals = [
+      ...pendingProposals.filter(
+        (existing) => existing.itemId !== proposal.itemId
+      ),
+      entry,
+    ].slice(-MAX_PENDING_PROPOSALS);
     options.onDirty?.();
     options.onProposalEnqueued?.(entry);
     return true;
@@ -846,8 +849,7 @@ export function createRetrospectiveCoordinator(
           const merged = [...previousPending];
           for (const newer of pendingProposals) {
             const existingIndex = merged.findIndex(
-              (item) =>
-                item.itemId === newer.itemId && item.phase === newer.phase
+              (item) => item.itemId === newer.itemId
             );
             if (existingIndex >= 0) {
               merged[existingIndex] = newer;

@@ -1865,3 +1865,137 @@ test("engine resolves open running executions downgraded to unknown in journal",
     await harness.cleanup();
   }
 });
+
+test("continuation model calls switch trigger phrasing, drop stale turn-start signals, pass validation, and keep Epoch anchor byte-identical", async () => {
+  const harness = await createHarness();
+  try {
+    const turn = await harness.manager.createTurn(harness.session.id, {
+      type: "scheduled",
+      reason: "idle_heartbeat",
+    });
+    const run = await harness.manager.createRun(
+      harness.session.id,
+      turn.id,
+      "fast"
+    );
+    const sharedSignals = [
+      {
+        id: "adapter:stellaris:initial_context",
+        kind: "observation" as const,
+        source: "stellaris",
+        summary: "Empire overview anchor content",
+        createdAt: 1000,
+      },
+      {
+        id: "session:s1:idle_heartbeat",
+        kind: "event" as const,
+        source: "idle_heartbeat",
+        summary: '{"idleSeconds":90}',
+        createdAt: 1001,
+      },
+      {
+        id: "session:s1:offline:1001",
+        kind: "event" as const,
+        source: "offline",
+        summary: "Offline gap observed",
+        createdAt: 1001,
+      },
+      {
+        id: "session:s1:agent_wakeup:w1",
+        kind: "event" as const,
+        source: "agent_self_note",
+        summary: "Verify colony ship status",
+        createdAt: 1001,
+      },
+    ];
+    const baseReq = {
+      turnId: turn.id,
+      runId: run.id,
+      trigger: { type: "scheduled" as const, reason: "idle_heartbeat" },
+      signals: sharedSignals,
+    };
+
+    const call1 = await harness.engine.buildRequest(
+      buildInput(harness.session.id, { ...baseReq, modelCallId: "mcall_1" })
+    );
+    const call1Tail = call1.request.messages.at(-1)?.content ?? "";
+    assert.match(call1Tail, /Scheduled trigger: idle_heartbeat/);
+    assert.match(call1Tail, /signal:session:s1:idle_heartbeat/);
+    assert.match(call1Tail, /signal:session:s1:offline:1001/);
+    assert.match(call1Tail, /Verify colony ship status/);
+
+    // A retry before any assistant message is still Call 1.
+    const call1Retry = await harness.engine.buildRequest(
+      buildInput(harness.session.id, {
+        ...baseReq,
+        modelCallId: "mcall_1_retry",
+      })
+    );
+    const retryTail = call1Retry.request.messages.at(-1)?.content ?? "";
+    assert.match(retryTail, /Scheduled trigger: idle_heartbeat/);
+    assert.match(retryTail, /signal:session:s1:idle_heartbeat/);
+
+    const anchorMessage = call1Retry.request.messages.find(
+      (message) =>
+        message.content?.includes("Empire overview anchor content") === true
+    );
+    assert.ok(anchorMessage?.content);
+
+    await harness.manager.appendMessages(harness.session.id, [
+      {
+        id: "msg_asst_call1",
+        role: "assistant",
+        content: "Checking fleets",
+        toolCalls: [{ id: "call_f1", name: "inspect", arguments: {} }],
+        createdAt: 1002,
+        metadata: { runId: run.id, turnId: turn.id },
+      },
+      {
+        id: "msg_tool_call1",
+        role: "tool",
+        toolCallId: "call_f1",
+        content: '{"fleets":2}',
+        createdAt: 1003,
+        metadata: { runId: run.id, turnId: turn.id, toolResultStatus: "completed" },
+      },
+    ]);
+
+    const call2 = await harness.engine.buildRequest(
+      buildInput(harness.session.id, { ...baseReq, modelCallId: "mcall_2" })
+    );
+    const call2Tail = call2.request.messages.at(-1)?.content ?? "";
+    assert.match(
+      call2Tail,
+      /Continuing current turn \(initial trigger: idle_heartbeat; handle the latest tool results above — this is not a new wakeup\)\./
+    );
+    assert.doesNotMatch(call2Tail, /Scheduled trigger: idle_heartbeat/);
+    assert.doesNotMatch(call2Tail, /signal:session:s1:idle_heartbeat/);
+    assert.doesNotMatch(call2Tail, /signal:session:s1:offline:1001/);
+    assert.match(
+      call2Tail,
+      /\[Initial turn-start wakeup note — same turn continuing, not a new wakeup\] Verify colony ship status/
+    );
+
+    // Epoch anchor remains byte-identical across Call 1 -> Call 2.
+    const call2Anchor = call2.request.messages.find(
+      (message) =>
+        message.content?.includes("Empire overview anchor content") === true
+    );
+    assert.equal(call2Anchor?.content, anchorMessage.content);
+
+    // Context validator accepts the continuation trigger evidence.
+    const validation = await harness.engine.validate({
+      sessionId: harness.session.id,
+      request: call2.request,
+      turnId: turn.id,
+      trigger: baseReq.trigger,
+      focus: {},
+      profile: profile(),
+      dynamicEntries: [],
+      documentRefs: [],
+    });
+    assert.deepEqual(validation, { valid: true, issues: [] });
+  } finally {
+    await harness.cleanup();
+  }
+});

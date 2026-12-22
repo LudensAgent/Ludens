@@ -1622,6 +1622,39 @@ test("turn yield preserves co-called observations and failures", async (t) => {
     ["immediate dispatch", [sleep, { ...queue, result: { ...completed, metadata: { dispatchedImmediately: true } } }], 2],
     ["zero delay", [immediate], 2],
     ["zero delay with staged skill", [staged, immediate], 2],
+    [
+      "duplicate delayed wakeup yields",
+      [
+        {
+          ...sleep,
+          result: {
+            status: "failed" as const,
+            metadata: {
+              errorCode: "duplicate_wakeup_in_turn",
+              yieldTurn: true,
+            },
+          },
+        },
+      ],
+      1,
+    ],
+    [
+      "duplicate delayed wakeup with observation preserves observation",
+      [
+        {
+          ...sleep,
+          result: {
+            status: "failed" as const,
+            metadata: {
+              errorCode: "duplicate_wakeup_in_turn",
+              yieldTurn: true,
+            },
+          },
+        },
+        { name: "resource__read", arguments: {}, result: completed },
+      ],
+      2,
+    ],
   ] as const) {
     await t.test(label, async (t) => {
       const calls = batch.map(({ name, arguments: args }, index) => ({ name, arguments: args, id: `call_${index}` }));
@@ -1736,6 +1769,10 @@ test("repeated consecutive no-progress guard batches end the Run cleanly while a
     // Run 8: resource_busy #1 -> resource_busy #2 -> yields immediately
     toolResponse([{ id: "b1", name: "skill__execute", arguments: {} }]),
     toolResponse([{ id: "b2", name: "skill__execute", arguments: {} }]),
+    // Run 9: duplicate_wakeup_in_turn -> interleaved read/pivot -> duplicate_wakeup_in_turn -> yields immediately
+    toolResponse([{ id: "i1", name: "session__schedule_wakeup", arguments: {} }]),
+    toolResponse([{ id: "i2", name: "context__workspace", arguments: {} }]),
+    toolResponse([{ id: "i3", name: "session__schedule_wakeup", arguments: {} }]),
     textResponse("never reached"),
   ]);
 
@@ -1782,6 +1819,7 @@ test("repeated consecutive no-progress guard batches end the Run cleanly while a
     ["execution_in_progress loop", 14],
     ["mixed redundant_status_poll + duplicate_wakeup_in_turn ping-pong", 16],
     ["resource_busy loop", 18],
+    ["interleaved duplicate_wakeup_in_turn loop", 21],
   ] as const;
 
   for (const [label, expectedRequests] of cases) {

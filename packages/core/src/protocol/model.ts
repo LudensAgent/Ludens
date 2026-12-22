@@ -74,6 +74,9 @@ export interface TokenUsage {
 
   /** Provider-reported input tokens written to a cache, when available. */
   cacheWriteTokens?: number;
+
+  /** Provider-reported output tokens spent on reasoning, when available. */
+  reasoningTokens?: number;
 }
 
 export interface ProviderResponseMetadata {

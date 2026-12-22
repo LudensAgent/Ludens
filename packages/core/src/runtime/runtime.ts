@@ -4928,6 +4928,8 @@ export function createMindRuntimeInst(
   ]);
   let redundantPollRunId: string | null = null;
   let consecutiveRedundantPollBatches = 0;
+  let duplicateWakeupRunId: string | null = null;
+  let duplicateWakeupCountInRun = 0;
   let failedBatchRunId: string | null = null;
   let consecutiveFailedBatches = 0;
   const loop = createAgentLoop({
@@ -4966,6 +4968,57 @@ export function createMindRuntimeInst(
         consecutiveFailedBatches = 0;
       }
 
+      // A sleep or staged continuation can finish the Run alongside write
+      // receipts. A duplicate delayed wakeup (`duplicate_wakeup_in_turn` with
+      // `yieldTurn: true`) also honors the Agent's explicit request to yield
+      // when nothing else in the batch requires observation or recovery.
+      if (
+        results.some((result) => result.metadata?.yieldTurn === true) &&
+        results.every((result, index) => {
+          if (result.metadata?.yieldTurn === true) {
+            return (
+              result.status === "completed" ||
+              result.metadata?.errorCode === "duplicate_wakeup_in_turn"
+            );
+          }
+          if (result.status !== "completed") return false;
+          const call = calls[index];
+          const operation = call.arguments.operation;
+          if (typeof operation !== "string") return false;
+          switch (call.name) {
+            case CONTEXT_STATE_TOOL_NAMES.workspace:
+              return ["create", "select", "update", "suspend", "close"].includes(operation);
+            case CONTEXT_STATE_TOOL_NAMES.agenda:
+              return ["add", "update", "done", "drop"].includes(operation);
+            case "skill__queue_next":
+              return operation === "clear";
+            default:
+              return false;
+          }
+        })
+      ) {
+        consecutiveRedundantPollBatches = 0;
+        consecutiveFailedBatches = 0;
+        return { endRun: true };
+      }
+
+      // Track duplicate_wakeup_in_turn across the whole Run without resetting
+      // on interleaved read/housekeeping batches, so a Run cannot spin by
+      // alternating duplicate wakeup errors with read-only probes.
+      const hasDuplicateWakeup = results.some(
+        (result) =>
+          result.status === "failed" &&
+          result.metadata?.errorCode === "duplicate_wakeup_in_turn"
+      );
+      if (hasDuplicateWakeup) {
+        if (duplicateWakeupRunId !== runId) {
+          duplicateWakeupRunId = runId;
+          duplicateWakeupCountInRun = 1;
+        } else {
+          duplicateWakeupCountInRun += 1;
+        }
+      }
+
       // If the Agent ignores a no-progress guard error (redundant
       // skill__status/skill__result/subagent status poll, repeated
       // skill__queue_next no_active_execution, repeated
@@ -4982,6 +5035,11 @@ export function createMindRuntimeInst(
             noProgressGuardErrorCodes.has(result.metadata.errorCode)
         );
       if (pureNoProgressGuard) {
+        if (hasDuplicateWakeup && duplicateWakeupCountInRun >= 2) {
+          consecutiveRedundantPollBatches = 0;
+          consecutiveFailedBatches = 0;
+          return { endRun: true };
+        }
         if (redundantPollRunId !== runId) {
           redundantPollRunId = runId;
           consecutiveRedundantPollBatches = 1;
@@ -5004,30 +5062,6 @@ export function createMindRuntimeInst(
       }
       if (pureNoProgressGuard) {
         return undefined;
-      }
-      // A sleep or staged continuation can finish the Run alongside write
-      // receipts. Give the model another call for observations and failures.
-      if (
-        results.some((result) => result.metadata?.yieldTurn === true) &&
-        results.every((result, index) => {
-          if (result.status !== "completed") return false;
-          if (result.metadata?.yieldTurn === true) return true;
-          const call = calls[index];
-          const operation = call.arguments.operation;
-          if (typeof operation !== "string") return false;
-          switch (call.name) {
-            case CONTEXT_STATE_TOOL_NAMES.workspace:
-              return ["create", "select", "update", "suspend", "close"].includes(operation);
-            case CONTEXT_STATE_TOOL_NAMES.agenda:
-              return ["add", "update", "done", "drop"].includes(operation);
-            case "skill__queue_next":
-              return operation === "clear";
-            default:
-              return false;
-          }
-        })
-      ) {
-        return { endRun: true };
       }
       // Yield a multi-step Run between tool batches when a higher-priority
       // urgent event or (for non-urgent Runs) a terminal execution notice is

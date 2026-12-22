@@ -475,6 +475,7 @@ function mapResponsesUsage(value: unknown): {
       totalTokens: reportedTotal ?? inputTokens + outputTokens,
       ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
       ...(cacheWriteTokens === undefined ? {} : { cacheWriteTokens }),
+      ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
     },
     extensions,
   };

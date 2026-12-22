@@ -486,6 +486,7 @@ test("parses normal responses and usage", async () => {
   );
   assert.equal(usageOf(deepseek).cacheReadTokens, 80);
   assert.equal(usageOf(deepseek).cacheMissTokens, 20);
+  assert.equal(usageOf(deepseek).reasoningTokens, 3);
   assert.equal(
     deepseek.metadata.extensions?.promptCacheMissTokens,
     undefined,

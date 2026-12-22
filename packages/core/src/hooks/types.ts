@@ -67,6 +67,8 @@ export interface ModelSuccessValue {
 }
 
 export interface ModelAfterPayload {
+  /** Provider identifier, when known by the wrapper or response metadata. */
+  providerId?: string;
   model: string;
   durationMs: number;
   outcome: OperationOutcome<ModelSuccessValue>;

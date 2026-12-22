@@ -768,7 +768,7 @@ describe("RetrospectiveCoordinator", () => {
     assert.deepEqual(mergedCoord.peek(20_000)?.triggerReasons, ["repeated_setbacks", "deficit"]);
   });
 
-  it("merges restored proposals by (itemId, phase) and notifies onProposalEnqueued only for newly enqueued entries", () => {
+  it("supersedes older pending phases on the same itemId while preserving distinct items and notifies onProposalEnqueued only for accepted entries", () => {
     const enqueuedEvents: Array<{ readonly itemId: string; readonly phase?: string; readonly reason: string; readonly checkpointScoped?: boolean }> = [];
     const coord = createRetrospectiveCoordinator({
       adapterItems: [
@@ -794,12 +794,22 @@ describe("RetrospectiveCoordinator", () => {
       },
     });
 
-    // 1. Multi-phase restore preserves distinct phases on the same itemId while deduplicating matching (itemId, phase).
+    // 1. Newer phase on the same itemId supersedes an undelivered older phase instead of stacking.
     assert.equal(
       coord.handle().trigger({
         itemId: CUSTOM_ITEM.id,
-        phase: "phase-A",
-        reason: "deficit_a_old",
+        phase: "year_2205",
+        reason: "periodic_review",
+        facts: { year: 2205 },
+      }),
+      true
+    );
+    // Distinct itemId remains side-by-side when CUSTOM_ITEM advances phase.
+    assert.equal(
+      coord.handle().trigger({
+        itemId: CHECKPOINT_ITEM.id,
+        phase: "chk_1",
+        reason: "other_item_reason",
       }),
       true
     );
@@ -807,41 +817,94 @@ describe("RetrospectiveCoordinator", () => {
     assert.equal(
       coord.handle().trigger({
         itemId: CUSTOM_ITEM.id,
-        phase: "phase-A",
-        reason: "deficit_a_dup",
+        phase: "year_2205",
+        reason: "periodic_review_dup",
       }),
       false
-    );
-    assert.equal(enqueuedEvents.length, 1);
-
-    const consumed = coord.consume(20_000)!;
-    // While consumed, same (itemId, phase-A) is phase-deduped, while a distinct phase-B is accepted.
-    assert.equal(
-      coord.handle().trigger({
-        itemId: CUSTOM_ITEM.id,
-        phase: "phase-A",
-        reason: "deficit_a_deduped",
-      }),
-      false
-    );
-    assert.equal(
-      coord.handle().trigger({
-        itemId: CUSTOM_ITEM.id,
-        phase: "phase-B",
-        reason: "deficit_b",
-      }),
-      true
     );
     assert.equal(enqueuedEvents.length, 2);
 
+    // Newer phase for CUSTOM_ITEM supersedes year_2205 in-place and updates facts.
+    assert.equal(
+      coord.handle().trigger({
+        itemId: CUSTOM_ITEM.id,
+        phase: "year_2210",
+        reason: "periodic_review",
+        facts: { year: 2210 },
+      }),
+      true
+    );
+    assert.equal(enqueuedEvents.length, 3);
+    assert.deepEqual(
+      (coord.peek(20_000)?.triggerProposals ?? []).map((p) => [p.itemId, p.phase, p.facts]),
+      [
+        [CHECKPOINT_ITEM.id, "chk_1", undefined],
+        [CUSTOM_ITEM.id, "year_2210", { year: 2210 }],
+      ],
+      "newer phase must supersede older pending phase on same itemId while preserving distinct itemIds"
+    );
+    coord.handle().clear(CHECKPOINT_ITEM.id);
+
+    // 2. When a newer phase arrives while an earlier phase is consumed, restore keeps only the newer phase for that itemId.
+    const consumed = coord.consume(20_000)!;
+    assert.equal(
+      coord.handle().trigger({
+        itemId: CUSTOM_ITEM.id,
+        phase: "year_2210",
+        reason: "periodic_review_deduped",
+      }),
+      false
+    );
+    assert.equal(
+      coord.handle().trigger({
+        itemId: CUSTOM_ITEM.id,
+        phase: "year_2215",
+        reason: "periodic_review_newer",
+        facts: { year: 2215 },
+      }),
+      true
+    );
+    assert.equal(enqueuedEvents.length, 4);
+
     consumed.restore();
     assert.deepEqual(
-      (coord.peek(20_000)?.triggerProposals ?? []).map((p) => [p.itemId, p.phase, p.reason]),
+      (coord.peek(20_000)?.triggerProposals ?? []).map((p) => [p.itemId, p.phase, p.reason, p.facts]),
       [
-        [CUSTOM_ITEM.id, "phase-A", "deficit_a_old"],
-        [CUSTOM_ITEM.id, "phase-B", "deficit_b"],
+        [CUSTOM_ITEM.id, "year_2215", "periodic_review_newer", { year: 2215 }],
       ],
-      "restore must keep both restored phase-A and newly enqueued phase-B on the same itemId"
+      "restore must keep the newer phase-2215 without duplicating superseded phase-2210 on the same itemId"
+    );
+
+    // Re-submitting an already-fired phase cannot clobber a newer pending phase.
+    coord.handle().clear(CUSTOM_ITEM.id);
+    assert.equal(
+      coord.handle().trigger({
+        itemId: CUSTOM_ITEM.id,
+        phase: "year_2205",
+        reason: "first",
+      }),
+      true
+    );
+    assert.ok(coord.consume(20_000));
+    assert.equal(
+      coord.handle().trigger({
+        itemId: CUSTOM_ITEM.id,
+        phase: "year_2210",
+        reason: "second",
+      }),
+      true
+    );
+    assert.equal(
+      coord.handle().trigger({
+        itemId: CUSTOM_ITEM.id,
+        phase: "year_2205",
+        reason: "stale_repeat",
+      }),
+      false
+    );
+    assert.deepEqual(
+      (coord.peek(20_000)?.triggerProposals ?? []).map((p) => [p.phase, p.reason]),
+      [["year_2210", "second"]]
     );
 
     // When a matching (itemId, undefined) replacement arrives while consumed, restore keeps the newer entry without duplicating.
@@ -868,7 +931,7 @@ describe("RetrospectiveCoordinator", () => {
     );
     coord.handle().clear(CUSTOM_ITEM.id);
 
-    // 2. Checkpoint evaluation fires onProposalEnqueued on first enqueue, NOT on in-place refresh.
+    // 3. Checkpoint evaluation fires onProposalEnqueued on first enqueue, NOT on in-place refresh.
     const { source } = makeLedgerSource();
     const beforeCpCount = enqueuedEvents.length;
     assert.equal(

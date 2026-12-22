@@ -508,6 +508,7 @@ function mapUsage(value: unknown): UsageMapping {
       totalTokens: reportedTotal ?? inputTokens + outputTokens,
       ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
       ...(cacheMissTokens === undefined ? {} : { cacheMissTokens }),
+      ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
     },
     extensions,
   };

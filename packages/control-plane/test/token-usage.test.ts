@@ -9,6 +9,20 @@ import { loadControlPlaneConfig } from "@ludensagent/control-plane/config";
 import { createControlPlaneServer } from "@ludensagent/control-plane/server";
 import { createTokenUsageStore } from "@ludensagent/control-plane/token-usage";
 import { TokenUsageDatabase } from "@ludensagent/control-plane/token-usage-worker";
+import {
+  createHookManager,
+  HOOK_EVENT_NAMES,
+  wrapModelProvider,
+} from "@ludensagent/core/hooks";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import type { AgentProfileDraft } from "@ludensagent/composition/profiles";
+import {
+  AUTH,
+  postJson,
+  profileDraft,
+  startApp,
+  stopApp,
+} from "./app-harness.ts";
 
 function makeModelAfter(input: {
   readonly at: number;
@@ -382,6 +396,259 @@ describe("off-main-thread token bucket statistics", () => {
       reopened.close();
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flows providerId and reasoningTokens end-to-end from wrapModelProvider through HookManager into TokenUsageStore", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-token-e2e-"));
+    const atMs = Date.UTC(2026, 11, 10, 14, 15, 0);
+    const store = createTokenUsageStore({
+      dataDir,
+      enabled: true,
+      bucketMinutes: 5,
+      flushIntervalMs: 25,
+    });
+    const hooks = createHookManager();
+    hooks.register({
+      id: "to-token-usage",
+      events: HOOK_EVENT_NAMES,
+      timeoutMs: 1_000,
+      handle: async (envelope) => {
+        store.recordObserverEvent({
+          sessionKey: "e2e-session",
+          coreSessionId: envelope.sessionId,
+          event: {
+            kind: envelope.event,
+            eventId: envelope.eventId,
+            operationId: envelope.operationId,
+            at: envelope.occurredAt,
+            payload: envelope.payload as unknown as Record<string, unknown>,
+          },
+        });
+      },
+    });
+    try {
+      let calls = 0;
+      const provider: ModelProvider = {
+        id: "openrouter-main",
+        async generate() {
+          calls += 1;
+          if (calls === 2) {
+            throw Object.assign(new Error("timeout"), { code: "timeout" });
+          }
+          return {
+            content: "ok",
+            finishReason: "stop",
+            usage: {
+              inputTokens: 2_000,
+              outputTokens: 300,
+              totalTokens: 2_300,
+              cacheReadTokens: 1_500,
+              cacheMissTokens: 500,
+              reasoningTokens: 180,
+            },
+            metadata: {
+              providerId: "openrouter-main",
+              model: "deepseek-chat",
+            },
+          };
+        },
+      };
+      const wrapped = wrapModelProvider(provider, {
+        hooks,
+        clock: () => atMs,
+      });
+      await wrapped.generate({
+        requestId: "mc_ok",
+        model: "deepseek-chat",
+        messages: [],
+        tools: [],
+        maxOutputTokens: 512,
+        metadata: { sessionId: "core-e2e" },
+      });
+      await assert.rejects(
+        wrapped.generate({
+          requestId: "mc_err",
+          model: "deepseek-chat",
+          messages: [],
+          tools: [],
+          maxOutputTokens: 512,
+          metadata: { sessionId: "core-e2e" },
+        })
+      );
+      await hooks.flush({ deadlineAt: Date.now() + 1_000 });
+
+      const result = await store.query({
+        scope: "session",
+        sessionKey: "e2e-session",
+        granularityMinutes: 5,
+      });
+      assert.equal(result.totals.callCount, 1);
+      assert.equal(result.totals.errorCount, 1);
+      assert.equal(result.totals.reasoningTokens, 180);
+      assert.equal(result.byModel.length, 1);
+      assert.equal(result.byModel[0]?.providerId, "openrouter-main");
+      assert.equal(result.byModel[0]?.model, "deepseek-chat");
+      assert.equal(result.byModel[0]?.reasoningTokens, 180);
+    } finally {
+      await store.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("wires live session providerId fallback and records reasoningTokens through ControlPlaneApp", async () => {
+    const providerFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          id: "chatcmpl-reason",
+          model: "fast-model",
+          choices: [{ message: { content: "done" }, finish_reason: "stop" }],
+          usage: {
+            prompt_tokens: 400,
+            completion_tokens: 120,
+            total_tokens: 520,
+            prompt_tokens_details: { cached_tokens: 250 },
+            completion_tokens_details: { reasoning_tokens: 77 },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    const harness = await startApp({ providerFetch });
+    try {
+      assert.equal(
+        (
+          await harness.app.lifecycle.install("ludens.gridworld", {
+            actorId: "test",
+            source: "test",
+          })
+        ).ok,
+        true
+      );
+      assert.equal(
+        (
+          await harness.app.lifecycle.enable("ludens.gridworld", {
+            actorId: "test",
+            source: "test",
+          })
+        ).ok,
+        true
+      );
+      await harness.app.providers.create(
+        {
+          providerId: "openai",
+          kind: "openai-compatible",
+          baseUrl: "https://example.test/v1",
+        },
+        { apiKey: "sk-test" }
+      );
+      await harness.app.profiles.create(profileDraft() as AgentProfileDraft);
+      await harness.app.profiles.setSecret("alpha", { apiKey: "sk-test" });
+
+      const createRes = await postJson(harness.url, "/api/v1/sessions", {
+        session: {
+          sessionKey: "s-live-tu",
+          profileId: "alpha",
+          profileRevision: 1,
+          packageId: "ludens.gridworld",
+          connection: { seed: 1 },
+          worldKey: "world-tu",
+          limits: {},
+          grants: { allowedNamespaces: ["gridworld"] },
+          driver: { idleHeartbeatSeconds: 0 },
+        },
+      });
+      assert.equal(createRes.status, 201);
+
+      const startRes = await postJson(
+        harness.url,
+        "/api/v1/sessions/s-live-tu/start",
+        {}
+      );
+      assert.equal(startRes.status, 200);
+
+      // Wait for the opening Run's model:after event to land in tokenUsage.
+      const deadline = Date.now() + 10_000;
+      let live = await harness.app.tokenUsage.query({
+        scope: "session",
+        sessionKey: "s-live-tu",
+      });
+      while (live.totals.callCount < 1 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        live = await harness.app.tokenUsage.query({
+          scope: "session",
+          sessionKey: "s-live-tu",
+        });
+      }
+      assert.equal(live.totals.callCount, 1);
+      assert.equal(live.totals.reasoningTokens, 77);
+      assert.equal(live.byModel[0]?.providerId, "openai");
+      assert.equal(live.byModel[0]?.model, "fast-model");
+
+      // An event omitting providerId on the attached session still resolves via resolveProviderId.
+      harness.app.tokenUsage.recordObserverEvent({
+        sessionKey: "s-live-tu",
+        coreSessionId: "core-live",
+        event: {
+          kind: "model:after",
+          at: Date.now(),
+          operationId: "op-no-provider-live",
+          payload: {
+            model: "fast-model",
+            durationMs: 50,
+            outcome: { outcome: "error", errorCode: "timeout" },
+          },
+        },
+      });
+      const withFallback = await harness.app.tokenUsage.query({
+        scope: "session",
+        sessionKey: "s-live-tu",
+      });
+      assert.equal(withFallback.byModel.length, 1);
+      assert.equal(withFallback.byModel[0]?.providerId, "openai");
+      assert.equal(withFallback.byModel[0]?.errorCount, 1);
+
+      // Stopping the session detaches and removes the cached session provider mapping.
+      const stopRes = await postJson(
+        harness.url,
+        "/api/v1/sessions/s-live-tu/stop",
+        {}
+      );
+      assert.equal(stopRes.status, 200);
+
+      harness.app.tokenUsage.recordObserverEvent({
+        sessionKey: "s-live-tu",
+        coreSessionId: "core-live",
+        event: {
+          kind: "model:after",
+          at: Date.now(),
+          operationId: "op-no-provider-stopped",
+          payload: {
+            model: "fast-model",
+            durationMs: 50,
+            outcome: { outcome: "error", errorCode: "timeout" },
+          },
+        },
+      });
+      const afterStop = await harness.app.tokenUsage.query({
+        scope: "session",
+        sessionKey: "s-live-tu",
+      });
+      assert.ok(
+        afterStop.byModel.some((entry) => entry.providerId === "unknown"),
+        "stopped session must clear its cached providerId mapping"
+      );
+      // Verify authenticated HTTP query reflects the same totals.
+      const httpRes = await fetch(
+        `${harness.url}/api/v1/token-usage?scope=session&sessionKey=s-live-tu`,
+        { headers: AUTH }
+      );
+      assert.equal(httpRes.status, 200);
+      const httpBody = (await httpRes.json()) as {
+        totals: { reasoningTokens: number };
+      };
+      assert.equal(httpBody.totals.reasoningTokens, 77);
+    } finally {
+      await stopApp(harness);
     }
   });
 });

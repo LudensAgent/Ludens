@@ -238,13 +238,15 @@ describe("wakeup store and tool", () => {
       );
       assert.equal(delayed.status, "completed");
       assert.equal(delayed.metadata?.yieldTurn, true);
-      for (const [label, args] of [
-        ["revised", { afterSeconds: 20, note: "revised reminder" }],
-        ["identical", { afterSeconds: 10, note: "check later" }],
+      for (const [label, args, expectedYield] of [
+        ["revised delayed", { afterSeconds: 20, note: "revised reminder" }, true],
+        ["identical delayed", { afterSeconds: 10, note: "check later" }, true],
+        ["zero delay duplicate", { afterSeconds: 0, note: "now" }, undefined],
       ] as const) {
         const duplicate = await tool.handler(args, context as never);
         assert.equal(duplicate.status, "failed", label);
         assert.equal(duplicate.metadata?.errorCode, "duplicate_wakeup_in_turn", label);
+        assert.equal(duplicate.metadata?.yieldTurn, expectedYield, label);
         assert.equal((await store.read("session-1"))?.at, 60_000, label);
       }
 

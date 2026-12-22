@@ -478,7 +478,7 @@ export function createSessionDriver(
           state.consecutiveBudgetFollowups = 0;
         }
         state.lastRunEndedAt = clock();
-        if (state.wakeupChangeSeq === seqAtStart) {
+        if (!retrospective && state.wakeupChangeSeq === seqAtStart) {
           try {
             const existingWakeup = await options.wakeups.read(sessionKey);
             if (
@@ -841,7 +841,7 @@ export function createSessionDriver(
     }
 
     const heartbeatSeconds = driverCfg.idleHeartbeatSeconds;
-    if (!activeSleepWakeup && options.service.consumeMacroRetrospective &&
+    if (options.service.consumeMacroRetrospective &&
         typeof port.runtime.getPendingEventCount === "function") {
       // Only queued urgent events (or a pending response wakeup) outrank a
       // scheduled strategic turn. A non-urgent retained event must not starve
@@ -1430,8 +1430,8 @@ export function createSessionDriver(
     const prePlanDelayMs = driverCfg.prePlanDelayMs;
     const continuation = options.service.continuationState?.(sessionKey) ?? null;
     const canPrePlan = continuation !== null && continuation.queued === null;
-    const pendingReview = !activeSleepWakeup && options.service.peekMacroRetrospective?.(sessionKey) !== undefined;
-    if (!activeSleepWakeup && (canPrePlan || pendingReview)) {
+    const pendingReview = options.service.peekMacroRetrospective?.(sessionKey) !== undefined;
+    if ((!activeSleepWakeup && canPrePlan) || pendingReview) {
       const port = await options.service.driverPort(sessionKey);
       const openStatus =
         port === null
@@ -1445,6 +1445,7 @@ export function createSessionDriver(
         openIds.length > 0 ? openIds[openIds.length - 1] : undefined;
       const activeExecId = continuation?.inFlight?.executionId ?? newestOpen;
       if (
+        !activeSleepWakeup &&
         prePlanDelayMs > 0 &&
         canPrePlan &&
         activeExecId !== undefined &&
@@ -1550,10 +1551,7 @@ export function createSessionDriver(
     }
     const wakeup = await options.wakeups.read(sessionKey);
     const now = clock();
-    if (
-      hasActiveSleepWakeup(state, wakeup) ||
-      (wakeup !== null && wakeup.at <= now)
-    ) {
+    if (wakeup !== null && wakeup.at <= now) {
       return false;
     }
     const spec = await options.service.spec(sessionKey);

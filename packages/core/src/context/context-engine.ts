@@ -738,6 +738,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         ...(activeThinkingGuidance === undefined
           ? {}
           : { thinkingGuidance: activeThinkingGuidance }),
+        ...(hasLoadedSameRunMessage ? { isContinuationCall: true } : {}),
         now,
       });
 

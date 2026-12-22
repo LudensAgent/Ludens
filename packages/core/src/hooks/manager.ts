@@ -130,6 +130,7 @@ const PAYLOAD_SCHEMAS: Readonly<Record<HookEventName, PayloadSchema>> = {
   "model:after": {
     required: ["model", "durationMs", "outcome"],
     fields: {
+      providerId: "string",
       model: "string",
       durationMs: "number",
       outcome: "model_outcome",
@@ -273,6 +274,7 @@ const TOKEN_USAGE_KEYS: ReadonlySet<string> = new Set([
   "cacheReadTokens",
   "cacheMissTokens",
   "cacheWriteTokens",
+  "reasoningTokens",
 ]);
 
 function invalidConfiguration(message: string): HookError {
@@ -436,7 +438,8 @@ function isTokenUsage(value: unknown): boolean {
     isCount(value.totalTokens) &&
     (value.cacheReadTokens === undefined || isCount(value.cacheReadTokens)) &&
     (value.cacheMissTokens === undefined || isCount(value.cacheMissTokens)) &&
-    (value.cacheWriteTokens === undefined || isCount(value.cacheWriteTokens))
+    (value.cacheWriteTokens === undefined || isCount(value.cacheWriteTokens)) &&
+    (value.reasoningTokens === undefined || isCount(value.reasoningTokens))
   );
 }
 

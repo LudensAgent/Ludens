@@ -39,6 +39,7 @@ const TOKEN_KEYS: ReadonlySet<string> = new Set([
   "cacheReadTokens",
   "cacheMissTokens",
   "cacheWriteTokens",
+  "reasoningTokens",
 ]);
 
 interface ResolvedOptions {
@@ -158,7 +159,9 @@ function normalizeUsage(value: unknown): TokenUsage | undefined {
     (value.cacheMissTokens !== undefined &&
       !isNonNegativeInteger(value.cacheMissTokens)) ||
     (value.cacheWriteTokens !== undefined &&
-      !isNonNegativeInteger(value.cacheWriteTokens))
+      !isNonNegativeInteger(value.cacheWriteTokens)) ||
+    (value.reasoningTokens !== undefined &&
+      !isNonNegativeInteger(value.reasoningTokens))
   ) {
     return undefined;
   }
@@ -175,6 +178,9 @@ function normalizeUsage(value: unknown): TokenUsage | undefined {
     ...(value.cacheWriteTokens === undefined
       ? {}
       : { cacheWriteTokens: value.cacheWriteTokens }),
+    ...(value.reasoningTokens === undefined
+      ? {}
+      : { reasoningTokens: value.reasoningTokens }),
   };
 }
 

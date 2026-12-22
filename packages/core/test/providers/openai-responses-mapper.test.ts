@@ -148,6 +148,7 @@ test("maps OpenAI Responses outputs, tool calls, incomplete reasons, and usage",
     totalTokens: 1120,
     cacheReadTokens: 800,
     cacheWriteTokens: 150,
+    reasoningTokens: 40,
   });
   assert.equal(toolRes.metadata.model, "gpt-5.5-2026-04-23");
   assert.equal(toolRes.metadata.requestId, "resp_1");

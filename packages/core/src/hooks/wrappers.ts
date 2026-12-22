@@ -404,6 +404,9 @@ function copyUsage(usage: TokenUsage | undefined): TokenUsage | undefined {
     ...(usage.cacheWriteTokens === undefined
       ? {}
       : { cacheWriteTokens: usage.cacheWriteTokens }),
+    ...(usage.reasoningTokens === undefined
+      ? {}
+      : { reasoningTokens: usage.reasoningTokens }),
   };
 }
 
@@ -482,7 +485,13 @@ export function wrapModelProvider(
             // A calibration observer must never fail an accepted call.
           }
         }
+        const providerId = isNonEmptyString(response.metadata.providerId)
+          ? response.metadata.providerId
+          : isNonEmptyString(provider.id)
+            ? provider.id
+            : undefined;
         emitHook(telemetry, "model:after", target, {
+          ...(providerId === undefined ? {} : { providerId }),
           model: response.metadata.model,
           durationMs,
           outcome: {
@@ -505,6 +514,7 @@ export function wrapModelProvider(
         const durationMs = Math.max(0, safeNow(telemetry) - startedAt);
         const codes = outcomeCodes(error, signal);
         emitHook(telemetry, "model:after", target, {
+          ...(isNonEmptyString(provider.id) ? { providerId: provider.id } : {}),
           model: request.model,
           durationMs,
           outcome:

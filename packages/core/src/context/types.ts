@@ -559,6 +559,13 @@ export interface ContextSelectionRequest {
    * volatile tail budget when `reasoning.enabled` is true.
    */
   thinkingGuidance?: string;
+
+  /**
+   * True on Model Calls 2..N within the same Run (after the Run has already
+   * emitted a non-user message). Rewords the turn-start trigger into
+   * continuation phrasing and suppresses stale turn-start-only signals.
+   */
+  isContinuationCall?: boolean;
 }
 
 export type ContextSelectionDropReason =

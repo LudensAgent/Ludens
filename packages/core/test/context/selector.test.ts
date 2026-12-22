@@ -1954,3 +1954,198 @@ test("ambient observation signals reserve continuity and memory slots with work-
     }
   }
 });
+
+test("continuation calls reword triggers, omit turn-start-only signals, and annotate wakeup notes", () => {
+  const triggerCases: Array<{
+    readonly label: string;
+    readonly trigger: Exclude<MindTrigger, { type: "user_input" }>;
+    readonly expectedId: string;
+    readonly expectedTitle: string;
+    readonly expectedContent: string;
+    readonly expectedRef?: string;
+  }> = [
+    {
+      label: "scheduled trigger",
+      trigger: { type: "scheduled", reason: "idle_heartbeat" },
+      expectedId: "trigger:scheduled",
+      expectedTitle: "Continuing turn (scheduled trigger)",
+      expectedContent:
+        "Continuing current turn (initial trigger: idle_heartbeat; handle the latest tool results above — this is not a new wakeup).",
+    },
+    {
+      label: "game_event with wakeup payload",
+      trigger: {
+        type: "game_event",
+        event: "colony.ready",
+        payload: { eventIds: ["evt_1"], summary: "Colony ship arrived." },
+      },
+      expectedId: "trigger:event",
+      expectedTitle: "Continuing turn (game event)",
+      expectedContent:
+        "Continuing current turn (initial game event: colony.ready; handle the latest tool results above — this is not a new event).",
+    },
+    {
+      label: "execution_completed trigger",
+      trigger: {
+        type: "execution_completed",
+        externalExecutionId: "exec_42",
+        result: { ok: true },
+      },
+      expectedId: "trigger:execution:exec_42",
+      expectedTitle: "Continuing turn (execution completed)",
+      expectedContent:
+        "Continuing current turn (initial trigger: external execution exec_42 completed; handle the latest tool results above).",
+      expectedRef: "execution:exec_42",
+    },
+    {
+      label: "execution_failed trigger",
+      trigger: {
+        type: "execution_failed",
+        externalExecutionId: "exec_99",
+        error: { code: "boom" },
+      },
+      expectedId: "trigger:execution:exec_99",
+      expectedTitle: "Continuing turn (execution failed)",
+      expectedContent:
+        "Continuing current turn (initial trigger: external execution exec_99 failed; handle the latest tool results above).",
+      expectedRef: "execution:exec_99",
+    },
+  ];
+
+  const groupsWithEventRef = groupMessages({
+    estimator,
+    entries: [
+      at(
+        assistant("msg_ev", "noted", {
+          metadata: { contextRefs: ["evt_1"] },
+        }),
+        1
+      ),
+    ],
+  });
+
+  for (const tc of triggerCases) {
+    const result = selectContext(
+      request({
+        trigger: tc.trigger,
+        groups: tc.trigger.type === "game_event" ? groupsWithEventRef : [],
+        isContinuationCall: true,
+      })
+    );
+    const entry = result.dynamicEntries.find((item) => item.origin === "trigger");
+    assert.ok(entry !== undefined, tc.label);
+    assert.equal(entry.id, tc.expectedId, tc.label);
+    assert.equal(entry.title, tc.expectedTitle, tc.label);
+    assert.equal(entry.content, tc.expectedContent, tc.label);
+    if (tc.expectedRef !== undefined) {
+      assert.deepEqual(entry.references, [tc.expectedRef], tc.label);
+    }
+  }
+
+  const baseSignals = [
+    {
+      id: "session:s1:idle_heartbeat",
+      kind: "event" as const,
+      source: "idle_heartbeat",
+      summary: '{"idleSeconds":60}',
+      createdAt: 90,
+    },
+    {
+      id: "session:s1:offline:100",
+      kind: "event" as const,
+      source: "offline",
+      summary: "session was offline for 10m",
+      createdAt: 91,
+    },
+    {
+      id: "session:s1:agent_wakeup:w1",
+      kind: "event" as const,
+      source: "agent_self_note",
+      summary: "Check colony construction progress",
+      createdAt: 92,
+    },
+    {
+      id: "session:s1:agent_wakeup:w2",
+      kind: "event" as const,
+      summary: "Unsourced self note",
+      createdAt: 93,
+    },
+    {
+      id: "pending_event:evt_urgent",
+      kind: "event" as const,
+      source: "game",
+      summary: "[live high event] border friction",
+      createdAt: 94,
+    },
+    {
+      id: "session.state-snapshot",
+      kind: "observation" as const,
+      source: "world",
+      summary: "date=2205.01.01",
+      createdAt: 95,
+    },
+  ];
+
+  const call1 = selectContext(request({ signals: baseSignals }));
+  assert.deepEqual(
+    call1.dynamicEntries
+      .filter((entry) => entry.origin === "signal")
+      .map((entry) => entry.id)
+      .sort(),
+    [
+      "signal:pending_event:evt_urgent",
+      "signal:session.state-snapshot",
+      "signal:session:s1:agent_wakeup:w1",
+      "signal:session:s1:agent_wakeup:w2",
+      "signal:session:s1:idle_heartbeat",
+      "signal:session:s1:offline:100",
+    ]
+  );
+
+  const call2 = selectContext(
+    request({ signals: baseSignals, isContinuationCall: true })
+  );
+  const call2Signals = call2.dynamicEntries.filter(
+    (entry) => entry.origin === "signal"
+  );
+  assert.deepEqual(
+    call2Signals.map((entry) => entry.id).sort(),
+    [
+      "signal:pending_event:evt_urgent",
+      "signal:session.state-snapshot",
+      "signal:session:s1:agent_wakeup:w1",
+      "signal:session:s1:agent_wakeup:w2",
+    ]
+  );
+  assert.equal(call2.droppedEntries.length, 0);
+
+  const w1 = call2Signals.find(
+    (entry) => entry.id === "signal:session:s1:agent_wakeup:w1"
+  );
+  assert.equal(
+    w1?.title,
+    "initial turn-start wakeup note from agent_self_note (same turn continuing)"
+  );
+  assert.equal(
+    w1?.content,
+    "[Initial turn-start wakeup note — same turn continuing, not a new wakeup] Check colony construction progress"
+  );
+  assert.equal(w1?.freshness, "recent");
+
+  const w2 = call2Signals.find(
+    (entry) => entry.id === "signal:session:s1:agent_wakeup:w2"
+  );
+  assert.equal(
+    w2?.title,
+    "initial turn-start wakeup note (same turn continuing)"
+  );
+
+  expectContextError(
+    () =>
+      selectContext(
+        request({ isContinuationCall: "yes" as unknown as boolean })
+      ),
+    "invalid_request",
+    "non-boolean isContinuationCall is rejected"
+  );
+});

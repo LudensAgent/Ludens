@@ -40,6 +40,7 @@ test("aggregates model usage with explicit missing-usage coverage", () => {
         cacheReadTokens: 2,
         cacheMissTokens: 2,
         cacheWriteTokens: 1,
+        reasoningTokens: 3,
       },
     }),
     fact({ operationId: "op_3", durationMs: 30, outcome: "error" }),
@@ -112,6 +113,18 @@ test("invalid facts are rejected without partial aggregation", () => {
       value: {
         ...fact(),
         usage: { inputTokens: -1, outputTokens: 0, totalTokens: 0 },
+      },
+    },
+    {
+      name: "negative reasoningTokens",
+      value: {
+        ...fact(),
+        usage: {
+          inputTokens: 1,
+          outputTokens: 1,
+          totalTokens: 2,
+          reasoningTokens: -1,
+        },
       },
     },
     {

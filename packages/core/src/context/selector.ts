@@ -258,6 +258,12 @@ function validateSelectionInput(request: unknown): void {
       );
     }
   }
+  if (
+    request.isContinuationCall !== undefined &&
+    typeof request.isContinuationCall !== "boolean"
+  ) {
+    throw invalidRequest("selection isContinuationCall is invalid");
+  }
   validateContextFocus(request.focus);
   validateTrigger(request.trigger);
 }
@@ -512,12 +518,24 @@ function readWakeupTriggerPayload(payload: unknown):
 function triggerEntry(
   trigger: MindTrigger,
   now: number,
-  wakeup?: ReturnType<typeof readWakeupTriggerPayload>
+  wakeup?: ReturnType<typeof readWakeupTriggerPayload>,
+  isContinuationCall = false
 ): ContextEntry | undefined {
   switch (trigger.type) {
     case "user_input":
       return undefined;
     case "game_event": {
+      if (isContinuationCall) {
+        return runtimeEntry({
+          id: "trigger:event",
+          type: "event",
+          source: "event",
+          title: "Continuing turn (game event)",
+          content: `Continuing current turn (initial game event: ${trigger.event}; handle the latest tool results above — this is not a new event).`,
+          createdAt: now,
+          importance: 2,
+        }, "trigger");
+      }
       const parsed = wakeup ?? readWakeupTriggerPayload(trigger.payload);
       return runtimeEntry({
         id: "trigger:event",
@@ -538,6 +556,23 @@ function triggerEntry(
     case "execution_failed": {
       const reference = `execution:${trigger.externalExecutionId}`;
       const completed = trigger.type === "execution_completed";
+      if (isContinuationCall) {
+        return runtimeEntry({
+          id: `trigger:${reference}`,
+          type: "execution",
+          source: "execution",
+          sourceId: trigger.externalExecutionId,
+          title: completed
+            ? "Continuing turn (execution completed)"
+            : "Continuing turn (execution failed)",
+          content: `Continuing current turn (initial trigger: external execution ${trigger.externalExecutionId} ${
+            completed ? "completed" : "failed"
+          }; handle the latest tool results above).`,
+          createdAt: now,
+          importance: 2,
+          references: [reference],
+        }, "trigger");
+      }
       return runtimeEntry({
         id: `trigger:${reference}`,
         type: "execution",
@@ -558,6 +593,17 @@ function triggerEntry(
       }, "trigger");
     }
     case "scheduled":
+      if (isContinuationCall) {
+        return runtimeEntry({
+          id: "trigger:scheduled",
+          type: "event",
+          source: "runtime",
+          title: "Continuing turn (scheduled trigger)",
+          content: `Continuing current turn (initial trigger: ${trigger.reason}; handle the latest tool results above — this is not a new wakeup).`,
+          createdAt: now,
+          importance: 1,
+        }, "trigger");
+      }
       return runtimeEntry({
         id: "trigger:scheduled",
         type: "event",
@@ -591,20 +637,43 @@ const SIGNAL_IMPORTANCE: Record<ContextSignal["kind"], number> = {
   external: 1,
 };
 
-function signalEntry(signal: ContextSignal): ContextEntry {
+function isTurnStartOnlySignal(signalId: string): boolean {
+  return (
+    signalId.startsWith("session:") &&
+    (signalId.endsWith(":idle_heartbeat") || signalId.includes(":offline:"))
+  );
+}
+
+function isAgentWakeupSignal(signalId: string): boolean {
+  return signalId.startsWith("session:") && signalId.includes(":agent_wakeup:");
+}
+
+function signalEntry(
+  signal: ContextSignal,
+  isContinuationCall = false
+): ContextEntry {
   const type = SIGNAL_TYPES[signal.kind];
   const source = SIGNAL_SOURCES[signal.kind];
-  const title = [
-    signal.kind === type ? undefined : signal.kind,
-    signal.source === undefined ? undefined : `from ${signal.source}`,
-  ].filter(Boolean).join(" ");
+  const continuationWakeup =
+    isContinuationCall && isAgentWakeupSignal(signal.id);
+  const title = continuationWakeup
+    ? `initial turn-start wakeup note${
+        signal.source === undefined ? "" : ` from ${signal.source}`
+      } (same turn continuing)`
+    : [
+        signal.kind === type ? undefined : signal.kind,
+        signal.source === undefined ? undefined : `from ${signal.source}`,
+      ].filter(Boolean).join(" ");
   return runtimeEntry({
     id: `signal:${signal.id}`,
     type,
     source,
     sourceId: signal.id,
     ...(title === "" ? {} : { title }),
-    content: signal.summary,
+    content: continuationWakeup
+      ? `[Initial turn-start wakeup note — same turn continuing, not a new wakeup] ${signal.summary}`
+      : signal.summary,
+    ...(continuationWakeup ? { freshness: "recent" as const } : {}),
     createdAt: signal.createdAt,
     importance: SIGNAL_IMPORTANCE[signal.kind],
     ...(signal.references === undefined
@@ -712,11 +781,17 @@ export function selectContext(
     }
     focusIds.add(entry.id);
   }
+  const isContinuationCall = request.isContinuationCall === true;
   const wakeupPayload =
     trigger.type === "game_event"
       ? readWakeupTriggerPayload(trigger.payload)
       : undefined;
-  const derivedTrigger = triggerEntry(trigger, now, wakeupPayload);
+  const derivedTrigger = triggerEntry(
+    trigger,
+    now,
+    wakeupPayload,
+    isContinuationCall
+  );
   const requiredDynamic = [
     ...focusDynamic,
     ...(derivedTrigger === undefined ? [] : [derivedTrigger]),
@@ -874,10 +949,13 @@ export function selectContext(
   const deferredSignals: ContextEntry[] = [];
   const deferredIds = new Set<string>();
   for (const signal of orderedSignals) {
+    if (isContinuationCall && isTurnStartOnlySignal(signal.id)) continue;
     const startedExecutionId = /^continuation:started:(.+):[^:]+$/.exec(signal.id)?.[1];
     if (startedExecutionId !== undefined && terminalExecutionIds.has(startedExecutionId)) continue;
     if (snapshot && signal === assets) continue;
-    const entry = snapshot && signal === pose ? snapshot.combined : signalEntry(signal);
+    const entry = snapshot && signal === pose
+      ? snapshot.combined
+      : signalEntry(signal, isContinuationCall);
     if (seenDynamicIds.has(entry.id) || deferredIds.has(entry.id)) {
       droppedEntries.push({ entry, reason: "duplicate" });
       continue;
@@ -1086,7 +1164,11 @@ export function selectContext(
   const selectedGroupIds = historyGroups.map((group) => group.id);
 
   let effectiveTrigger = derivedTrigger;
-  if (derivedTrigger !== undefined && wakeupPayload !== undefined) {
+  if (
+    !isContinuationCall &&
+    derivedTrigger !== undefined &&
+    wakeupPayload !== undefined
+  ) {
     const historyRefs = new Set<string>();
     for (const message of history) {
       const refs = message.metadata?.contextRefs;

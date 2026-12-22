@@ -485,10 +485,10 @@ function queueRetrospective(
 }
 
 describe("Session Driver", () => {
-  for (const blocker of ["active Run", "running execution", "in-flight continuation", "retained events", "execution started by drain", "execution before dispatch", "sleep"] as const) {
+  for (const blocker of ["active Run", "running execution", "in-flight continuation", "retained events", "execution started by drain", "execution before dispatch"] as const) {
     it(`defers a macro retrospective during ${blocker}`, async (t) => {
       let blocked = true;
-      const { driver, service, wakeups, runs, now } = signalDriverFixture(undefined, {
+      const { driver, service, runs } = signalDriverFixture(undefined, {
         continuationState: () => ({ inFlight: blocked && blocker === "in-flight continuation" ? {
           executionId: "in-flight", skill: withContentHash(gridworldBaseDefinitionFor("grid.move_step")), startedAt: 1_000,
         } : null, queued: null }),
@@ -518,7 +518,6 @@ describe("Session Driver", () => {
         }
         return { sessionId, events: [], decision: null, observations: [], consumed: !events, deferred: !!events };
       };
-      wakeups.read = async () => blocked && blocker === "sleep" ? { id: "sleep", scheduledAt: now.value, at: now.value + 60_000 } : null;
       t.after(() => driver.stop(key));
       await driver.start(key);
       assert.equal(runs.length, 0, blocker);
@@ -531,6 +530,109 @@ describe("Session Driver", () => {
       assert.deepEqual(runs.map(run => run.trigger), [{ type: "scheduled", reason: "macro_retrospective" }]);
     });
   }
+
+  it("runs a pending macro retrospective during an active sleep wakeup without clearing or superseding the wakeup", async (t) => {
+    let deferralCheck: (() => boolean | Promise<boolean>) | undefined;
+    let retroListener: ((sessionKey: string) => void) | undefined;
+    const { driver, service, wakeups, runs, now, delays } = signalDriverFixture(undefined, {
+      continuationState: () => ({ inFlight: null, queued: null }),
+      registerMacroRetrospectiveDeferral: (_key, fn) => {
+        deferralCheck = fn;
+        return () => {
+          deferralCheck = undefined;
+        };
+      },
+      subscribeRetrospectiveTriggers: (_key, listener) => {
+        retroListener = listener;
+        return () => {
+          retroListener = undefined;
+        };
+      },
+    });
+    const key = "session-1";
+    const baseSpec = await service.spec(key);
+    assert.ok(baseSpec);
+    service.spec = async () => ({
+      ...baseSpec,
+      driver: { ...baseSpec.driver, idleHeartbeatSeconds: 60 },
+    });
+    const pending = queueRetrospective(service);
+    pending.pending = false;
+    let cleared = 0;
+    const sleepWakeup = {
+      id: "sleep-1",
+      scheduledAt: now.value,
+      at: now.value + 120_000,
+      note: "Check starbase progress",
+    };
+    wakeups.read = async () => sleepWakeup;
+    wakeups.clear = async () => {
+      cleared += 1;
+    };
+    t.after(() => driver.stop(key));
+
+    await driver.start(key);
+    assert.equal(runs.length, 0, "future sleep wakeup suppresses idle_heartbeat");
+
+    // Arm a retrospective while the future sleep wakeup is active: listener reschedules to reviewDelayMs.
+    pending.pending = true;
+    retroListener?.(key);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(
+      delays.at(-1),
+      3_000,
+      "scheduleNext reschedules to reviewDelayMs even while a future sleep wakeup is active"
+    );
+
+    // Tick executes macro_retrospective and leaves the Agent's sleep wakeup intact.
+    now.value += 3_000;
+    await driver.tick(key);
+    assert.deepEqual(
+      runs.map((run) => run.trigger),
+      [{ type: "scheduled", reason: "macro_retrospective" }]
+    );
+    assert.equal(pending.pending, false);
+    assert.equal(cleared, 0, "macro_retrospective must not clear the Agent sleep wakeup");
+
+    // Sleep wakeup must remain active (not superseded) so idle_heartbeat stays suppressed until due.
+    now.value += 60_000;
+    await driver.tick(key);
+    assert.equal(
+      runs.length,
+      1,
+      "idle_heartbeat stays suppressed after macro_retrospective because sleep wakeup was not superseded"
+    );
+
+    // Non-urgent deferral predicate also accepts a pending retrospective during a future sleep wakeup.
+    pending.pending = true;
+    assert.equal(
+      await deferralCheck?.(),
+      true,
+      "pending retrospective can defer non-urgent events during a future sleep wakeup"
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(runs.length, 2, "deferral microtask promptly runs the pending macro_retrospective");
+    assert.equal(cleared, 0, "deferred macro_retrospective still preserves the Agent sleep wakeup");
+
+    // Once the sleep wakeup is due, agent_wakeup runs as scheduled and takes priority over deferral.
+    pending.pending = true;
+    now.value = sleepWakeup.at;
+    assert.equal(
+      await deferralCheck?.(),
+      false,
+      "due agent_wakeup still takes precedence over macro_retrospective deferral"
+    );
+    await driver.tick(key);
+    assert.deepEqual(
+      runs.map((run) => run.trigger),
+      [
+        { type: "scheduled", reason: "macro_retrospective" },
+        { type: "scheduled", reason: "macro_retrospective" },
+        { type: "scheduled", reason: "agent_wakeup" },
+      ]
+    );
+    assert.equal(cleared, 1);
+  });
 
   it("runs a macro retrospective before a retained non-urgent event and drains the event afterwards", async (t) => {
     const { driver, service, runs } = signalDriverFixture(undefined, {

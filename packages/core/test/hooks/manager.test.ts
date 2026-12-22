@@ -303,6 +303,36 @@ test("runtime payload allowlist rejects unnamed keys and invalid shapes", () => 
       payload: { worldSessionId: "w", restored: "no" },
     },
     {
+      name: "non-string providerId on model:after",
+      event: "model:after",
+      payload: {
+        providerId: 123,
+        model: "m",
+        durationMs: 1,
+        outcome: { outcome: "success", value: { finishReason: "stop" } },
+      },
+    },
+    {
+      name: "negative reasoningTokens on model:after",
+      event: "model:after",
+      payload: {
+        model: "m",
+        durationMs: 1,
+        outcome: {
+          outcome: "success",
+          value: {
+            finishReason: "stop",
+            usage: {
+              inputTokens: 10,
+              outputTokens: 2,
+              totalTokens: 12,
+              reasoningTokens: -1,
+            },
+          },
+        },
+      },
+    },
+    {
       name: "non-object outcome",
       event: "model:after",
       payload: { model: "m", durationMs: 1, outcome: "success" },
@@ -1027,16 +1057,20 @@ test("context, compaction, and cancelled outcomes follow their schemas", async (
       },
     },
     {
-      name: "reported cache tokens",
+      name: "reported cache and reasoning tokens with providerId",
       event: "model:after",
-      payload: payloads.modelAfterSuccess({
-        inputTokens: 10,
-        outputTokens: 2,
-        totalTokens: 12,
-        cacheReadTokens: 4,
-        cacheMissTokens: 6,
-        cacheWriteTokens: 5,
-      }),
+      payload: {
+        providerId: "deepseek",
+        ...payloads.modelAfterSuccess({
+          inputTokens: 10,
+          outputTokens: 2,
+          totalTokens: 12,
+          cacheReadTokens: 4,
+          cacheMissTokens: 6,
+          cacheWriteTokens: 5,
+          reasoningTokens: 7,
+        }),
+      },
     },
     {
       name: "optional adapter id omitted",

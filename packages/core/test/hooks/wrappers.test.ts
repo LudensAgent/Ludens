@@ -131,6 +131,7 @@ test("model wrapper measures the round trip and preserves the response", async (
   assert.equal(received[0].turnId, "turn_1");
   assert.equal(received[0].runId, "run_1");
   const after = received[1].payload as Record<string, unknown>;
+  assert.equal(after.providerId, "fake");
   assert.equal(after.durationMs, 7);
   assert.deepEqual(after.outcome, {
     outcome: "success",
@@ -219,6 +220,7 @@ test("model errors and cancellation are preserved and classified", async () => {
     const after = received.find((event) => event.event === "model:after");
     assert.notEqual(after, undefined, item.name);
     const payload = after!.payload as Record<string, unknown>;
+    assert.equal(payload.providerId, "fake", item.name);
     const outcome = payload.outcome as Record<string, unknown>;
     assert.equal(outcome.outcome, item.expectedOutcome, item.name);
     assert.equal(

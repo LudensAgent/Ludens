@@ -619,6 +619,7 @@ test("model cache usage and missing optional metadata are reported honestly", as
         cacheReadTokens: 4,
         cacheMissTokens: 6,
         cacheWriteTokens: 5,
+        reasoningTokens: 3,
       });
     },
   };
@@ -641,6 +642,7 @@ test("model cache usage and missing optional metadata are reported honestly", as
   assert.equal(received[0].runId, undefined);
   const modelAfter = received.find((event) => event.event === "model:after");
   assert.ok(modelAfter !== undefined);
+  assert.equal(modelAfter.payload.providerId, "fake");
   assert.deepEqual(
     modelAfter.payload.outcome,
     {
@@ -654,10 +656,11 @@ test("model cache usage and missing optional metadata are reported honestly", as
           cacheReadTokens: 4,
           cacheMissTokens: 6,
           cacheWriteTokens: 5,
+          reasoningTokens: 3,
         },
       },
     },
-    "cache miss and write tokens are preserved on the hook payload"
+    "cache miss, write, and reasoning tokens are preserved on the hook payload"
   );
   const snapshot = metrics.snapshot();
   assert.equal(snapshot.usage.callsWithCacheUsage, 1);
@@ -666,6 +669,31 @@ test("model cache usage and missing optional metadata are reported honestly", as
   assert.equal(snapshot.usage.reportedCacheMissTokens, 6);
   assert.equal(snapshot.usage.callsWithCacheWriteUsage, 1);
   assert.equal(snapshot.usage.reportedCacheWriteTokens, 5);
+
+  // Fallback to provider.id when response metadata omits providerId, and omit when both are empty.
+  for (const [label, providerId, responseProviderId, expected] of [
+    ["falls back to provider.id", "fallback-provider", "", "fallback-provider"],
+    ["omits empty providerId", "", "", undefined],
+  ] as const) {
+    const cap = await captureContext();
+    const wrappedFallback = wrapModelProvider(
+      {
+        id: providerId,
+        async generate() {
+          return {
+            content: "ok",
+            finishReason: "stop",
+            metadata: { providerId: responseProviderId, model: "model-a" },
+          };
+        },
+      },
+      { hooks: cap.hooks, metrics: cap.metrics, generateId: ids() }
+    );
+    await wrappedFallback.generate(request);
+    await cap.hooks.flush({ deadlineAt: Date.now() + 1_000 });
+    const after = cap.received.find((event) => event.event === "model:after");
+    assert.equal(after?.payload.providerId, expected, label);
+  }
 });
 
 test("context cancellation and compaction turn ids are classified", async () => {
