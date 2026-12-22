@@ -686,7 +686,7 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
-  align-items: start;
+  align-items: stretch;
 }
 
 .dimensionCol {
@@ -694,6 +694,11 @@
   flex-direction: column;
   gap: 16px;
   min-width: 0;
+  height: 100%;
+}
+
+.dimensionCol > .dimensionCard:last-child {
+  flex: 1;
 }
 
 @media (max-width: 1080px) {
@@ -841,6 +846,8 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
+  flex: 1;
+  align-content: stretch;
 }
 
 @media (max-width: 560px) {
@@ -965,6 +972,7 @@
 }
 
 .pctBar {
+  display: block;
   flex: 1;
   height: 7px;
   border-radius: 999px;
@@ -974,9 +982,9 @@
 }
 
 .pctFill {
+  display: block;
   height: 100%;
   border-radius: 999px;
-  min-width: 2px;
   transition: width 240ms var(--ease-out);
 }
 
@@ -1023,8 +1031,9 @@
 
 .kpiStrip {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
   gap: 8px;
+  margin-top: auto;
 }
 
 .kpiChip {
