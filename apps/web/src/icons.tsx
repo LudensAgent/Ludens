@@ -296,6 +296,16 @@ export function IconWrench(props: IconProps) {
   );
 }
 
+export function IconGauge(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M12 14l4-4" />
+      <path d="M3.34 19a10 10 0 1 1 17.32 0" />
+      <circle cx="12" cy="14" r="1.5" fill="currentColor" stroke="none" />
+    </Svg>
+  );
+}
+
 export function IconClock(props: IconProps) {
   return (
     <Svg {...props}>

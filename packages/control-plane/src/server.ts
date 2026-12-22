@@ -480,7 +480,10 @@ export function createControlPlaneServer(
     let body: unknown;
     let rawBody = "";
     if (stateChanging) {
-      const read = await readJsonBody(request, options.config.maxBodyBytes);
+      const read = await readJsonBody(
+        request,
+        route.maxBodyBytes ?? options.config.maxBodyBytes
+      );
       if (!read.ok) {
         await respond({
           status: read.status,
@@ -490,7 +493,8 @@ export function createControlPlaneServer(
       }
       body = read.body;
       rawBody = read.raw;
-      auditContext.params = body;
+      auditContext.params =
+        route.auditParams === undefined ? body : route.auditParams(body);
     }
 
     if (stateChanging) {

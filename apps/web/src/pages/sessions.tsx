@@ -35,6 +35,7 @@ import {
   IconBlueprint,
   IconClock,
   IconCube,
+  IconGauge,
   IconGlobe,
   IconLayers,
   IconPause,
@@ -72,6 +73,7 @@ import {
   classifyWorkspaceEntries,
 } from "@ludensagent/web/pages/session-mind-panel";
 import { SessionUsagePanel } from "@ludensagent/web/pages/session-usage-panel";
+import { SessionScoreCapsule } from "@ludensagent/web/pages/evaluation";
 import {
   ExecutionJournalView,
   SessionRunDetail,
@@ -388,6 +390,14 @@ export function SessionsPage() {
                                   href={`#/blueprints?session=${encodeURIComponent(session.sessionKey)}`}
                                 >
                                   {tr("空间蓝图", "Spatial Blueprints")}
+                                </a>
+                              )}
+                              {session.supportsEvaluation === true && (
+                                <a
+                                  className="button sm text"
+                                  href={`#/evaluation?session=${encodeURIComponent(session.sessionKey)}`}
+                                >
+                                  {tr("得分分析", "Score Analyzer")}
                                 </a>
                               )}
                             </>
@@ -986,6 +996,12 @@ export function SessionPage({
                     <span>{tr("空间蓝图", "Spatial Blueprints")}</span>
                   </a>
                 )}
+                {detail.data?.state.supportsEvaluation === true && (
+                  <a className="button sm" href={`#/evaluation?session=${encodeURIComponent(sessionKey)}`}>
+                    <IconGauge size={13} />
+                    <span>{tr("得分分析", "Score Analyzer")}</span>
+                  </a>
+                )}
               </>
             )}
             <button
@@ -1028,6 +1044,12 @@ export function SessionPage({
           >
             v{state.adapterVersion ?? adaptersRes.data?.items.find((a) => a.packageId === state.packageId)?.packageVersion ?? "0.1.0"}
           </button>
+        )}
+        {developerMode && (
+          <SessionScoreCapsule
+            sessionKey={sessionKey}
+            supportsEvaluation={state?.supportsEvaluation === true}
+          />
         )}
         {mode !== undefined && (
           <Badge tone="info">

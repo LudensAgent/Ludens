@@ -34,6 +34,7 @@ import {
   IconCpu,
   IconCube,
   IconDashboard,
+  IconGauge,
   IconGitHub,
   IconGlobe,
   IconLogOut,
@@ -58,6 +59,7 @@ import { SettingsPage } from "@ludensagent/web/pages/settings";
 import { SetupPage } from "@ludensagent/web/pages/setup";
 import { VoxelAtlasPage } from "@ludensagent/web/pages/voxel-atlas";
 import { BlueprintsPage } from "@ludensagent/web/pages/blueprints";
+import { EvaluationPage } from "@ludensagent/web/pages/evaluation";
 import { resolveView, type View } from "@ludensagent/web/routing";
 import { createStreamStore, type StreamStatus, type StreamStore } from "@ludensagent/web/stream/store";
 import { useStreamSnapshot } from "@ludensagent/web/stream/use-stream";
@@ -81,6 +83,7 @@ const menu: readonly NavItem[] = [
   { page: "sessions", labelKey: "nav.sessions", group: "observe", Icon: IconActivity },
   { page: "voxel-atlas", labelKey: "nav.voxelAtlas", group: "tools", Icon: IconCube },
   { page: "blueprints", labelKey: "nav.blueprints", group: "tools", Icon: IconBlueprint },
+  { page: "evaluation", labelKey: "nav.evaluation", group: "tools", Icon: IconGauge },
   { page: "setup", labelKey: "nav.setup", group: "configure", Icon: IconSparkles },
   { page: "adapters", labelKey: "nav.adapters", group: "configure", Icon: IconPuzzle },
   { page: "models", labelKey: "nav.models", group: "configure", Icon: IconCpu },
@@ -289,8 +292,15 @@ function breadcrumbTrail(view: View): readonly { readonly label: string; readonl
     case "settings":
       return [{ label: t("nav.settings") }];
     case "voxel-atlas":
-    case "blueprints": {
-      const label = t(view.page === "blueprints" ? "nav.blueprints" : "nav.voxelAtlas");
+    case "blueprints":
+    case "evaluation": {
+      const label = t(
+        view.page === "blueprints"
+          ? "nav.blueprints"
+          : view.page === "evaluation"
+            ? "nav.evaluation"
+            : "nav.voxelAtlas"
+      );
       return view.sessionKey === undefined
         ? [{ label: t("nav.group.tools") }, { label }]
         : [
@@ -324,8 +334,8 @@ function DeveloperToolGate({
       <section className="panel stack" aria-label={tr("开发者模式提示", "Developer Mode Notice")}>
         <p className="muted">
           {tr(
-            "请在「设置」中开启开发者模式后查看 Voxel Atlas 与空间蓝图。",
-            "Enable Developer Mode in Settings to access Voxel Atlas and Spatial Blueprints."
+            "请在「设置」中开启开发者模式后查看 Voxel Atlas、空间蓝图与得分分析。",
+            "Enable Developer Mode in Settings to access Voxel Atlas, Spatial Blueprints, and Score Analyzer."
           )}
         </p>
         <div className="toolbar">
@@ -394,6 +404,15 @@ function signedInContent(
       ) : (
         <DeveloperToolGate
           title={t("nav.blueprints")}
+          onEnable={() => options.onSetDeveloperMode(true)}
+        />
+      );
+    case "evaluation":
+      return options.developerMode ? (
+        <EvaluationPage sessionKey={view.sessionKey} />
+      ) : (
+        <DeveloperToolGate
+          title={t("nav.evaluation")}
           onEnable={() => options.onSetDeveloperMode(true)}
         />
       );

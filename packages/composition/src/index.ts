@@ -14,6 +14,7 @@ export * from "@ludensagent/composition/base-implementations";
 export * from "@ludensagent/composition/blueprint-directory-store";
 export * from "@ludensagent/composition/connection-schema";
 export * from "@ludensagent/composition/driver";
+export * from "@ludensagent/composition/evaluation";
 export * from "@ludensagent/composition/cognition";
 export * from "@ludensagent/composition/events";
 export * from "@ludensagent/composition/external-signals";

@@ -39,6 +39,7 @@ describe("api client endpoint contracts", () => {
       { name: "affect", call: () => api.getAffect("alpha"), method: "GET", url: "/api/v1/sessions/alpha/affect" },
       { name: "reflexes", call: () => api.listReflexes("alpha"), method: "GET", url: "/api/v1/sessions/alpha/reflexes" },
       { name: "reflex activity", call: () => api.getReflexActivity("alpha"), method: "GET", url: "/api/v1/sessions/alpha/reflex-activity" },
+      { name: "session evaluation", call: () => api.getSessionEvaluation("alpha"), method: "GET", url: "/api/v1/sessions/alpha/evaluation" },
       { name: "audit", call: () => api.listAudit(), method: "GET", url: "/api/v1/audit" },
     ];
 
@@ -115,6 +116,7 @@ describe("api client endpoint contracts", () => {
     await api.interruptSession("alpha");
     await api.interruptSession("alpha", "operator");
     await api.updateAffect("alpha", { frustration: 0.75, curiosity: 0.5 });
+    await api.runSessionEvaluation("alpha", { mode: "live_memory" });
 
     const summary = calls.map((call) => ({
       method: call.init.method,
@@ -149,6 +151,7 @@ describe("api client endpoint contracts", () => {
       { method: "POST", url: "/api/v1/sessions/alpha/interrupt" },
       { method: "POST", url: "/api/v1/sessions/alpha/interrupt" },
       { method: "PUT", url: "/api/v1/sessions/alpha/affect" },
+      { method: "POST", url: "/api/v1/sessions/alpha/evaluation/run" },
     ]);
     expect(summary.every((entry) => typeof entry.key === "string")).toBe(true);
     expect(summary[0]!.body).toBeUndefined();
@@ -173,6 +176,7 @@ describe("api client endpoint contracts", () => {
     expect(summary[21]!.body).toEqual({
       vector: { frustration: 0.75, curiosity: 0.5 },
     });
+    expect(summary[22]!.body).toEqual({ mode: "live_memory" });
   });
 
   it("rejects empty success bodies and malformed error bodies", async () => {

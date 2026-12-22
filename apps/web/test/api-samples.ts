@@ -1,5 +1,9 @@
 /** Minimal valid payloads used by the REST boundary tests. */
-import type { SessionBlueprintDetailView, SessionBlueprintsListView } from "@ludensagent/control-plane/api-types";
+import type {
+  SessionBlueprintDetailView,
+  SessionBlueprintsListView,
+  SessionEvaluationView,
+} from "@ludensagent/control-plane/api-types";
 
 export const healthSample = {
   status: "ok",
@@ -532,6 +536,89 @@ export const skillMetricsSample = {
   ],
 };
 
+export const sessionEvaluationSample = {
+  sessionKey: "alpha",
+  supported: true,
+  evaluator: {
+    evaluatorId: "stellaris.spi.v1",
+    displayName: "Stellaris SPI",
+    supportedSources: ["save_file", "live_memory"],
+    saveFileExtensions: [".sav"],
+  },
+  latest: {
+    schemaVersion: 1,
+    evaluatorId: "stellaris.spi.v1",
+    evaluatorName: "Stellaris SPI",
+    evaluatedAt: 1_700_000_000_000,
+    gameTimeLabel: "2215.01.01",
+    gameTimeNumeric: 15,
+    sourceKind: "save_file",
+    sourceRef: "autosave_2215.sav",
+    provenance: "omniscient_save",
+    overall: {
+      score: 68.4,
+      maxScore: 100,
+      grade: "B",
+      tier: "competent",
+      label: "SPI",
+      summary: "Solid expansion with slight science deficit",
+    },
+    dimensions: [
+      {
+        id: "l1",
+        label: "Execution Health",
+        score: 92,
+        maxScore: 100,
+        weight: 0.25,
+        metrics: [
+          {
+            id: "success_rate",
+            label: "Success Rate",
+            value: 92,
+            formattedValue: "92%",
+            targetLabel: "≥ 85%",
+            status: "ok",
+          },
+        ],
+      },
+      {
+        id: "l3",
+        label: "Galaxy AI Standing",
+        score: null,
+        maxScore: 100,
+        status: "unavailable",
+        note: "Unavailable in live mode",
+        metrics: [],
+      },
+    ],
+    diagnostics: [
+      {
+        severity: "warn",
+        code: "science_lag",
+        title: "Research behind era benchmark",
+        detail: "Monthly research output is 18 vs target 45.",
+      },
+    ],
+    metadata: { difficulty: "ensign" },
+  },
+  history: [
+    {
+      evaluatedAt: 1_700_000_000_000,
+      gameTimeLabel: "2215.01.01",
+      gameTimeNumeric: 15,
+      sourceKind: "save_file",
+      sourceRef: "autosave_2215.sav",
+      provenance: "omniscient_save",
+      score: 68.4,
+      maxScore: 100,
+      grade: "B",
+      tier: "competent",
+      dimensionScores: { l1: 92, l3: null },
+    },
+  ],
+  updatedAt: 1_700_000_000_000,
+} satisfies SessionEvaluationView;
+
 export function sampleBodyFor(url: string, method: string): unknown {
   const path = url.split("?", 2)[0] ?? "";
   if (path.endsWith("/api/v1/health")) return healthSample;
@@ -608,6 +695,9 @@ export function sampleBodyFor(url: string, method: string): unknown {
   };
   if (path.endsWith("/voxel-map/summary")) return voxelSummarySample;
   if (path.endsWith("/voxel-map/region")) return voxelRegionSample;
+  if (path.endsWith("/evaluation") || path.endsWith("/evaluation/run")) {
+    return sessionEvaluationSample;
+  }
   if (/\/sessions\/[^/]+\/llm-traces$/.test(path)) {
     return { items: [llmTraceSummarySample] };
   }

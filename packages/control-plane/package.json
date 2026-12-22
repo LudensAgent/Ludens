@@ -41,6 +41,7 @@
     "./route-utils": "./src/route-utils.ts",
     "./run-events": "./src/run-events.ts",
     "./server": "./src/server.ts",
+    "./session-evaluation": "./src/session-evaluation.ts",
     "./session-events": "./src/session-events.ts",
     "./session-routes": "./src/session-routes.ts",
     "./setup-routes": "./src/setup-routes.ts",

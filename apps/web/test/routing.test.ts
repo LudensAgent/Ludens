@@ -48,6 +48,12 @@ describe("resolveView", () => {
     ...["/alpha", "?id=orphan", "?session=a%2Fb", "?session=%20", "?session=a&id=x%5Cy", "?session=a&id=%2F", "?session=a&id=%20"].map((suffix) => ({
       name: `invalid blueprint route ${suffix}`, hash: `#/blueprints${suffix}`, view: { page: "missing" } as const,
     })),
+    { name: "score analyzer", hash: "#/evaluation", view: { page: "evaluation" } },
+    { name: "score analyzer with session", hash: "#/evaluation?session=alpha", view: { page: "evaluation", sessionKey: "alpha" } },
+    { name: "score analyzer with encoded session", hash: "#/evaluation?session=a%20b", view: { page: "evaluation", sessionKey: "a b" } },
+    ...["/alpha", "?session=a%2Fb", "?session=%20", "?session=x%5Cy"].map((suffix) => ({
+      name: `invalid evaluation route ${suffix}`, hash: `#/evaluation${suffix}`, view: { page: "missing" } as const,
+    })),
     { name: "encoded id", hash: "#/profiles/a%20b", view: { page: "profiles", id: "a b" } },
     { name: "login", hash: "#/login", view: { page: "login" } },
     {
@@ -86,6 +92,8 @@ describe("isProtectedHash", () => {
     expect(isProtectedHash("#/sessions/alpha")).toBe(true);
     expect(isProtectedHash("#/voxel-atlas")).toBe(true);
     expect(isProtectedHash("#/voxel-atlas?session=alpha")).toBe(true);
+    expect(isProtectedHash("#/evaluation")).toBe(true);
+    expect(isProtectedHash("#/evaluation?session=alpha")).toBe(true);
     expect(isProtectedHash("#/login")).toBe(false);
     expect(isProtectedHash("#/missing")).toBe(false);
     expect(isProtectedHash("#/adapters/a/b")).toBe(false);

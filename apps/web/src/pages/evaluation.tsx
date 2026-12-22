@@ -1,0 +1,866 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  EvaluationDiagnosticView,
+  EvaluationDimensionView,
+  EvaluationHistoryPointView,
+  EvaluationReportView,
+  SessionEvaluationView,
+} from "@ludensagent/control-plane/api-types";
+import { describeApiError } from "@ludensagent/web/api/errors";
+import { useResource } from "@ludensagent/web/api/use-resource";
+import { useConsole } from "@ludensagent/web/console-context";
+import { formatTime } from "@ludensagent/web/format";
+import { tr, useLocale } from "@ludensagent/web/i18n";
+import {
+  IconArrowUpRight,
+  IconGauge,
+  IconPlus,
+  IconRefresh,
+} from "@ludensagent/web/icons";
+import { useStreamSnapshot } from "@ludensagent/web/stream/use-stream";
+import { Badge, EmptyState } from "@ludensagent/web/ui";
+import styles from "./evaluation.module.css";
+
+const SERIES_COLORS = [
+  "#2563eb",
+  "#10b981",
+  "#f59e0b",
+  "#8b5cf6",
+  "#ec4899",
+  "#06b6d4",
+] as const;
+
+function evalHash(session?: string): string {
+  if (!session) return "#/evaluation";
+  return `#/evaluation?session=${encodeURIComponent(session)}`;
+}
+
+function gradeClass(grade: string | undefined): string {
+  switch (grade) {
+    case "S":
+      return styles.gradeS ?? "";
+    case "A":
+      return styles.gradeA ?? "";
+    case "B":
+      return styles.gradeB ?? "";
+    case "C":
+      return styles.gradeC ?? "";
+    case "D":
+      return styles.gradeD ?? "";
+    default:
+      return "";
+  }
+}
+
+function statusTone(
+  status: string | undefined
+): "positive" | "warning" | "critical" | "neutral" | "info" {
+  switch (status) {
+    case "ok":
+      return "positive";
+    case "warn":
+      return "warning";
+    case "bottleneck":
+      return "critical";
+    case "unavailable":
+      return "neutral";
+    default:
+      return "info";
+  }
+}
+
+function sourceLabel(sourceKind: "save_file" | "live_memory" | "hybrid"): string {
+  if (sourceKind === "save_file") return tr("存档解析", "Save File");
+  if (sourceKind === "live_memory") return tr("实时内存", "Live Memory");
+  return tr("混合快照", "Hybrid");
+}
+
+function provenanceLabel(provenance: "omniscient_save" | "viewer_scoped"): string {
+  return provenance === "omniscient_save"
+    ? tr("全图存档口径（仅开发者可见）", "Full Save Truth (Developer Only)")
+    : tr("实时迷雾视角（仅当前观测）", "Live Viewer Scope");
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const slice = bytes.subarray(offset, offset + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+/**
+ * Compact live score badge rendered in the Session detail header.
+ * Subscribes to `evaluation.updated` SSE frames via the shared session stream.
+ */
+export function SessionScoreCapsule({
+  sessionKey,
+  supportsEvaluation,
+}: {
+  readonly sessionKey: string;
+  readonly supportsEvaluation?: boolean;
+}) {
+  useLocale();
+  const { api, stream } = useConsole();
+  const snapshot = useStreamSnapshot(stream);
+  const lastEvalEventId = useMemo(() => {
+    for (let index = snapshot.events.length - 1; index >= 0; index -= 1) {
+      const ev = snapshot.events[index]!;
+      if (ev.type === "evaluation.updated") return ev.id;
+    }
+    return 0;
+  }, [snapshot.events]);
+
+  const res = useResource(
+    (signal) =>
+      supportsEvaluation
+        ? api.getSessionEvaluation(sessionKey, { signal })
+        : Promise.resolve(null),
+    [api, sessionKey, supportsEvaluation, lastEvalEventId]
+  );
+
+  if (!supportsEvaluation) return null;
+  const latest = res.data?.latest ?? null;
+  return (
+    <a
+      className={styles.scoreCapsule}
+      href={evalHash(sessionKey)}
+      title={
+        latest === null
+          ? tr("前往得分分析台运行实时/存档评分", "Open Score Analyzer to evaluate this session")
+          : `${latest.evaluatorName} · ${sourceLabel(latest.sourceKind)} · ${latest.sourceRef}`
+      }
+    >
+      <IconGauge size={13} />
+      {latest === null ? (
+        <span>{tr("得分分析 · 待评估", "Score · Pending")}</span>
+      ) : (
+        <>
+          <span>
+            {latest.overall.label} {latest.overall.score.toFixed(1)}
+            {latest.overall.grade ? ` (${latest.overall.grade})` : ""}
+          </span>
+          <span className="muted">· {latest.gameTimeLabel}</span>
+          <Badge tone={latest.sourceKind === "save_file" ? "info" : "neutral"}>
+            {latest.sourceKind === "save_file" ? tr("存档", "Save") : tr("实时", "Live")}
+          </Badge>
+        </>
+      )}
+      <IconArrowUpRight size={12} />
+    </a>
+  );
+}
+
+function EvaluationTrendChart({
+  history,
+  dimensions,
+}: {
+  readonly history: readonly EvaluationHistoryPointView[];
+  readonly dimensions: readonly EvaluationDimensionView[];
+}) {
+  const [hidden, setHidden] = useState<ReadonlySet<string>>(() => new Set());
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+
+  const toggleSeries = (id: string) => {
+    setHidden((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const series = useMemo(() => {
+    const list: Array<{
+      readonly id: string;
+      readonly label: string;
+      readonly color: string;
+      readonly values: readonly (number | null)[];
+    }> = [
+      {
+        id: "__overall__",
+        label: tr("总分", "Overall"),
+        color: SERIES_COLORS[0],
+        values: history.map((pt) =>
+          pt.maxScore > 0 ? (pt.score / pt.maxScore) * 100 : pt.score
+        ),
+      },
+    ];
+    dimensions.slice(0, SERIES_COLORS.length - 1).forEach((dim, idx) => {
+      list.push({
+        id: dim.id,
+        label: dim.label,
+        color: SERIES_COLORS[idx + 1]!,
+        values: history.map((pt) => {
+          const val = pt.dimensionScores[dim.id];
+          if (val === undefined || val === null) return null;
+          return dim.maxScore > 0 ? (val / dim.maxScore) * 100 : val;
+        }),
+      });
+    });
+    return list;
+  }, [history, dimensions]);
+
+  if (history.length === 0) {
+    return (
+      <div className={styles.chartCard}>
+        <div className={styles.chartHeader}>
+          <h2>{tr("实时演进趋势", "Score Trend Over Time")}</h2>
+        </div>
+        <p className="muted" style={{ margin: "1rem 0" }}>
+          {tr(
+            "尚无历史评估点。点击「立即评估」或等待下一次自动存档/实时采样后，趋势曲线将自动绘制。",
+            "No historical evaluation points yet. Click Evaluate Now or wait for the next autosave or live sample."
+          )}
+        </p>
+      </div>
+    );
+  }
+
+  const W = 680;
+  const H = 200;
+  const padL = 36;
+  const padR = 16;
+  const padT = 14;
+  const padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const xs = history.map((pt) => pt.gameTimeNumeric);
+  const minX = Math.min(...xs);
+  const maxX = Math.max(...xs);
+  const spanX = maxX > minX ? maxX - minX : 1;
+
+  const mapX = (index: number): number => {
+    if (history.length === 1) return padL + plotW / 2;
+    if (maxX > minX) {
+      return padL + ((xs[index]! - minX) / spanX) * plotW;
+    }
+    return padL + (index / (history.length - 1)) * plotW;
+  };
+  const mapY = (pct: number): number =>
+    padT + (1 - Math.max(0, Math.min(100, pct)) / 100) * plotH;
+
+  const activePoint =
+    hoveredIdx !== null ? history[hoveredIdx] : history[history.length - 1];
+
+  return (
+    <div className={styles.chartCard}>
+      <div className={styles.chartHeader}>
+        <h2>{tr("实时演进趋势（0–100 归一化）", "Score Trend (0–100 Normalized)")}</h2>
+        <div className={styles.legend}>
+          {series.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              className={styles.legendButton}
+              data-muted={hidden.has(s.id) || undefined}
+              onClick={() => toggleSeries(s.id)}
+            >
+              <span className={styles.legendDot} style={{ background: s.color }} />
+              <span>{s.label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className={styles.chartWrap}>
+        <svg
+          className={styles.chartSvg}
+          viewBox={`0 0 ${W} ${H}`}
+          role="img"
+          aria-label={tr("得分历史趋势折线图", "Evaluation score trend line chart")}
+        >
+          {[0, 25, 50, 75, 100].map((tick) => {
+            const y = mapY(tick);
+            return (
+              <g key={tick}>
+                <line
+                  x1={padL}
+                  y1={y}
+                  x2={W - padR}
+                  y2={y}
+                  stroke="currentColor"
+                  strokeOpacity={0.12}
+                  strokeDasharray={tick === 0 ? undefined : "3 3"}
+                />
+                <text
+                  x={padL - 6}
+                  y={y + 3}
+                  textAnchor="end"
+                  fontSize="10"
+                  fill="currentColor"
+                  opacity={0.55}
+                >
+                  {tick}
+                </text>
+              </g>
+            );
+          })}
+
+          {series.map((s) => {
+            if (hidden.has(s.id)) return null;
+            const segments: string[] = [];
+            let open = false;
+            s.values.forEach((val, idx) => {
+              if (val === null) {
+                open = false;
+                return;
+              }
+              const cmd = open ? "L" : "M";
+              segments.push(`${cmd}${mapX(idx).toFixed(1)},${mapY(val).toFixed(1)}`);
+              open = true;
+            });
+            const isOverall = s.id === "__overall__";
+            return (
+              <g key={s.id}>
+                {segments.length > 0 && (
+                  <path
+                    d={segments.join(" ")}
+                    fill="none"
+                    stroke={s.color}
+                    strokeWidth={isOverall ? 2.4 : 1.5}
+                    strokeOpacity={isOverall ? 0.95 : 0.72}
+                  />
+                )}
+                {s.values.map((val, idx) => {
+                  if (val === null) return null;
+                  const pt = history[idx]!;
+                  const isSave = pt.sourceKind === "save_file";
+                  return (
+                    <circle
+                      key={`${s.id}-${idx}`}
+                      cx={mapX(idx)}
+                      cy={mapY(val)}
+                      r={isOverall ? 3.8 : 2.5}
+                      fill={isSave ? s.color : "var(--surface, #fff)"}
+                      stroke={s.color}
+                      strokeWidth={isSave ? 1 : 1.8}
+                      style={{ cursor: "pointer" }}
+                      onMouseEnter={() => setHoveredIdx(idx)}
+                      onMouseLeave={() => setHoveredIdx(null)}
+                    />
+                  );
+                })}
+              </g>
+            );
+          })}
+
+          {[0, Math.floor((history.length - 1) / 2), history.length - 1]
+            .filter((idx, i, arr) => arr.indexOf(idx) === i)
+            .map((idx) => (
+              <text
+                key={`x-${idx}`}
+                x={mapX(idx)}
+                y={H - 6}
+                textAnchor={idx === 0 ? "start" : idx === history.length - 1 ? "end" : "middle"}
+                fontSize="10"
+                fill="currentColor"
+                opacity={0.6}
+              >
+                {history[idx]!.gameTimeLabel}
+              </text>
+            ))}
+        </svg>
+      </div>
+
+      {activePoint !== undefined && (
+        <div className={styles.chartReadout}>
+          <span>
+            <strong>{activePoint.gameTimeLabel}</strong>
+          </span>
+          <span>
+            {tr("总分", "Score")}: <strong>{activePoint.score.toFixed(1)}</strong>/{activePoint.maxScore}
+            {activePoint.grade ? ` (${activePoint.grade})` : ""}
+          </span>
+          <span>
+            {tr("来源", "Source")}: {sourceLabel(activePoint.sourceKind)} ({activePoint.sourceRef})
+          </span>
+          <span>
+            {tr("实心点=存档，空心点=实时内存", "Solid dot = Save file, Hollow dot = Live memory")}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DimensionCard({ dimension }: { readonly dimension: EvaluationDimensionView }) {
+  const pct =
+    dimension.score === null || dimension.maxScore <= 0
+      ? null
+      : Math.max(0, Math.min(100, (dimension.score / dimension.maxScore) * 100));
+
+  return (
+    <article className={styles.dimensionCard}>
+      <div className={styles.dimensionHead}>
+        <div className={styles.dimensionTitle}>
+          <h3>{dimension.label}</h3>
+          {dimension.grade !== undefined && (
+            <Badge tone={statusTone(dimension.status)}>{dimension.grade}</Badge>
+          )}
+          {dimension.tier !== undefined && (
+            <Badge tone={statusTone(dimension.status)}>{dimension.tier}</Badge>
+          )}
+          {dimension.weight !== undefined && (
+            <span className="muted" style={{ fontSize: "0.75rem" }}>
+              ({Math.round(dimension.weight * 100)}%)
+            </span>
+          )}
+        </div>
+        <span className={styles.dimensionScore}>
+          {dimension.score === null
+            ? tr("暂不可用", "N/A")
+            : `${dimension.score.toFixed(1)} / ${dimension.maxScore}`}
+        </span>
+      </div>
+
+      {pct !== null && (
+        <div className={styles.scoreBarTrack}>
+          <div className={styles.scoreBarFill} style={{ width: `${pct.toFixed(1)}%` }} />
+        </div>
+      )}
+
+      {dimension.note !== undefined && (
+        <p className={styles.dimensionNote}>{dimension.note}</p>
+      )}
+
+      {dimension.metrics.length > 0 && (
+        <table className={styles.metricsTable}>
+          <thead>
+            <tr>
+              <th>{tr("指标", "Metric")}</th>
+              <th className={styles.num}>{tr("当前值", "Value")}</th>
+              <th className={styles.num}>{tr("基准 / 分位", "Target / Pct")}</th>
+              <th className={styles.num}>{tr("状态", "Status")}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {dimension.metrics.map((m) => (
+              <tr key={m.id}>
+                <td>{m.label}</td>
+                <td className={styles.num}>
+                  <strong>{m.formattedValue}</strong>
+                </td>
+                <td className={styles.num}>
+                  {m.percentile !== undefined && m.percentile !== null ? (
+                    <span className={styles.pctBarWrap}>
+                      <span className={styles.pctBar}>
+                        <span
+                          className={styles.pctFill}
+                          style={{ width: `${Math.max(0, Math.min(100, m.percentile))}%` }}
+                        />
+                      </span>
+                      <span>P{Math.round(m.percentile)}</span>
+                    </span>
+                  ) : (
+                    <span className="muted">{m.targetLabel ?? "—"}</span>
+                  )}
+                </td>
+                <td className={styles.num}>
+                  {m.tier ?? m.status ? (
+                    <Badge tone={statusTone(m.status)}>{m.tier ?? m.status}</Badge>
+                  ) : (
+                    <span className="muted">—</span>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </article>
+  );
+}
+
+function downloadJsonReport(sessionKey: string, report: EvaluationReportView) {
+  const blob = new Blob([JSON.stringify(report, null, 2)], {
+    type: "application/json",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `evaluation-${sessionKey}-${report.gameTimeLabel.replace(/[^a-zA-Z0-9._-]/g, "_")}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+export function EvaluationPage({ sessionKey }: { readonly sessionKey?: string }) {
+  useLocale();
+  const { api, stream, setStreamSession } = useConsole();
+  const snapshot = useStreamSnapshot(stream);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [mode, setMode] = useState<"auto" | "save_file" | "live_memory">("auto");
+  const [running, setRunning] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const [dragging, setDragging] = useState(false);
+  const [overrideData, setOverrideData] = useState<SessionEvaluationView | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const sessions = useResource(
+    (signal) => api.listSessions({ limit: 200 }, { signal }),
+    [api, refreshTick]
+  );
+  const allSessions = sessions.data?.items ?? [];
+  const evalSessions = allSessions.filter((s) => s.supportsEvaluation === true);
+  const activeKey = sessionKey ?? evalSessions[0]?.sessionKey;
+
+  useEffect(() => {
+    if (sessionKey === undefined && activeKey !== undefined) {
+      window.history.replaceState(window.history.state, "", evalHash(activeKey));
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    }
+  }, [sessionKey, activeKey]);
+
+  useEffect(() => {
+    setOverrideData(null);
+    setActionError("");
+    setStreamSession(activeKey ?? null);
+    return () => setStreamSession(null);
+  }, [activeKey, setStreamSession]);
+
+  const lastEvalEventId = useMemo(() => {
+    for (let index = snapshot.events.length - 1; index >= 0; index -= 1) {
+      const ev = snapshot.events[index]!;
+      if (ev.type === "evaluation.updated") return ev.id;
+    }
+    return 0;
+  }, [snapshot.events]);
+
+  const evalRes = useResource(
+    (signal) =>
+      activeKey
+        ? api.getSessionEvaluation(activeKey, { signal })
+        : Promise.resolve(undefined),
+    [api, activeKey, refreshTick, lastEvalEventId]
+  );
+
+  useEffect(() => {
+    if (evalRes.data !== undefined) {
+      setOverrideData(null);
+    }
+  }, [evalRes.data]);
+
+  const data = overrideData ?? evalRes.data;
+  const latest = data?.latest ?? null;
+  const history = data?.history ?? [];
+  const acceptedExts = data?.evaluator?.saveFileExtensions?.join(",") ?? ".sav,.json";
+
+  async function triggerEvaluate(nextMode: "auto" | "save_file" | "live_memory") {
+    if (!activeKey || running) return;
+    setRunning(true);
+    setActionError("");
+    try {
+      const updated = await api.runSessionEvaluation(activeKey, { mode: nextMode });
+      setOverrideData(updated);
+    } catch (error) {
+      setActionError(describeApiError(error));
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  async function handleSaveUpload(file?: File) {
+    if (!file || !activeKey || running) return;
+    setRunning(true);
+    setActionError("");
+    try {
+      const buf = await file.arrayBuffer();
+      const contentBase64 = bytesToBase64(new Uint8Array(buf));
+      const updated = await api.runSessionEvaluation(activeKey, {
+        mode: "save_file",
+        upload: { filename: file.name, contentBase64 },
+      });
+      setOverrideData(updated);
+    } catch (error) {
+      setActionError(describeApiError(error));
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  const readError = sessions.error ?? evalRes.error;
+  const errorText = actionError || (readError ? describeApiError(readError) : "");
+  const overallPct =
+    latest === null || latest.overall.maxScore <= 0
+      ? 0
+      : Math.max(0, Math.min(100, (latest.overall.score / latest.overall.maxScore) * 100));
+
+  return (
+    <section
+      aria-label={tr("得分分析开发者工具", "Score Analyzer Developer Tool")}
+      className={styles.studio}
+      data-dragging={dragging || undefined}
+      onDragOver={(event) => {
+        if (event.dataTransfer.types.includes("Files")) {
+          event.preventDefault();
+          setDragging(true);
+        }
+      }}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setDragging(false);
+        }
+      }}
+      onDrop={(event) => {
+        event.preventDefault();
+        setDragging(false);
+        void handleSaveUpload(event.dataTransfer.files[0]);
+      }}
+    >
+      <header className={styles.masthead}>
+        <div className={styles.brand}>
+          <span className={styles.brandMark}>
+            <IconGauge size={22} />
+          </span>
+          <div>
+            <span className={styles.wordmark}>LUDENS / SCORE ANALYZER</span>
+            <h1>{tr("实时得分分析台", "Live Score Analyzer")}</h1>
+          </div>
+        </div>
+
+        <div className={styles.controls}>
+          <label className={styles.controlField}>
+            <span>Session</span>
+            <select
+              aria-label={tr("选择 Session", "Select Session")}
+              value={activeKey ?? ""}
+              onChange={(e) => {
+                window.location.hash = evalHash(e.target.value || undefined);
+              }}
+            >
+              {evalSessions.length === 0 && (
+                <option value="">{tr("暂无支持评分的 Session", "No evaluation-enabled sessions")}</option>
+              )}
+              {activeKey && !evalSessions.some((s) => s.sessionKey === activeKey) && (
+                <option value={activeKey}>{activeKey}</option>
+              )}
+              {evalSessions.map((s) => (
+                <option key={s.sessionKey} value={s.sessionKey}>
+                  {s.sessionKey}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className={styles.controlField}>
+            <span>{tr("数据源", "Source")}</span>
+            <select
+              aria-label={tr("选择评分数据源", "Select evaluation source mode")}
+              value={mode}
+              onChange={(e) => setMode(e.target.value as "auto" | "save_file" | "live_memory")}
+            >
+              <option value="auto">{tr("自动（存档优先 + 实时补点）", "Auto (Save + Live)")}</option>
+              <option value="save_file">{tr("仅解析最新存档", "Latest Save File")}</option>
+              <option value="live_memory">{tr("仅实时内存快照", "Live Memory Only")}</option>
+            </select>
+          </label>
+
+          <button
+            type="button"
+            className="button sm primary"
+            disabled={!activeKey || running || data?.supported === false}
+            onClick={() => void triggerEvaluate(mode)}
+          >
+            <IconRefresh size={14} />
+            <span>{running ? tr("评估中…", "Evaluating…") : tr("立即评估", "Evaluate Now")}</span>
+          </button>
+
+          <button
+            type="button"
+            className="button sm"
+            disabled={!activeKey || running || data?.supported === false}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <IconPlus size={14} />
+            <span>{tr("导入本地存档", "Import Save")}</span>
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            hidden
+            accept={acceptedExts}
+            aria-label={tr("导入本地存档文件", "Import local save file")}
+            onChange={(e) => {
+              void handleSaveUpload(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
+
+          {latest !== null && activeKey !== undefined && (
+            <button
+              type="button"
+              className="button sm text"
+              onClick={() => downloadJsonReport(activeKey, latest)}
+            >
+              {tr("导出 JSON", "Export JSON")}
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="button sm text"
+            onClick={() => setRefreshTick((n) => n + 1)}
+          >
+            <IconRefresh size={13} />
+          </button>
+        </div>
+      </header>
+
+      {errorText.length > 0 && (
+        <p className="note" role="alert">
+          {errorText}
+        </p>
+      )}
+
+      {!activeKey ? (
+        <EmptyState
+          icon={<IconGauge size={20} />}
+          title={tr("尚无已接入评分的 Session", "No Evaluation-Enabled Sessions")}
+          description={tr(
+            "当游戏适配器声明 evaluation 能力并创建 Session 后，即可在此查看该游戏的实时综合评分、历史演进曲线与瓶颈诊断。",
+            "Create a session backed by an adapter that provides a GameAdapterModule.evaluation spec to inspect live scores, trends, and diagnostics."
+          )}
+        />
+      ) : data?.supported === false ? (
+        <EmptyState
+          icon={<IconGauge size={20} />}
+          title={tr("当前适配器暂未接入评分器", "Evaluator Not Supported By Adapter")}
+          description={tr(
+            `Session "${activeKey}" 使用的适配器尚未实现 evaluation 契约。各游戏可通过 GameAdapterModule.evaluation 独立接入专属评分模型。`,
+            `The adapter backing session "${activeKey}" does not implement GameAdapterModule.evaluation yet.`
+          )}
+        />
+      ) : latest === null ? (
+        <EmptyState
+          icon={<IconGauge size={20} />}
+          title={tr("等待首次评分快照", "Awaiting First Evaluation")}
+          description={tr(
+            "运行中的 Session 会自动监听新存档并定时补充实时内存评分；你也可以直接点击右上角「立即评估」或拖入本地存档文件立刻分析。",
+            "Running sessions automatically track new saves and periodic live-memory snapshots. You can also click Evaluate Now or drop a local save file here."
+          )}
+          action={
+            <button
+              type="button"
+              className="button primary sm"
+              disabled={running}
+              onClick={() => void triggerEvaluate(mode)}
+            >
+              <IconRefresh size={14} />
+              <span>{tr("立即评估", "Evaluate Now")}</span>
+            </button>
+          }
+        />
+      ) : (
+        <>
+          <div className={styles.heroGrid}>
+            <section className={styles.scoreCard} aria-label={tr("综合得分", "Overall Score")}>
+              <div className={styles.scoreHeader}>
+                <span className={styles.scoreLabel}>{latest.overall.label}</span>
+                {latest.overall.grade !== undefined && (
+                  <span className={`${styles.gradeBadge} ${gradeClass(latest.overall.grade)}`}>
+                    {latest.overall.grade}
+                  </span>
+                )}
+              </div>
+
+              <div className={styles.scoreRow}>
+                <span className={styles.scoreValue}>{latest.overall.score.toFixed(1)}</span>
+                <span className={styles.scoreMax}>/ {latest.overall.maxScore}</span>
+                {latest.overall.tier !== undefined && (
+                  <Badge tone="info">{latest.overall.tier}</Badge>
+                )}
+              </div>
+
+              <div className={styles.scoreBarTrack}>
+                <div
+                  className={styles.scoreBarFill}
+                  style={{ width: `${overallPct.toFixed(1)}%` }}
+                />
+              </div>
+
+              <div className={styles.metaPills}>
+                <Badge tone={latest.sourceKind === "save_file" ? "info" : "neutral"}>
+                  {sourceLabel(latest.sourceKind)}
+                </Badge>
+                <Badge tone={latest.provenance === "omniscient_save" ? "warning" : "positive"}>
+                  {provenanceLabel(latest.provenance)}
+                </Badge>
+              </div>
+
+              {latest.overall.summary !== undefined && (
+                <p className={styles.summaryText}>{latest.overall.summary}</p>
+              )}
+
+              <div className={styles.metadataGrid}>
+                <span>
+                  {tr("游戏时间", "Game Time")}: <strong>{latest.gameTimeLabel}</strong>
+                </span>
+                <span>
+                  {tr("来源对象", "Source")}: <code>{latest.sourceRef}</code>
+                </span>
+                <span>
+                  {tr("评估时间", "Evaluated")}: {formatTime(latest.evaluatedAt)}
+                </span>
+                <span>
+                  {tr("评分器", "Evaluator")}: {latest.evaluatorName}
+                </span>
+                {latest.metadata !== undefined &&
+                  Object.entries(latest.metadata).map(([k, v]) =>
+                    v === null ? null : (
+                      <span key={k}>
+                        {k}: <strong>{String(v)}</strong>
+                      </span>
+                    )
+                  )}
+              </div>
+            </section>
+
+            <EvaluationTrendChart history={history} dimensions={latest.dimensions} />
+          </div>
+
+          <section className={styles.dimensionsGrid} aria-label={tr("分维度指标", "Score Dimensions")}>
+            {latest.dimensions.map((dimension) => (
+              <DimensionCard key={dimension.id} dimension={dimension} />
+            ))}
+          </section>
+
+          {latest.diagnostics.length > 0 && (
+            <section className="panel stack" aria-label={tr("瓶颈与诊断告警", "Diagnostics & Findings")}>
+              <h2 style={{ margin: 0, fontSize: "0.96rem" }}>
+                {tr(`诊断与瓶颈 (${latest.diagnostics.length})`, `Diagnostics & Findings (${latest.diagnostics.length})`)}
+              </h2>
+              <div className={styles.diagnosticsList}>
+                {latest.diagnostics.map((item: EvaluationDiagnosticView, idx) => (
+                  <div
+                    key={`${item.code}-${idx}`}
+                    className={styles.diagnosticItem}
+                    data-severity={item.severity}
+                  >
+                    <Badge
+                      tone={
+                        item.severity === "critical"
+                          ? "critical"
+                          : item.severity === "warn"
+                            ? "warning"
+                            : "info"
+                      }
+                    >
+                      {item.severity}
+                    </Badge>
+                    <div>
+                      <div className={styles.diagnosticTitle}>{item.title}</div>
+                      <div className={styles.diagnosticDetail}>{item.detail}</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+        </>
+      )}
+    </section>
+  );
+}

@@ -41,6 +41,7 @@ import type {
   SessionBlueprintDetailView,
   SessionBlueprintsListView,
   SessionDetailView,
+  SessionEvaluationView,
   SessionMigrationPlanView,
   SessionSpecView,
   SessionStateView,
@@ -93,6 +94,7 @@ import {
   parseRunDetail,
   parseSessionBackupList,
   parseSessionBlueprintDetail,
+  parseSessionEvaluation,
   parseSessionBlueprintsList,
   parseSessionDetail,
   parseSessionMigrationPlan,
@@ -449,6 +451,21 @@ export interface ApiClient {
   ): Promise<VoxelDatabaseSummaryView>;
   listSessionBlueprints(sessionKey: string, options?: RequestCallOptions): Promise<SessionBlueprintsListView>;
   getSessionBlueprint(sessionKey: string, blueprintId: string, options?: RequestCallOptions): Promise<SessionBlueprintDetailView>;
+  getSessionEvaluation(
+    sessionKey: string,
+    options?: RequestOptions
+  ): Promise<SessionEvaluationView>;
+  runSessionEvaluation(
+    sessionKey: string,
+    body?: {
+      readonly mode?: "auto" | "save_file" | "live_memory";
+      readonly upload?: {
+        readonly filename: string;
+        readonly contentBase64: string;
+      };
+    },
+    options?: WriteOptions
+  ): Promise<SessionEvaluationView>;
   getSessionVoxelRegion(
     sessionKey: string,
     query: VoxelRegionQueryView,
@@ -1224,6 +1241,25 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     getSessionBlueprint(sessionKey, blueprintId, options) {
       return request("GET", `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/blueprints/${encodeURIComponent(blueprintId)}`,
         parseSessionBlueprintDetail, readOptions(options));
+    },
+    getSessionEvaluation(sessionKey, options) {
+      return request<SessionEvaluationView>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/evaluation`,
+        parseSessionEvaluation,
+        readOptions(options)
+      );
+    },
+    runSessionEvaluation(sessionKey, body = {}, options) {
+      return request<SessionEvaluationView>(
+        "POST",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/evaluation/run`,
+        parseSessionEvaluation,
+        {
+          ...writeOptions(options),
+          body,
+        }
+      );
     },
     getSessionVoxelRegion(sessionKey, query, options) {
       return request<VoxelRegionDataView>(

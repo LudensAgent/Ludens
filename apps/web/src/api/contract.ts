@@ -29,6 +29,7 @@ export const STREAM_EVENT_TYPES = [
   "skill.lifecycle",
   "agent.thought",
   "session.supervision",
+  "evaluation.updated",
   "gap",
 ] as const satisfies readonly ControlEventTypeView[];
 

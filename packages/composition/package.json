@@ -27,6 +27,7 @@
     "./connection-schema": "./src/connection-schema.ts",
     "./continuation": "./src/continuation.ts",
     "./driver": "./src/driver.ts",
+    "./evaluation": "./src/evaluation.ts",
     "./events": "./src/events.ts",
     "./external-signals": "./src/external-signals.ts",
     "./goal-progress": "./src/goal-progress.ts",

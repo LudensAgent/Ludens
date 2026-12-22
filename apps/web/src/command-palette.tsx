@@ -17,6 +17,7 @@ import {
   IconCpu,
   IconCube,
   IconDashboard,
+  IconGauge,
   IconGlobe,
   IconMoon,
   IconPanelLeft,
@@ -158,6 +159,15 @@ function CommandPaletteDialog({
               keywords: "blueprints spatial studio schematic tools 空间 蓝图 施工 阶段 工具",
               icon: <IconBlueprint size={15} />,
               run: () => navigate("#/blueprints"),
+            },
+            {
+              id: "nav-evaluation",
+              group: groupPage,
+              title: tr("得分分析", "Score Analyzer"),
+              subtitle: tr("实时查看各游戏存档与内存综合评分、趋势曲线与瓶颈诊断", "Live game-agnostic benchmark scores, trend charts & diagnostics"),
+              keywords: "evaluation score benchmark analyzer tools 得分 评分 基准 趋势 工具",
+              icon: <IconGauge size={15} />,
+              run: () => navigate("#/evaluation"),
             },
           ]
         : []),

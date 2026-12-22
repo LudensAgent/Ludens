@@ -210,6 +210,10 @@ export interface ControlRoute {
    * one-time ticket is redeemed by the server before the handler runs.
    */
   readonly auth?: "bearer" | "stream-ticket";
+  /** Optional per-route body byte ceiling (overrides server default when set). */
+  readonly maxBodyBytes?: number;
+  /** Optional body redaction/summarizer before writing to the operator audit log. */
+  readonly auditParams?: (body: unknown) => unknown;
   readonly handler: RouteHandler;
 }
 

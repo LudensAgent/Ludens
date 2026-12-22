@@ -399,6 +399,8 @@ export interface CatalogEntry {
   readonly upgradeAvailable: boolean;
   /** True when the adapter module opts into Ludens's spatial blueprint subsystem. */
   readonly supportsBlueprints: boolean;
+  /** True when the adapter module opts into Ludens's developer evaluation subsystem. */
+  readonly supportsEvaluation?: boolean;
 }
 
 export interface PackageRegistrationDetail {

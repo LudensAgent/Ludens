@@ -149,6 +149,7 @@ export interface CatalogEntryView {
   readonly allowlist: PackageAllowlistEntryView | null;
   readonly upgradeAvailable: boolean;
   readonly supportsBlueprints?: boolean;
+  readonly supportsEvaluation?: boolean;
 }
 
 export interface PluginUpdateInfoView {
@@ -491,6 +492,8 @@ export interface SessionStateView {
   readonly lastError?: string;
   /** True when the Session's adapter opts into spatial blueprints. */
   readonly supportsBlueprints?: boolean;
+  /** True when the Session's adapter opts into developer evaluation. */
+  readonly supportsEvaluation?: boolean;
 }
 
 export interface SessionBriefView {
@@ -1426,7 +1429,22 @@ export type ControlEventTypeView =
   | "skill.lifecycle"
   | "agent.thought"
   | "session.supervision"
+  | "evaluation.updated"
   | "gap";
+
+export interface EvaluationUpdatedEventView {
+  readonly sessionKey: string;
+  readonly evaluatedAt: number;
+  readonly gameTimeLabel: string;
+  readonly sourceKind: "save_file" | "live_memory" | "hybrid";
+  readonly sourceRef: string;
+  readonly provenance: "omniscient_save" | "viewer_scoped";
+  readonly score: number;
+  readonly maxScore: number;
+  readonly grade?: string;
+  readonly tier?: string;
+  readonly label: string;
+}
 
 export interface SessionSupervisionEventView {
   readonly sessionKey: string;
@@ -1955,6 +1973,91 @@ export interface TokenUsageSessionBreakdownView extends TokenUsageTotalsView {
 export interface TokenUsageModelBreakdownView extends TokenUsageTotalsView {
   readonly providerId: string;
   readonly model: string;
+}
+
+export interface EvaluationEvaluatorMetaView {
+  readonly evaluatorId: string;
+  readonly displayName: string;
+  readonly supportedSources: readonly ("save_file" | "live_memory" | "hybrid")[];
+  readonly saveFileExtensions?: readonly string[];
+}
+
+export interface EvaluationMetricView {
+  readonly id: string;
+  readonly label: string;
+  readonly value: number | null;
+  readonly formattedValue: string;
+  readonly unit?: string;
+  readonly targetLabel?: string;
+  readonly percentile?: number | null;
+  readonly tier?: string;
+  readonly status?: "ok" | "warn" | "bottleneck" | "unavailable";
+}
+
+export interface EvaluationDimensionView {
+  readonly id: string;
+  readonly label: string;
+  readonly score: number | null;
+  readonly maxScore: number;
+  readonly weight?: number;
+  readonly grade?: string;
+  readonly tier?: string;
+  readonly status?: "ok" | "warn" | "bottleneck" | "unavailable";
+  readonly note?: string;
+  readonly metrics: readonly EvaluationMetricView[];
+}
+
+export interface EvaluationDiagnosticView {
+  readonly severity: "info" | "warn" | "critical";
+  readonly code: string;
+  readonly title: string;
+  readonly detail: string;
+}
+
+export interface EvaluationReportView {
+  readonly schemaVersion: 1;
+  readonly evaluatorId: string;
+  readonly evaluatorName: string;
+  readonly evaluatedAt: number;
+  readonly gameTimeLabel: string;
+  readonly gameTimeNumeric: number;
+  readonly sourceKind: "save_file" | "live_memory" | "hybrid";
+  readonly sourceRef: string;
+  readonly provenance: "omniscient_save" | "viewer_scoped";
+  readonly overall: {
+    readonly score: number;
+    readonly maxScore: number;
+    readonly grade?: string;
+    readonly tier?: string;
+    readonly label: string;
+    readonly summary?: string;
+  };
+  readonly dimensions: readonly EvaluationDimensionView[];
+  readonly diagnostics: readonly EvaluationDiagnosticView[];
+  readonly metadata?: Readonly<Record<string, string | number | boolean | null>>;
+}
+
+export interface EvaluationHistoryPointView {
+  readonly evaluatedAt: number;
+  readonly gameTimeLabel: string;
+  readonly gameTimeNumeric: number;
+  readonly sourceKind: "save_file" | "live_memory" | "hybrid";
+  readonly sourceRef: string;
+  readonly provenance: "omniscient_save" | "viewer_scoped";
+  readonly score: number;
+  readonly maxScore: number;
+  readonly grade?: string;
+  readonly tier?: string;
+  readonly dimensionScores: Readonly<Record<string, number | null>>;
+}
+
+export interface SessionEvaluationView {
+  readonly sessionKey: string;
+  readonly supported: boolean;
+  readonly evaluator?: EvaluationEvaluatorMetaView;
+  readonly latest: EvaluationReportView | null;
+  readonly history: readonly EvaluationHistoryPointView[];
+  readonly updatedAt: number | null;
 }
 
 export interface TokenUsageQueryResponse {

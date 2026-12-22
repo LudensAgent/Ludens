@@ -30,6 +30,7 @@ export type ControlEventType =
   | "skill.lifecycle"
   | "agent.thought"
   | "session.supervision"
+  | "evaluation.updated"
   | "gap";
 
 export interface ControlEvent {

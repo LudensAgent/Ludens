@@ -416,6 +416,12 @@ export interface SessionService {
   /** True when the live Session's adapter host exposes an in-place reconnect method. */
   canReconnect(sessionKey: string): boolean;
   /**
+   * Read-only access to the live Session's adapter host for developer-facing
+   * operator tools (such as live evaluation). Returns `undefined` when the
+   * Session is not currently loaded.
+   */
+  adapterHost?(sessionKey: string): GameAdapterHost | undefined;
+  /**
    * Attempts an in-place adapter reconnect on a live degraded/running Session,
    * preserving the core Session id and closing the recorded offline interval.
    */
@@ -5731,6 +5737,10 @@ export function createSessionService(
 
     canReconnect(sessionKey) {
       return typeof live.get(sessionKey)?.host.reconnect === "function";
+    },
+
+    adapterHost(sessionKey) {
+      return live.get(sessionKey)?.host;
     },
 
     async reconnect(sessionKey) {

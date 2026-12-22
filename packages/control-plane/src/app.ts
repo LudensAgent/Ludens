@@ -89,6 +89,10 @@ import {
   type ProviderStore,
 } from "@ludensagent/control-plane/providers";
 import { createSessionEventProjector } from "@ludensagent/control-plane/session-events";
+import {
+  createSessionEvaluationManager,
+  type SessionEvaluationManager,
+} from "@ludensagent/control-plane/session-evaluation";
 import { createSessionRoutes } from "@ludensagent/control-plane/session-routes";
 import type { PluginInstallerSeams } from "@ludensagent/control-plane/plugin-installer";
 import { createSetupRoutes } from "@ludensagent/control-plane/setup-routes";
@@ -129,6 +133,10 @@ export interface CreateControlPlaneAppOptions {
   readonly streamHeartbeatMs?: number;
   /** Run-status projection poll interval; defaults to 500 ms. */
   readonly runPollMs?: number;
+  /** Developer evaluation background poll interval; defaults to 30000 ms. */
+  readonly evaluationPollMs?: number;
+  /** Developer evaluation live-memory refresh interval; defaults to 60000 ms. */
+  readonly evaluationLiveIntervalMs?: number;
   /** Shared operator audit log; operation completions are appended here. */
   readonly audit?: AuditLog;
   /** Test seam for observing Session state transitions during recovery. */
@@ -166,6 +174,7 @@ export interface ControlPlaneApp {
   readonly streamTickets: StreamTicketStore;
   readonly externalSignalChannels: ExternalSignalChannelRegistry;
   readonly tokenUsage: TokenUsageStore;
+  readonly evaluation: SessionEvaluationManager;
   /** Restores Sessions whose last phase was running/paused/degraded. */
   recoverSessions(): Promise<
     readonly {
@@ -482,6 +491,26 @@ export async function createControlPlaneApp(
       projector.observe(sessionKey, port.observer, {
         coreSessionId: port.sessionId,
       });
+      evaluation.startWatching(sessionKey);
+    };
+    const evaluation = createSessionEvaluationManager({
+      dataDir: options.config.dataDir,
+      service: sessions,
+      stores,
+      catalog,
+      events,
+      clock,
+      ...(options.evaluationPollMs === undefined
+        ? {}
+        : { pollIntervalMs: options.evaluationPollMs }),
+      ...(options.evaluationLiveIntervalMs === undefined
+        ? {}
+        : { liveIntervalMs: options.evaluationLiveIntervalMs }),
+    });
+    const detachSession = (sessionKey: string): void => {
+      evaluation.stopWatching(sessionKey);
+      projector.detach(sessionKey);
+      sessionProviderIds.delete(sessionKey);
     };
     const runEvents = createRunEventProjector({
       hub: events,
@@ -517,10 +546,7 @@ export async function createControlPlaneApp(
       driver,
       serialize: serializeSession,
       onSessionLive: attachSession,
-      onSessionStopped: (sessionKey) => {
-        projector.detach(sessionKey);
-        sessionProviderIds.delete(sessionKey);
-      },
+      onSessionStopped: detachSession,
       onSessionState: (state, change) =>
         runEvents.observeState(state, change),
       clock,
@@ -651,7 +677,7 @@ export async function createControlPlaneApp(
           supervisor.disarm(sessionKey);
           await driver.stop(sessionKey).catch(() => undefined);
           const stopped = await sessions.stop(sessionKey);
-          projector.detach(sessionKey);
+          detachSession(sessionKey);
           runEvents.observeState(stopped, "stop");
         }),
       startSession: (sessionKey) =>
@@ -699,16 +725,14 @@ export async function createControlPlaneApp(
         supervisor,
         backups,
         steh,
+        evaluation,
         serialize: serializeSession,
         stores: { ...stores, profiles },
         catalog,
         dataDir: options.config.dataDir,
         clock,
         onSessionLive: attachSession,
-        onSessionStopped: (sessionKey) => {
-          projector.detach(sessionKey);
-          sessionProviderIds.delete(sessionKey);
-        },
+        onSessionStopped: detachSession,
         onSessionState: (state, change) =>
           runEvents.observeState(state, change),
       }),
@@ -770,6 +794,7 @@ export async function createControlPlaneApp(
       streamTickets,
       externalSignalChannels,
       tokenUsage,
+      evaluation,
       async recoverSessions() {
         const report: Array<{
           sessionKey: string;
@@ -854,6 +879,7 @@ export async function createControlPlaneApp(
           return;
         }
         closed = true;
+        evaluation.close();
         await supervisor.close().catch(() => undefined);
         runEvents.close();
         projector.close();

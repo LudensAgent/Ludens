@@ -17,5 +17,6 @@ export * from "@ludensagent/control-plane/profile-routes";
 export * from "@ludensagent/control-plane/provider-routes";
 export * from "@ludensagent/control-plane/providers";
 export * from "@ludensagent/control-plane/server";
+export * from "@ludensagent/control-plane/session-evaluation";
 export * from "@ludensagent/control-plane/session-events";
 export * from "@ludensagent/control-plane/session-routes";

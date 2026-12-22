@@ -45,6 +45,28 @@ import type {
   SkillAdapterPort,
 } from "@ludensagent/execution";
 import type { AdapterDefaultDriverConfig } from "@ludensagent/composition/profiles";
+import {
+  EVALUATION_CAPABILITY,
+  EVALUATION_MODES,
+  resolveAdapterEvaluationSupport,
+  validateAdapterEvaluationDeclaration,
+  validateAdapterEvaluationReport,
+  validateEvaluationSpecShape,
+  type AdapterEvaluationInput,
+  type AdapterEvaluationReport,
+  type AdapterEvaluationSaveProbe,
+  type AdapterEvaluationSpec,
+  type EvaluationDiagnostic,
+  type EvaluationDiagnosticSeverity,
+  type EvaluationDimension,
+  type EvaluationInvocationFact,
+  type EvaluationMetric,
+  type EvaluationMetricStatus,
+  type EvaluationMode,
+  type EvaluationOverallScore,
+  type EvaluationProvenance,
+  type EvaluationSourceKind,
+} from "@ludensagent/composition/evaluation";
 import type {
   RetrospectiveCheckpointContext,
   RetrospectiveCheckpointEvaluator,
@@ -56,12 +78,34 @@ import type {
 
 export type {
   AdapterDefaultDriverConfig,
+  AdapterEvaluationInput,
+  AdapterEvaluationReport,
+  AdapterEvaluationSaveProbe,
+  AdapterEvaluationSpec,
+  EvaluationDiagnostic,
+  EvaluationDiagnosticSeverity,
+  EvaluationDimension,
+  EvaluationInvocationFact,
+  EvaluationMetric,
+  EvaluationMetricStatus,
+  EvaluationMode,
+  EvaluationOverallScore,
+  EvaluationProvenance,
+  EvaluationSourceKind,
   RetrospectiveCheckpointContext,
   RetrospectiveCheckpointEvaluator,
   RetrospectiveItemDescriptor,
   RetrospectiveTriggerHandle,
   RetrospectiveTriggerProposal,
   SessionRetrospectiveConfig,
+};
+export {
+  EVALUATION_CAPABILITY,
+  EVALUATION_MODES,
+  resolveAdapterEvaluationSupport,
+  validateAdapterEvaluationDeclaration,
+  validateAdapterEvaluationReport,
+  validateEvaluationSpecShape,
 };
 
 /** JSON-Schema subset rendered by the console for operator connection input. */
@@ -400,6 +444,12 @@ export interface GameAdapterModule {
    * storage, or patrol overhead.
    */
   readonly blueprintDesign?: BlueprintDesignDomainSpec;
+  /**
+   * Optional developer-facing evaluation / scoring specification (e.g. save-file
+   * or live-memory benchmark evaluators). Strictly isolated from Agent prompts,
+   * memory, and decision loops.
+   */
+  readonly evaluation?: AdapterEvaluationSpec;
   /**
    * Optional factual event schemas and read-only equipment projection injected
    * into the isolated `reflex__design` IR compiler subagent.
@@ -892,6 +942,10 @@ export function createAdapterModuleValidator(): AdapterModuleValidator {
       const blueprintIssue = validateAdapterBlueprintDeclaration(module);
       if (blueprintIssue !== undefined) {
         return failure("invalid_input", blueprintIssue);
+      }
+      const evaluationIssue = validateAdapterEvaluationDeclaration(module);
+      if (evaluationIssue !== undefined) {
+        return failure("invalid_input", evaluationIssue);
       }
       if (!isRecord(module.connectionSchema)) {
         return failure(

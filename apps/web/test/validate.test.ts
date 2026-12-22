@@ -13,6 +13,7 @@ import {
   parseRun,
   parseRunDetail,
   parseSessionDetail,
+  parseSessionEvaluation,
   parseSessionState,
   parseSkillMetrics,
   parseTicket,
@@ -29,6 +30,7 @@ import {
   runDetailSample,
   runSample,
   sessionDetailSample,
+  sessionEvaluationSample,
   sessionStateSample,
   skillMetricsSample,
 } from "./api-samples";
@@ -643,5 +645,76 @@ describe("supportsBlueprints capability validation", () => {
     expect(() =>
       parseSessionState({ ...sessionStateSample, supportsBlueprints: 1 })
     ).toThrow(ResponseValidationError);
+  });
+});
+
+describe("developer evaluation response validation", () => {
+  it("parses valid SessionEvaluationView payloads and supportsEvaluation capability flags", () => {
+    const parsed = parseSessionEvaluation(sessionEvaluationSample);
+    expect(parsed.supported).toBe(true);
+    expect(parsed.latest?.overall.score).toBe(68.4);
+    expect(parsed.latest?.dimensions[1]?.score).toBeNull();
+    expect(parsed.latest?.dimensions[1]?.status).toBe("unavailable");
+    expect(parsed.history).toHaveLength(1);
+
+    expect(
+      parseSessionEvaluation({
+        sessionKey: "alpha",
+        supported: false,
+        latest: null,
+        history: [],
+        updatedAt: null,
+      }).supported
+    ).toBe(false);
+
+    expect(
+      parseSessionState({ ...sessionStateSample, supportsEvaluation: true }).supportsEvaluation
+    ).toBe(true);
+    expect(() =>
+      parseSessionState({ ...sessionStateSample, supportsEvaluation: "yes" })
+    ).toThrow(ResponseValidationError);
+  });
+
+  it.each([
+    {
+      name: "invalid schemaVersion",
+      input: {
+        ...sessionEvaluationSample,
+        latest: { ...sessionEvaluationSample.latest, schemaVersion: 2 },
+      },
+    },
+    {
+      name: "invalid provenance",
+      input: {
+        ...sessionEvaluationSample,
+        latest: { ...sessionEvaluationSample.latest, provenance: "guessed" },
+      },
+    },
+    {
+      name: "invalid sourceKind",
+      input: {
+        ...sessionEvaluationSample,
+        latest: { ...sessionEvaluationSample.latest, sourceKind: "manual" },
+      },
+    },
+    {
+      name: "invalid diagnostic severity",
+      input: {
+        ...sessionEvaluationSample,
+        latest: {
+          ...sessionEvaluationSample.latest,
+          diagnostics: [{ severity: "fatal", code: "x", title: "x", detail: "x" }],
+        },
+      },
+    },
+    {
+      name: "non-numeric history score",
+      input: {
+        ...sessionEvaluationSample,
+        history: [{ ...sessionEvaluationSample.history[0], score: "high" }],
+      },
+    },
+  ])("rejects $name", ({ input }) => {
+    expect(() => parseSessionEvaluation(input)).toThrow(ResponseValidationError);
   });
 });

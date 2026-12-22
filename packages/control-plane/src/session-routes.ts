@@ -12,7 +12,12 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { RegistryContext } from "@ludensagent/capabilities/registry";
-import { resolveAdapterBlueprintSupport } from "@ludensagent/composition/adapter-module";
+import {
+  EVALUATION_MODES,
+  resolveAdapterBlueprintSupport,
+  resolveAdapterEvaluationSupport,
+  type EvaluationMode,
+} from "@ludensagent/composition/adapter-module";
 import type { AdapterCatalog } from "@ludensagent/composition/packages";
 import type { ProfileStore, SessionSpec } from "@ludensagent/composition/profiles";
 import type { SessionUpdate } from "@ludensagent/composition/session-service";
@@ -57,6 +62,10 @@ import {
   createSessionStehStore,
   type SessionStehStore,
 } from "@ludensagent/control-plane/steh-telemetry";
+import {
+  MAX_EVALUATION_UPLOAD_BYTES,
+  type SessionEvaluationManager,
+} from "@ludensagent/control-plane/session-evaluation";
 
 export interface SessionRoutesOptions {
   readonly service: Omit<SessionService, "workspaces"> & { readonly workspaces?: SessionService["workspaces"] };
@@ -64,6 +73,7 @@ export interface SessionRoutesOptions {
   readonly supervisor?: SessionSupervisor;
   readonly backups?: SessionBackupManager;
   readonly steh?: SessionStehStore;
+  readonly evaluation?: SessionEvaluationManager;
   /** Shared per-Session lifecycle lock so routes and supervision never race. */
   readonly serialize?: <T>(
     sessionKey: string,
@@ -321,6 +331,7 @@ export function createSessionRoutes(
     return {
       ...base,
       supportsBlueprints: resolveAdapterBlueprintSupport(entry.module),
+      supportsEvaluation: resolveAdapterEvaluationSupport(entry.module),
     };
   };
 
@@ -658,6 +669,7 @@ export function createSessionRoutes(
           // must not stop the Driver or detach observers as a side effect.
           await service.deleteSession(sessionKey);
           stehStore?.clear(sessionKey);
+          await options.evaluation?.clear(sessionKey).catch(() => undefined);
           supervisor?.disarm(sessionKey);
           await driver.stop(sessionKey).catch(() => undefined);
           await Promise.resolve(
@@ -1829,6 +1841,125 @@ export function createSessionRoutes(
       method: "GET",
       path: `${API_PREFIX}/sessions/:sessionKey/blueprints/:blueprintId`,
       handler: readBlueprints,
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/evaluation`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        const state = await requireSession(sessionKey);
+        if (options.evaluation === undefined) {
+          const entry = resolveCatalogEntry(state.packageId, state.adapterVersion);
+          const supported =
+            entry?.module !== undefined &&
+            resolveAdapterEvaluationSupport(entry.module);
+          return {
+            status: 200,
+            body: {
+              sessionKey,
+              supported,
+              latest: null,
+              history: [],
+              updatedAt: null,
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: await options.evaluation.read(sessionKey),
+        };
+      },
+    },
+    {
+      method: "POST",
+      path: `${API_PREFIX}/sessions/:sessionKey/evaluation/run`,
+      maxBodyBytes: Math.ceil((MAX_EVALUATION_UPLOAD_BYTES * 4) / 3) + 65_536,
+      auditParams: (body) => {
+        if (typeof body !== "object" || body === null || Array.isArray(body)) {
+          return body;
+        }
+        const record = body as Record<string, unknown>;
+        const upload = record["upload"];
+        if (typeof upload !== "object" || upload === null || Array.isArray(upload)) {
+          return { mode: record["mode"] ?? "auto" };
+        }
+        const uploadRec = upload as Record<string, unknown>;
+        return {
+          mode: record["mode"] ?? "save_file",
+          uploadFilename:
+            typeof uploadRec["filename"] === "string" ? uploadRec["filename"] : null,
+          uploadBase64Length:
+            typeof uploadRec["contentBase64"] === "string"
+              ? uploadRec["contentBase64"].length
+              : 0,
+        };
+      },
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        await requireSession(sessionKey);
+        if (options.evaluation === undefined) {
+          throw new HttpError(
+            422,
+            "not_supported",
+            "evaluation manager is not enabled on this control plane"
+          );
+        }
+        const body =
+          context.body === undefined ? {} : objectBody(context.body);
+        const rawMode = body["mode"];
+        let mode: EvaluationMode | undefined;
+        if (rawMode !== undefined) {
+          if (
+            typeof rawMode !== "string" ||
+            !(EVALUATION_MODES as readonly string[]).includes(rawMode)
+          ) {
+            throw new HttpError(
+              400,
+              "invalid_input",
+              `mode must be one of ${EVALUATION_MODES.join(", ")}`
+            );
+          }
+          mode = rawMode as EvaluationMode;
+        }
+        let upload:
+          | { readonly filename: string; readonly bytes: Uint8Array }
+          | undefined;
+        if (body["upload"] !== undefined) {
+          const uploadObj = objectBody(body["upload"]);
+          const filename = requiredString(uploadObj["filename"], "upload.filename");
+          const contentBase64 = requiredString(
+            uploadObj["contentBase64"],
+            "upload.contentBase64"
+          );
+          const maxB64Len = Math.ceil((MAX_EVALUATION_UPLOAD_BYTES * 4) / 3) + 64;
+          if (contentBase64.length > maxB64Len) {
+            throw new HttpError(
+              413,
+              "payload_too_large",
+              `uploaded save exceeds ${String(MAX_EVALUATION_UPLOAD_BYTES)} bytes`
+            );
+          }
+          const compactBase64 = contentBase64.replace(/\s+/g, "");
+          if (
+            compactBase64.length === 0 ||
+            compactBase64.length % 4 !== 0 ||
+            !/^[A-Za-z0-9+/]+={0,2}$/.test(compactBase64)
+          ) {
+            throw new HttpError(
+              400,
+              "invalid_input",
+              "upload.contentBase64 must be valid base64"
+            );
+          }
+          const decoded = Buffer.from(compactBase64, "base64");
+          upload = { filename, bytes: new Uint8Array(decoded) };
+        }
+        const view = await options.evaluation.evaluateNow(sessionKey, {
+          ...(mode === undefined ? {} : { mode }),
+          ...(upload === undefined ? {} : { upload }),
+        });
+        return { status: 200, body: view };
+      },
     },
     {
       method: "GET",

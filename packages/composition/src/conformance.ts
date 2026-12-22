@@ -18,8 +18,10 @@ import { performance } from "node:perf_hooks";
 
 import {
   BLUEPRINT_CAPABILITY,
+  EVALUATION_CAPABILITY,
   createAdapterModuleValidator,
   validateAdapterBlueprintDeclaration,
+  validateAdapterEvaluationDeclaration,
 } from "@ludensagent/composition/adapter-module";
 import type {
   AdapterHostInput,
@@ -1067,6 +1069,12 @@ function checkCapabilities(
     const blueprintIssue = validateAdapterBlueprintDeclaration(module);
     if (blueprintIssue !== undefined) {
       messages.push(blueprintIssue);
+    }
+  }
+  if (!(supported.has(EVALUATION_CAPABILITY) && unsupported.has(EVALUATION_CAPABILITY))) {
+    const evaluationIssue = validateAdapterEvaluationDeclaration(module);
+    if (evaluationIssue !== undefined) {
+      messages.push(evaluationIssue);
     }
   }
   // `GameAdapterHost` has no clock surface. A module that claims clock support

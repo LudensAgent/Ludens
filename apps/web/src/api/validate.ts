@@ -23,6 +23,12 @@ import type {
   ConnectionSchemaResponse,
   CreateSessionBackupResultView,
   DriverStatusView,
+  EvaluationDiagnosticView,
+  EvaluationDimensionView,
+  EvaluationEvaluatorMetaView,
+  EvaluationHistoryPointView,
+  EvaluationMetricView,
+  EvaluationReportView,
   ExecuteSessionMigrationResultView,
   ExecutionView,
   HealthResponse,
@@ -54,6 +60,7 @@ import type {
   SessionBlueprintDetailView,
   SessionBlueprintsListView,
   SessionDetailView,
+  SessionEvaluationView,
   SessionMigrationPlanView,
   SessionRetrospectiveConfigView,
   SessionSpecView,
@@ -384,6 +391,14 @@ export function parseCatalogEntry(
           supportsBlueprints: boolean(
             entry["supportsBlueprints"],
             `${path}.supportsBlueprints`
+          ),
+        }),
+    ...(entry["supportsEvaluation"] === undefined
+      ? {}
+      : {
+          supportsEvaluation: boolean(
+            entry["supportsEvaluation"],
+            `${path}.supportsEvaluation`
           ),
         }),
   };
@@ -1021,6 +1036,14 @@ export function parseSessionState(
           supportsBlueprints: boolean(
             entry["supportsBlueprints"],
             `${path}.supportsBlueprints`
+          ),
+        }),
+    ...(entry["supportsEvaluation"] === undefined
+      ? {}
+      : {
+          supportsEvaluation: boolean(
+            entry["supportsEvaluation"],
+            `${path}.supportsEvaluation`
           ),
         }),
   };
@@ -4468,5 +4491,196 @@ export function parseDefaultVersionResult(value: unknown): {
   return {
     packageId: text(entry["packageId"], "defaultVersion.packageId"),
     defaultVersion: text(entry["defaultVersion"], "defaultVersion.defaultVersion"),
+  };
+}
+
+const EVAL_SOURCES = ["save_file", "live_memory", "hybrid"] as const;
+const EVAL_PROVENANCES = ["omniscient_save", "viewer_scoped"] as const;
+const EVAL_STATUSES = ["ok", "warn", "bottleneck", "unavailable"] as const;
+const EVAL_SEVERITIES = ["info", "warn", "critical"] as const;
+
+function parseEvaluationMetric(value: unknown, path: string): EvaluationMetricView {
+  const entry = object(value, path);
+  const rawVal = entry["value"];
+  return {
+    id: text(entry["id"], `${path}.id`),
+    label: text(entry["label"], `${path}.label`),
+    value: rawVal === null ? null : number(rawVal, `${path}.value`),
+    formattedValue: text(entry["formattedValue"], `${path}.formattedValue`),
+    ...(entry["unit"] === undefined ? {} : { unit: text(entry["unit"], `${path}.unit`) }),
+    ...(entry["targetLabel"] === undefined
+      ? {}
+      : { targetLabel: text(entry["targetLabel"], `${path}.targetLabel`) }),
+    ...(entry["percentile"] === undefined
+      ? {}
+      : {
+          percentile:
+            entry["percentile"] === null
+              ? null
+              : number(entry["percentile"], `${path}.percentile`),
+        }),
+    ...(entry["tier"] === undefined ? {} : { tier: text(entry["tier"], `${path}.tier`) }),
+    ...(entry["status"] === undefined
+      ? {}
+      : { status: oneOf(entry["status"], `${path}.status`, EVAL_STATUSES) }),
+  };
+}
+
+function parseEvaluationDimension(value: unknown, path: string): EvaluationDimensionView {
+  const entry = object(value, path);
+  return {
+    id: text(entry["id"], `${path}.id`),
+    label: text(entry["label"], `${path}.label`),
+    score: entry["score"] === null ? null : number(entry["score"], `${path}.score`),
+    maxScore: number(entry["maxScore"], `${path}.maxScore`),
+    ...(entry["weight"] === undefined
+      ? {}
+      : { weight: number(entry["weight"], `${path}.weight`) }),
+    ...(entry["grade"] === undefined ? {} : { grade: text(entry["grade"], `${path}.grade`) }),
+    ...(entry["tier"] === undefined ? {} : { tier: text(entry["tier"], `${path}.tier`) }),
+    ...(entry["status"] === undefined
+      ? {}
+      : { status: oneOf(entry["status"], `${path}.status`, EVAL_STATUSES) }),
+    ...(entry["note"] === undefined ? {} : { note: text(entry["note"], `${path}.note`) }),
+    metrics: parseArray(entry["metrics"], `${path}.metrics`, parseEvaluationMetric),
+  };
+}
+
+function parseEvaluationDiagnostic(
+  value: unknown,
+  path: string
+): EvaluationDiagnosticView {
+  const entry = object(value, path);
+  return {
+    severity: oneOf(entry["severity"], `${path}.severity`, EVAL_SEVERITIES),
+    code: text(entry["code"], `${path}.code`),
+    title: text(entry["title"], `${path}.title`),
+    detail: text(entry["detail"], `${path}.detail`),
+  };
+}
+
+function parseEvaluationReport(value: unknown, path: string): EvaluationReportView {
+  const entry = object(value, path);
+  if (entry["schemaVersion"] !== 1) {
+    fail(`${path}.schemaVersion`, "1");
+  }
+  const overall = object(entry["overall"], `${path}.overall`);
+  let metadata: Record<string, string | number | boolean | null> | undefined;
+  if (entry["metadata"] !== undefined) {
+    const rawMeta = object(entry["metadata"], `${path}.metadata`);
+    metadata = {};
+    for (const [k, v] of Object.entries(rawMeta)) {
+      if (
+        v === null ||
+        typeof v === "string" ||
+        typeof v === "number" ||
+        typeof v === "boolean"
+      ) {
+        metadata[k] = v;
+      }
+    }
+  }
+  return {
+    schemaVersion: 1,
+    evaluatorId: text(entry["evaluatorId"], `${path}.evaluatorId`),
+    evaluatorName: text(entry["evaluatorName"], `${path}.evaluatorName`),
+    evaluatedAt: number(entry["evaluatedAt"], `${path}.evaluatedAt`),
+    gameTimeLabel: text(entry["gameTimeLabel"], `${path}.gameTimeLabel`),
+    gameTimeNumeric: number(entry["gameTimeNumeric"], `${path}.gameTimeNumeric`),
+    sourceKind: oneOf(entry["sourceKind"], `${path}.sourceKind`, EVAL_SOURCES),
+    sourceRef: text(entry["sourceRef"], `${path}.sourceRef`),
+    provenance: oneOf(entry["provenance"], `${path}.provenance`, EVAL_PROVENANCES),
+    overall: {
+      score: number(overall["score"], `${path}.overall.score`),
+      maxScore: number(overall["maxScore"], `${path}.overall.maxScore`),
+      ...(overall["grade"] === undefined
+        ? {}
+        : { grade: text(overall["grade"], `${path}.overall.grade`) }),
+      ...(overall["tier"] === undefined
+        ? {}
+        : { tier: text(overall["tier"], `${path}.overall.tier`) }),
+      label: text(overall["label"], `${path}.overall.label`),
+      ...(overall["summary"] === undefined
+        ? {}
+        : { summary: text(overall["summary"], `${path}.overall.summary`) }),
+    },
+    dimensions: parseArray(entry["dimensions"], `${path}.dimensions`, parseEvaluationDimension),
+    diagnostics: parseArray(
+      entry["diagnostics"],
+      `${path}.diagnostics`,
+      parseEvaluationDiagnostic
+    ),
+    ...(metadata === undefined ? {} : { metadata }),
+  };
+}
+
+function parseEvaluationHistoryPoint(
+  value: unknown,
+  path: string
+): EvaluationHistoryPointView {
+  const entry = object(value, path);
+  const rawDims = object(entry["dimensionScores"] ?? {}, `${path}.dimensionScores`);
+  const dimensionScores: Record<string, number | null> = {};
+  for (const [k, v] of Object.entries(rawDims)) {
+    dimensionScores[k] = v === null ? null : number(v, `${path}.dimensionScores.${k}`);
+  }
+  return {
+    evaluatedAt: number(entry["evaluatedAt"], `${path}.evaluatedAt`),
+    gameTimeLabel: text(entry["gameTimeLabel"], `${path}.gameTimeLabel`),
+    gameTimeNumeric: number(entry["gameTimeNumeric"], `${path}.gameTimeNumeric`),
+    sourceKind: oneOf(entry["sourceKind"], `${path}.sourceKind`, EVAL_SOURCES),
+    sourceRef: text(entry["sourceRef"], `${path}.sourceRef`),
+    provenance: oneOf(entry["provenance"], `${path}.provenance`, EVAL_PROVENANCES),
+    score: number(entry["score"], `${path}.score`),
+    maxScore: number(entry["maxScore"], `${path}.maxScore`),
+    ...(entry["grade"] === undefined ? {} : { grade: text(entry["grade"], `${path}.grade`) }),
+    ...(entry["tier"] === undefined ? {} : { tier: text(entry["tier"], `${path}.tier`) }),
+    dimensionScores,
+  };
+}
+
+function parseEvaluatorMeta(value: unknown, path: string): EvaluationEvaluatorMetaView {
+  const entry = object(value, path);
+  return {
+    evaluatorId: text(entry["evaluatorId"], `${path}.evaluatorId`),
+    displayName: text(entry["displayName"], `${path}.displayName`),
+    supportedSources: parseArray(
+      entry["supportedSources"],
+      `${path}.supportedSources`,
+      (item, itemPath) => oneOf(item, itemPath, EVAL_SOURCES)
+    ),
+    ...(entry["saveFileExtensions"] === undefined
+      ? {}
+      : {
+          saveFileExtensions: parseArray(
+            entry["saveFileExtensions"],
+            `${path}.saveFileExtensions`,
+            text
+          ),
+        }),
+  };
+}
+
+export function parseSessionEvaluation(value: unknown): SessionEvaluationView {
+  const entry = object(value, "sessionEvaluation");
+  return {
+    sessionKey: text(entry["sessionKey"], "sessionEvaluation.sessionKey"),
+    supported: boolean(entry["supported"], "sessionEvaluation.supported"),
+    ...(entry["evaluator"] === undefined
+      ? {}
+      : { evaluator: parseEvaluatorMeta(entry["evaluator"], "sessionEvaluation.evaluator") }),
+    latest:
+      entry["latest"] === null
+        ? null
+        : parseEvaluationReport(entry["latest"], "sessionEvaluation.latest"),
+    history: parseArray(
+      entry["history"],
+      "sessionEvaluation.history",
+      parseEvaluationHistoryPoint
+    ),
+    updatedAt:
+      entry["updatedAt"] === null
+        ? null
+        : number(entry["updatedAt"], "sessionEvaluation.updatedAt"),
   };
 }

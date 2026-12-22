@@ -11,6 +11,7 @@
 import type { ContractDefinition } from "@ludensagent/capabilities/validation/contracts";
 import {
   resolveAdapterBlueprintSupport,
+  resolveAdapterEvaluationSupport,
   type GameAdapterModule,
 } from "@ludensagent/composition/adapter-module";
 import {
@@ -166,6 +167,7 @@ export function toCatalogEntry(
         record.moduleDigest !== entry.moduleDigest ||
         record.manifestDigest !== entry.manifestDigest),
     supportsBlueprints: resolveAdapterBlueprintSupport(entry.module),
+    supportsEvaluation: resolveAdapterEvaluationSupport(entry.module),
   };
 }
 

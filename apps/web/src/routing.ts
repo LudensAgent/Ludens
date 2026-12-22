@@ -23,6 +23,7 @@ export type View =
   | { readonly page: "settings" }
   | { readonly page: "voxel-atlas"; readonly sessionKey?: string }
   | { readonly page: "blueprints"; readonly sessionKey?: string; readonly blueprintId?: string }
+  | { readonly page: "evaluation"; readonly sessionKey?: string }
   | { readonly page: "login"; readonly returnTo?: string }
   | { readonly page: "missing" };
 
@@ -97,7 +98,8 @@ export function resolveView(hash: string): View {
     case "settings":
       return id === undefined ? { page } : { page: "missing" };
     case "voxel-atlas":
-    case "blueprints": {
+    case "blueprints":
+    case "evaluation": {
       if (id !== undefined) {
         return { page: "missing" };
       }

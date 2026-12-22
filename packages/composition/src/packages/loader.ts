@@ -20,6 +20,7 @@ import {
 import type { KnowledgeDomainDescriptor } from "@ludensagent/cognitive-resources/knowledge";
 import {
   validateBlueprintDesignSpecShape,
+  validateEvaluationSpecShape,
   type GameAdapterModule,
 } from "@ludensagent/composition/adapter-module";
 import {
@@ -200,6 +201,14 @@ function assertModuleShape(module: GameAdapterModule): void {
       "identity_mismatch",
       "module.blueprintDesign",
       blueprintIssue
+    );
+  }
+  const evaluationIssue = validateEvaluationSpecShape(module.evaluation);
+  if (evaluationIssue !== undefined) {
+    throw new PackageValidationError(
+      "identity_mismatch",
+      "module.evaluation",
+      evaluationIssue
     );
   }
 }
