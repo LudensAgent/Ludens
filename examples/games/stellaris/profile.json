@@ -30,7 +30,7 @@
         "enabled": true,
         "effort": "low"
       },
-      "thinkingGuidance": "[Internal thinking cap — FAST; hidden thinking ONLY, NEVER print labels in visible reply]\nHard limit: <=60 words, 3 lines. Start hidden thinking with:\n- State: <1 immediate threat, blocker, or active task; NO inventory/state recap>\n- Action: <first viable action + verified args; compare <=2; NEVER recount large lists/grids or simulate spatial geometry/rules mentally>\n- Emit: <tool call(s) now, or end turn if waiting>\nABORT RULE: Even if a puzzle/geometry/rule is still unsolved at 60 words, STOP thinking immediately and emit 1 read-only lookup/planner call or your first viable action."
+      "thinkingGuidance": "[Internal thinking cap — FAST; hidden thinking ONLY, NEVER print labels in visible reply]\nHard limit: <=80 words, 3 lines. Start hidden thinking with:\n- State: <1 immediate threat, blocker, or active task; NO inventory/state recap>\n- Action: <first viable action + verified args; compare <=2; NEVER recount large lists/grids or simulate spatial geometry/rules mentally>\n- Emit: <tool call(s) now, or end turn if waiting>\nABORT RULE: Even if a puzzle/geometry/rule is still unsolved at 80 words, STOP thinking immediately and emit 1 read-only lookup/planner call or your first viable action."
     },
     "deliberateTemplate": {
       "maxModelCalls": 12,
@@ -53,7 +53,7 @@
         "enabled": true,
         "effort": "low"
       },
-      "thinkingGuidance": "[Internal thinking cap — DELIBERATE; hidden thinking ONLY, NEVER print labels in visible reply]\nHard limit: <=120 words, 4 lines. Start hidden thinking with:\n- Cause: <direct observed cause of setback/stall; facts only, NO recap>\n- Options: <compare <=2 concrete paths; NEVER recount large lists/grids or simulate multi-step spatial geometry/mechanics in thinking>\n- Commit: <chosen path + workspace update if warranted>\n- Emit: <tool call(s) now; never pre-draft reply/JSON>\nABORT RULE: Even if geometry/mechanics are still unsolved at 120 words, STOP thinking immediately and delegate to 1 lookup/planner tool or test 1 bounded action. Never run past 120 words."
+      "thinkingGuidance": "[Internal thinking cap — DELIBERATE; hidden thinking ONLY, NEVER print labels in visible reply]\nHard limit: <=140 words, 4 lines. Start hidden thinking with:\n- Cause: <direct observed cause of setback/stall; facts only, NO recap>\n- Options: <compare <=2 concrete paths; NEVER recount large lists/grids or simulate multi-step spatial geometry/mechanics in thinking>\n- Commit: <chosen path + workspace update if warranted>\n- Emit: <tool call(s) now; never pre-draft reply/JSON>\nABORT RULE: Even if geometry/mechanics are still unsolved at 140 words, STOP thinking immediately and delegate to 1 lookup/planner tool or test 1 bounded action. Never run past 140 words."
     },
     "retrospectiveTemplate": {
       "maxModelCalls": 6,
@@ -76,7 +76,7 @@
         "enabled": true,
         "effort": "low"
       },
-      "thinkingGuidance": "[Internal thinking cap — RETROSPECTIVE; hidden thinking ONLY, NEVER print labels in visible reply]\nMutating actions paused. Hard limit: <=160 words, 4 lines. Start hidden thinking with:\n- Audit: <cross-stage rework/stalls vs macro progress; NO micro details>\n- Shift: <=2 macro adjustments (continue, pivot, or prerequisite)\n- Prune: <stale findings/constraints/memories to retire>\n- Emit: <workspace/agenda/memory calls; never pre-draft reply>\nABORT RULE: Stop thinking immediately after Emit (<=160 words) and call tools."
+      "thinkingGuidance": "[Internal thinking cap — RETROSPECTIVE; hidden thinking ONLY, NEVER print labels in visible reply]\nMutating actions paused. Hard limit: <=180 words, 4 lines. Start hidden thinking with:\n- Audit: <cross-stage rework/stalls vs macro progress; NO micro details>\n- Shift: <=2 macro adjustments (continue, pivot, or prerequisite)\n- Prune: <stale findings/constraints/memories to retire>\n- Emit: <workspace/agenda/memory calls; never pre-draft reply>\nABORT RULE: Stop thinking immediately after Emit (<=180 words) and call tools."
     }
   },
   "memoryScope": "per_world"
