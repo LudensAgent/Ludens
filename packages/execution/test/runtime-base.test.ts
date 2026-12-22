@@ -781,7 +781,7 @@ test("terminal summaries include compact verified outcome details and bound larg
     assert.match(movedStatus?.summary ?? "", /Moved 4\.06 blocks southwest/);
     assert.match(movedStatus?.summary ?? "", /output=\{"movedBlocks":4\.06/);
 
-    // 1b. Medium structured output (between 220 and 560 chars) fits inline without omitting fields.
+    // 1b. Medium structured output (> 560 chars, <= 1600 chars) fits inline without omitting fields.
     const mediumAdapter = createFakeAdapter({
       result: {
         operationId: "op",
@@ -792,7 +792,7 @@ test("terminal summaries include compact verified outcome details and bound larg
           inputSlot: "raw_iron x12",
           fuelSlot: "coal x6",
           outputSlot: "iron_ingot x4",
-          detail: "m".repeat(260),
+          detail: `${"m".repeat(1_100)} OUTPUT_1200_TAIL`,
         },
         observedAt: 1_000,
         evidence: [],
@@ -806,9 +806,10 @@ test("terminal summaries include compact verified outcome details and bound larg
     });
     const mediumStatus = await waitForStatus(runtime, medium.executionId, "completed");
     assert.match(mediumStatus?.summary ?? "", /"outputSlot":"iron_ingot x4"/);
+    assert.match(mediumStatus?.summary ?? "", /OUTPUT_1200_TAIL/);
     assert.doesNotMatch(mediumStatus?.summary ?? "", /omitted/);
 
-    // 2. Oversized plain-object output (> 560 chars) selects bounded fields instead of dropping everything.
+    // 2. Oversized plain-object output (> 1600 chars) selects bounded fields instead of dropping everything.
     const largeAdapter = createFakeAdapter({
       result: {
         operationId: "op",
@@ -817,7 +818,7 @@ test("terminal summaries include compact verified outcome details and bound larg
         output: {
           movedBlocks: 1.5,
           stopReason: "arrived",
-          hugeBlob: "x".repeat(600),
+          hugeBlob: "x".repeat(1_700),
         },
         observedAt: 1_000,
         evidence: [],
@@ -851,7 +852,7 @@ test("terminal summaries include compact verified outcome details and bound larg
           effectsKnown: true,
           produced: "item_a",
           count: 4,
-          hugeDetail: "z".repeat(600),
+          hugeDetail: "z".repeat(1_700),
         },
         observedAt: 1_000,
         evidence: [],
@@ -899,14 +900,26 @@ test("terminal summaries include compact verified outcome details and bound larg
       {
         label: "oversized array truncated cleanly",
         executionId: "exec-outcome-big-array",
-        output: Array.from({ length: 80 }, (_, idx) => `item_${idx}`),
+        output: Array.from({ length: 200 }, (_, idx) => `item_${idx}`),
         expectMatch: /output=\["item_0".*\.{3}/,
       },
       {
         label: "oversized single domain field falls back to bounded text",
         executionId: "exec-outcome-single-blob",
-        output: { hugeBlob: "y".repeat(700) },
+        output: { hugeBlob: "y".repeat(1_700) },
         expectMatch: /output=\{"hugeBlob":"y+\.{3}/,
+      },
+      {
+        label: "overflowing plain object with >24 small fields caps kept fields at 24",
+        executionId: "exec-outcome-max-fields",
+        output: {
+          ...Object.fromEntries(
+            Array.from({ length: 26 }, (_, idx) => [`f${idx}`, idx]),
+          ),
+          hugeTail: "w".repeat(1_700),
+        },
+        expectMatch: /"f23":23\} \(\+3 fields omitted\)/,
+        expectAbsent: /"f24":24/,
       },
       {
         label: "non-serializable value omitted cleanly",
@@ -920,7 +933,7 @@ test("terminal summaries include compact verified outcome details and bound larg
         output: {
           summary: "Case duplicate output.summary is omitted in favor of distinct domain fields",
           counts: { total: 9, observed: 6, occluded: 3 },
-          cells: Array.from({ length: 30 }, (_, idx) => ({ id: idx, status: "occluded" })),
+          cells: Array.from({ length: 60 }, (_, idx) => ({ id: idx, status: "occluded" })),
         },
         expectMatch: /output=\{"counts":\{"total":9,"observed":6,"occluded":3\}\} \(\+1 field omitted\)/,
         expectAbsent: /output=\{.*"summary":/,
@@ -974,7 +987,7 @@ test("terminal summaries include compact verified outcome details and bound larg
       }
     }
 
-    // 2d. Rich single-step observation summaries (>300 chars, <=1800 chars) are
+    // 2d. Rich single-step observation summaries (>300 chars, <=3200 chars) are
     // preserved without mid-field truncation, while unbounded summaries stay capped.
     const richSummaryCases: ReadonlyArray<{
       readonly label: string;
@@ -991,16 +1004,16 @@ test("terminal summaries include compact verified outcome details and bound larg
         expectTruncated: false,
       },
       {
-        label: "1520-char coverage summary with trailing 2D map and gaps stays intact",
+        label: "2400-char coverage summary with trailing 2D map and gaps stays intact",
         executionId: "exec-outcome-coverage-summary",
-        summary: `spatial.query (coverage the_nether): ${"gap ".repeat(365)}\n2D map (cell=64m):\n.:o#@#:  Z=0`,
+        summary: `spatial.query (coverage the_nether): ${"gap ".repeat(580)}\n2D map (cell=64m):\n.:o#@#:  Z=0`,
         expectContains: ".:o#@#:  Z=0",
         expectTruncated: false,
       },
       {
-        label: "2000-char oversized summary still truncates cleanly within bound",
+        label: "3400-char oversized summary still truncates cleanly within 3200-char bound",
         executionId: "exec-outcome-oversized-summary",
-        summary: `scan_report ${"v".repeat(2000)} TAIL_MARKER`,
+        summary: `scan_report ${"v".repeat(3_400)} TAIL_MARKER`,
         expectContains: "...",
         expectTruncated: true,
       },
@@ -1037,7 +1050,7 @@ test("terminal summaries include compact verified outcome details and bound larg
       );
       if (testCase.expectTruncated) {
         assert.ok(!text.includes("TAIL_MARKER"), `${testCase.label}: tail must be clipped`);
-        assert.ok(text.length < 1_900, `${testCase.label}: summary must stay bounded`);
+        assert.ok(text.length < 3_300, `${testCase.label}: summary must stay bounded`);
       } else {
         assert.ok(!text.includes("..."), `${testCase.label}: rich summary should not truncate`);
       }
@@ -1064,28 +1077,68 @@ test("terminal summaries include compact verified outcome details and bound larg
     assert.match(cancelledStatus?.summary ?? "", /Stopped mid-step after 0\.5 blocks/);
     assert.match(cancelledStatus?.summary ?? "", /"movedBlocks":0\.5/);
 
-    // 4. Failed execution preserves error code/message, distinct call summary, and compact output.
-    const failedAdapter = createFakeAdapter({
-      result: {
-        operationId: "op",
-        status: "failed",
-        summary: "Blocked after partial move",
-        output: { movedBlocks: 0.42, stopReason: "blocked" },
-        observedAt: 1_000,
-        evidence: [],
-        consumedEffects: [],
-        effectsKnown: true,
-        error: { code: "blocked", message: "solid wall ahead" },
+    // 4. Failed execution preserves error code/message (up to 1200 chars), distinct call summary, and compact output.
+    const failedDetailCases: ReadonlyArray<{
+      readonly label: string;
+      readonly executionId: string;
+      readonly errorMessage: string;
+      readonly callSummary: string;
+      readonly assertText: (text: string) => void;
+    }> = [
+      {
+        label: "short failure preserves error message, distinct call summary, and output",
+        executionId: "exec-outcome-failed",
+        errorMessage: "solid wall ahead",
+        callSummary: "Blocked after partial move",
+        assertText: (text) => {
+          assert.match(text, /blocked: solid wall ahead/);
+          assert.match(text, /Blocked after partial move/);
+          assert.match(text, /"movedBlocks":0\.42/);
+        },
       },
-    });
-    const failed = await startExecution(runtime, store, {
-      adapter: failedAdapter.port,
-      executionId: "exec-outcome-failed",
-    });
-    const failedStatus = await waitForStatus(runtime, failed.executionId, "failed");
-    assert.match(failedStatus?.summary ?? "", /blocked: solid wall ahead/);
-    assert.match(failedStatus?.summary ?? "", /Blocked after partial move/);
-    assert.match(failedStatus?.summary ?? "", /"movedBlocks":0\.42/);
+      {
+        label: "800-char failure detail stays intact without 300-char truncation",
+        executionId: "exec-outcome-failed-800",
+        errorMessage: `path_blocked ${"r".repeat(770)} FAILURE_TAIL_800`,
+        callSummary: "blocked_step",
+        assertText: (text) => {
+          assert.ok(text.includes("FAILURE_TAIL_800"), text);
+          assert.ok(!text.includes("..."), text);
+        },
+      },
+      {
+        label: "1400-char failure detail truncates cleanly at 1200 chars",
+        executionId: "exec-outcome-failed-1400",
+        errorMessage: `path_blocked ${"q".repeat(1_380)} FAILURE_TAIL_1400`,
+        callSummary: "blocked_step",
+        assertText: (text) => {
+          assert.ok(text.includes(`path_blocked ${"q".repeat(1_184)}...`), text);
+          assert.ok(!text.includes("FAILURE_TAIL_1400"), text);
+          assert.ok(!text.includes("q".repeat(1_185)), text);
+        },
+      },
+    ];
+    for (const testCase of failedDetailCases) {
+      const failedAdapter = createFakeAdapter({
+        result: {
+          operationId: "op",
+          status: "failed",
+          summary: testCase.callSummary,
+          output: { movedBlocks: 0.42, stopReason: "blocked" },
+          observedAt: 1_000,
+          evidence: [],
+          consumedEffects: [],
+          effectsKnown: true,
+          error: { code: "blocked", message: testCase.errorMessage },
+        },
+      });
+      const failed = await startExecution(runtime, store, {
+        adapter: failedAdapter.port,
+        executionId: testCase.executionId,
+      });
+      const failedStatus = await waitForStatus(runtime, failed.executionId, "failed");
+      testCase.assertText(failedStatus?.summary ?? "");
+    }
   } finally {
     await runtime.shutdown();
   }

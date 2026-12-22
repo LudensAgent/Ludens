@@ -442,13 +442,14 @@ function outcomeStatus(result: {
   return { status, unknownOutcome };
 }
 
-const MAX_FAILURE_DETAIL_CHARS = 300;
-const MAX_OUTCOME_DETAIL_CHARS = 1_800;
-const MAX_MULTI_STEP_DETAIL_CHARS = 1_800;
-const MAX_OUTCOME_OUTPUT_CHARS = 560;
-const MAX_OUTCOME_OUTPUT_FIELDS = 10;
-const MAX_PRIOR_STEP_SUMMARY_CHARS = 200;
-const MAX_FINAL_STEP_SUMMARY_CHARS = 1_550;
+const MAX_FAILURE_DETAIL_CHARS = 1_200;
+const MAX_OUTCOME_DETAIL_CHARS = 3_200;
+const MAX_MULTI_STEP_DETAIL_CHARS = 4_000;
+const MAX_OUTCOME_OUTPUT_CHARS = 1_600;
+const MAX_OUTCOME_OUTPUT_FIELDS = 24;
+const MAX_PRIOR_STEP_SUMMARY_CHARS = 800;
+const MAX_FINAL_STEP_SUMMARY_CHARS = 2_400;
+const MAX_MULTI_STEP_SHOWN_CALLS = 12;
 
 function boundedText(message: string, maxChars: number): string {
   const detail = message.trim();
@@ -582,29 +583,78 @@ function isOptimisticSequenceMaterial(material: ExecutionMaterial): boolean {
 
 function formatMultiStepSummaries(
   calls: readonly ExecutionCallReport[],
+  maxTotalChars = MAX_MULTI_STEP_DETAIL_CHARS - 64,
 ): string {
-  const shownCalls = calls.slice(0, 6);
-  const shown: string[] = [];
-  let usedChars = 0;
-  for (let index = 0; index < shownCalls.length; index += 1) {
-    const call = shownCalls[index]!;
-    const isFinalShown = index === shownCalls.length - 1;
+  const shownCalls = calls.slice(0, MAX_MULTI_STEP_SHOWN_CALLS);
+  const overflowEntry =
+    calls.length > MAX_MULTI_STEP_SHOWN_CALLS
+      ? `+${calls.length - MAX_MULTI_STEP_SHOWN_CALLS} more`
+      : undefined;
+  const entries = shownCalls.map((call, index) => {
     const prefix = `${call.callId}: `;
-    const overflowReserve = calls.length > 6 ? 16 : 0;
-    const remainingBudget =
-      MAX_MULTI_STEP_DETAIL_CHARS - 64 - overflowReserve - usedChars - prefix.length;
-    const stepLimit = isFinalShown
-      ? Math.max(
-          MAX_PRIOR_STEP_SUMMARY_CHARS,
-          Math.min(MAX_FINAL_STEP_SUMMARY_CHARS, remainingBudget),
-        )
-      : MAX_PRIOR_STEP_SUMMARY_CHARS;
-    const entry = `${prefix}${boundedText(call.summary, stepLimit)}`;
-    shown.push(entry);
-    usedChars += entry.length + 2;
+    const summary = call.summary.trim();
+    const isFinal = index === shownCalls.length - 1;
+    const demand = isFinal
+      ? Math.min(summary.length, MAX_FINAL_STEP_SUMMARY_CHARS)
+      : summary.length;
+    return { prefix, summary, demand };
+  });
+  const totalItems = entries.length + (overflowEntry === undefined ? 0 : 1);
+  const structuralOverhead =
+    2 +
+    Math.max(0, totalItems - 1) * 2 +
+    (overflowEntry?.length ?? 0) +
+    entries.reduce((sum, entry) => sum + entry.prefix.length, 0);
+  let remainingBudget = Math.max(0, maxTotalChars - structuralOverhead);
+  const allocations = entries.map((entry) => entry.demand);
+  const totalDemand = allocations.reduce((sum, len) => sum + len, 0);
+
+  if (totalDemand > remainingBudget) {
+    let remaining = entries.map((_, index) => index);
+    for (;;) {
+      const fairShare = Math.floor(remainingBudget / remaining.length);
+      const fits = remaining.filter(
+        (index) => entries[index]!.demand <= fairShare,
+      );
+      if (fits.length === 0) {
+        break;
+      }
+      for (const index of fits) {
+        remainingBudget -= entries[index]!.demand;
+      }
+      remaining = remaining.filter(
+        (index) => entries[index]!.demand > fairShare,
+      );
+    }
+
+    const finalIndex = entries.length - 1;
+    const fairShare = Math.floor(remainingBudget / remaining.length);
+    if (
+      remaining.length > 1 &&
+      remaining[remaining.length - 1] === finalIndex &&
+      fairShare >= MAX_PRIOR_STEP_SUMMARY_CHARS
+    ) {
+      const priorCount = remaining.length - 1;
+      const finalAlloc = Math.min(
+        entries[finalIndex]!.demand,
+        remainingBudget - priorCount * MAX_PRIOR_STEP_SUMMARY_CHARS,
+      );
+      allocations[finalIndex] = finalAlloc;
+      remainingBudget -= finalAlloc;
+      remaining = remaining.slice(0, priorCount);
+    }
+    const evenShare = Math.floor(remainingBudget / remaining.length);
+    for (const index of remaining) {
+      allocations[index] = evenShare;
+    }
   }
-  if (calls.length > 6) {
-    shown.push(`+${calls.length - 6} more`);
+
+  const shown = entries.map(
+    (entry, index) =>
+      `${entry.prefix}${boundedText(entry.summary, allocations[index]!)}`,
+  );
+  if (overflowEntry !== undefined) {
+    shown.push(overflowEntry);
   }
   return `[${shown.join("; ")}]`;
 }
@@ -645,16 +695,33 @@ function verifiedOutcomeDetail(
     const failedSteps = stepCalls.filter(
       (call) => call.status !== "completed",
     );
-    if (completedSteps.length > 0) {
-      hasMultiStepDetail = true;
-      parts.push(
-        `succeeded (${completedSteps.length}/${stepCalls.length}): ${formatMultiStepSummaries(completedSteps)}`,
-      );
-    }
+    const optimisticBudget = MAX_MULTI_STEP_DETAIL_CHARS - 64;
+    const minFailedBudget = Math.floor(MAX_MULTI_STEP_DETAIL_CHARS * 0.6);
+    const fullSucceeded =
+      completedSteps.length > 0
+        ? formatMultiStepSummaries(completedSteps, optimisticBudget)
+        : "";
+    let failedText = "";
     if (failedSteps.length > 0) {
       hasMultiStepDetail = true;
+      const failedBudget =
+        completedSteps.length > 0
+          ? Math.max(minFailedBudget, optimisticBudget - fullSucceeded.length)
+          : optimisticBudget;
+      failedText = formatMultiStepSummaries(failedSteps, failedBudget);
       parts.push(
-        `failed (${failedSteps.length}/${stepCalls.length}): ${formatMultiStepSummaries(failedSteps)}`,
+        `failed (${failedSteps.length}/${stepCalls.length}): ${failedText}`,
+      );
+    }
+    if (completedSteps.length > 0) {
+      hasMultiStepDetail = true;
+      const succeededBudget = Math.max(0, optimisticBudget - failedText.length);
+      const succeededText =
+        fullSucceeded.length <= succeededBudget
+          ? fullSucceeded
+          : formatMultiStepSummaries(completedSteps, succeededBudget);
+      parts.push(
+        `succeeded (${completedSteps.length}/${stepCalls.length}): ${succeededText}`,
       );
     }
   } else {

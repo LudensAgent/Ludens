@@ -2530,47 +2530,254 @@ test("a pending nested derived call resolves remaining paths across closures", a
   await runtime.shutdown();
 });
 
-test("multi-step sequence terminal summary bounds prior steps at 200 chars and allocates remaining budget to the final step", async () => {
-  const cases = [
+test("multi-step sequence terminal summary allocates dynamic water-filling budgets and shows up to 12 steps", async () => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly steps: ReadonlyArray<{ readonly id: string; readonly summary: string }>;
+    readonly assertText: (text: string) => void;
+  }> = [
     {
       label: "short prior step lets a 1400-char final observation summary fit verbatim inline",
-      firstSummary:
-        "use_item ender_eye observed eye_of_ender entityId=462666: bearing=193.4° S, outcome=dropped (dropEntityId=462670 at (823.58,88.00,-1426.82); landed on grass_block)",
-      secondSummary: `spatial.query (coverage): ${"b".repeat(1_360)} END_MARKER`,
-      assertText: (text: string) => {
+      steps: [
+        {
+          id: "throw",
+          summary:
+            "use_item ender_eye observed eye_of_ender entityId=462666: bearing=193.4° S, outcome=dropped (dropEntityId=462670 at (823.58,88.00,-1426.82); landed on grass_block)",
+        },
+        {
+          id: "obs",
+          summary: `spatial.query (coverage): ${"b".repeat(1_360)} END_MARKER`,
+        },
+      ],
+      assertText: (text) => {
         assert.ok(text.includes("bearing=193.4° S"), text);
         assert.ok(text.includes("outcome=dropped (dropEntityId=462670"), text);
         assert.ok(text.includes("END_MARKER"), text);
+        assert.ok(!text.includes("..."), text);
       },
     },
     {
-      label: "oversized prior step is bounded at 200 chars while oversized final step caps at remaining budget within 1550 chars",
-      firstSummary: "a".repeat(260),
-      secondSummary: "x".repeat(1_700),
-      assertText: (text: string) => {
-        assert.ok(text.includes("throw: " + "a".repeat(197) + "..."), text);
-        assert.ok(text.includes("obs: " + "x".repeat(1_510)), text);
-        assert.ok(!text.includes("x".repeat(1_551)), text);
+      label: "400-char diagnostic in step 1 with short step 2 fits verbatim without 200-char truncation",
+      steps: [
+        {
+          id: "probe",
+          summary: `diag_head ${"d".repeat(370)} DIAG_400_TAIL`,
+        },
+        {
+          id: "confirm",
+          summary: "confirmed ok",
+        },
+      ],
+      assertText: (text) => {
+        assert.ok(text.includes("DIAG_400_TAIL"), text);
+        assert.ok(text.includes("confirm: confirmed ok"), text);
+        assert.ok(!text.includes("..."), text);
       },
     },
-  ] as const;
+    {
+      label: "oversized prior and final steps cap final at 2400 chars and give remaining budget (>=800) to prior",
+      steps: [
+        { id: "throw", summary: "a".repeat(2_500) },
+        { id: "obs", summary: "x".repeat(3_000) },
+      ],
+      assertText: (text) => {
+        assert.ok(text.includes(`throw: ${"a".repeat(1_500)}`), text);
+        assert.ok(text.includes(`obs: ${"x".repeat(2_397)}...`), text);
+        assert.ok(!text.includes("x".repeat(2_401)), text);
+      },
+    },
+    {
+      label: "water-filling preserves short steps verbatim, respects 800-char soft floor for priors, and gives remaining budget to final",
+      steps: [
+        { id: "s1", summary: "short_one_ok" },
+        { id: "s2", summary: "short_two_ok" },
+        { id: "s3", summary: "p".repeat(1_800) },
+        { id: "s4", summary: "q".repeat(1_800) },
+        { id: "s5", summary: "f".repeat(2_200) },
+      ],
+      assertText: (text) => {
+        assert.ok(text.includes("s1: short_one_ok; s2: short_two_ok;"), text);
+        assert.ok(text.includes(`s3: ${"p".repeat(797)}`), text);
+        assert.ok(text.includes(`s4: ${"q".repeat(797)}`), text);
+        assert.ok(text.includes(`s5: ${"f".repeat(1_800)}`), text);
+      },
+    },
+    {
+      label: "many oversized steps split budget evenly when 800-char floor exceeds total budget",
+      steps: Array.from({ length: 6 }, (_, idx) => ({
+        id: `m${idx + 1}`,
+        summary: String(idx + 1).repeat(1_000),
+      })),
+      assertText: (text) => {
+        for (let idx = 1; idx <= 6; idx += 1) {
+          assert.ok(
+            text.includes(`m${idx}: ${String(idx).repeat(600)}`),
+            `step m${idx} should receive even share: ${text}`,
+          );
+          assert.ok(
+            !text.includes(String(idx).repeat(700)),
+            `step m${idx} should stay bounded by even share: ${text}`,
+          );
+        }
+      },
+    },
+    {
+      label: "oversized prior steps with a short final step preserve the short final verbatim and split remaining budget evenly",
+      steps: [
+        { id: "p1", summary: "u".repeat(2_500) },
+        { id: "p2", summary: "v".repeat(2_500) },
+        { id: "end", summary: "done_short" },
+      ],
+      assertText: (text) => {
+        assert.ok(text.includes("end: done_short]"), text);
+        assert.ok(text.includes(`p1: ${"u".repeat(1_850)}`), text);
+        assert.ok(text.includes(`p2: ${"v".repeat(1_850)}`), text);
+      },
+    },
+    {
+      label: "12 steps all render without overflow suffix",
+      steps: Array.from({ length: 12 }, (_, idx) => ({
+        id: `s${idx + 1}`,
+        summary: `ok_${idx + 1}`,
+      })),
+      assertText: (text) => {
+        assert.ok(text.includes("s1: ok_1"), text);
+        assert.ok(text.includes("s12: ok_12"), text);
+        assert.ok(!text.includes(" more"), text);
+      },
+    },
+    {
+      label: "13 steps show first 12 and append +1 more",
+      steps: Array.from({ length: 13 }, (_, idx) => ({
+        id: `s${idx + 1}`,
+        summary: `ok_${idx + 1}`,
+      })),
+      assertText: (text) => {
+        assert.ok(text.includes("s12: ok_12"), text);
+        assert.ok(!text.includes("s13: ok_13"), text);
+        assert.ok(text.includes("+1 more]"), text);
+      },
+    },
+  ];
 
   for (const entry of cases) {
     let calls = 0;
-    const ir = document(sequence(call("throw"), call("obs")));
+    const ir = document(sequence(...entry.steps.map((step) => call(step.id))));
     const { runtime, executionId } = await executeDerived(ir, {
+      maxCalls: Math.max(8, entry.steps.length),
       adapterOptions: {
         invoke: async (request) => {
+          const current = entry.steps[calls]!;
           calls += 1;
           return {
             ...completedResult(request.operationId),
-            summary: calls === 1 ? entry.firstSummary : entry.secondSummary,
+            summary: current.summary,
           };
         },
       },
     });
     const done = await waitForStatus(runtime, executionId, "completed");
     entry.assertText(done?.summary ?? "");
+    await runtime.shutdown();
+  }
+});
+
+test("optimistic sequence preserves failed diagnostics before succeeded steps with priority budget", async () => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly steps: ReadonlyArray<{
+      readonly id: string;
+      readonly failed: boolean;
+      readonly summary: string;
+    }>;
+    readonly assertText: (text: string) => void;
+  }> = [
+    {
+      label: "4 long completed steps and 2 detailed failed steps keep failed first and preserve both failure tails",
+      steps: [
+        { id: "ok1", failed: false, summary: `done1 ${"c".repeat(950)} OK1_END` },
+        { id: "ok2", failed: false, summary: `done2 ${"c".repeat(950)} OK2_END` },
+        { id: "fail1", failed: true, summary: `err1 ${"e".repeat(860)} FAIL_TAIL_1` },
+        { id: "ok3", failed: false, summary: `done3 ${"c".repeat(950)} OK3_END` },
+        { id: "ok4", failed: false, summary: `done4 ${"c".repeat(950)} OK4_END` },
+        { id: "fail2", failed: true, summary: `err2 ${"f".repeat(860)} FAIL_TAIL_2` },
+      ],
+      assertText: (text) => {
+        const failedPos = text.indexOf("failed (2/6):");
+        const succeededPos = text.indexOf("succeeded (4/6):");
+        assert.ok(failedPos >= 0, `missing failed section: ${text}`);
+        assert.ok(succeededPos > failedPos, `failed must precede succeeded: ${text}`);
+        assert.ok(text.includes("FAIL_TAIL_1"), `missing fail1 tail: ${text}`);
+        assert.ok(text.includes("FAIL_TAIL_2"), `missing fail2 tail: ${text}`);
+        assert.ok(text.includes("ok1: done1"), `missing succeeded summary: ${text}`);
+      },
+    },
+    {
+      label: "small succeeded section lets large failed steps expand beyond 60% to preserve full diagnostics",
+      steps: [
+        { id: "ok1", failed: false, summary: "short_ok_1" },
+        { id: "ok2", failed: false, summary: "short_ok_2" },
+        { id: "fail1", failed: true, summary: `big_err1 ${"e".repeat(1_550)} BIG_FAIL_1` },
+        { id: "fail2", failed: true, summary: `big_err2 ${"f".repeat(1_550)} BIG_FAIL_2` },
+      ],
+      assertText: (text) => {
+        const failedPos = text.indexOf("failed (2/4):");
+        const succeededPos = text.indexOf("succeeded (2/4):");
+        assert.ok(failedPos >= 0 && succeededPos > failedPos, text);
+        assert.ok(text.includes("BIG_FAIL_1"), text);
+        assert.ok(text.includes("BIG_FAIL_2"), text);
+        assert.ok(text.includes("ok1: short_ok_1; ok2: short_ok_2"), text);
+      },
+    },
+    {
+      label: "all failed steps report failed section without succeeded section",
+      steps: [
+        { id: "fail1", failed: true, summary: "first failure reason" },
+        { id: "fail2", failed: true, summary: "second failure reason" },
+      ],
+      assertText: (text) => {
+        assert.ok(text.includes("failed (2/2):"), text);
+        assert.ok(text.includes("first failure reason"), text);
+        assert.ok(text.includes("second failure reason"), text);
+        assert.ok(!text.includes("succeeded ("), text);
+      },
+    },
+  ];
+
+  for (const entry of cases) {
+    let calls = 0;
+    const ir = document({
+      type: "sequence",
+      onError: "continue",
+      steps: entry.steps.map((step) => call(step.id)),
+    });
+    const { runtime, executionId } = await executeDerived(ir, {
+      maxCalls: Math.max(8, entry.steps.length),
+      adapterOptions: {
+        invoke: async (request) => {
+          const current = entry.steps[calls]!;
+          calls += 1;
+          if (current.failed) {
+            return {
+              operationId: request.operationId,
+              status: "failed",
+              summary: current.summary,
+              observedAt: 1_000,
+              evidence: [],
+              consumedEffects: [],
+              effectsKnown: true,
+              error: { code: "step_failed", message: current.summary },
+            };
+          }
+          return {
+            ...completedResult(request.operationId),
+            summary: current.summary,
+          };
+        },
+      },
+    });
+    const failedStatus = await waitForStatus(runtime, executionId, "failed");
+    entry.assertText(failedStatus?.summary ?? "");
     await runtime.shutdown();
   }
 });
