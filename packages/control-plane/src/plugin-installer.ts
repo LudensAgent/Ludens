@@ -13,9 +13,10 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, open, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, win32 as win32Path } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
@@ -863,8 +864,130 @@ async function readInstalledPackageVersion(
   }
 }
 
+export interface ResolveNpmInvocationOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly execPath?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly fileExists?: (filePath: string) => boolean;
+}
+
+export interface NpmInvocation {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly windowsVerbatimArguments: boolean;
+}
+
+const NPM_CLI_FILENAME_RE = /(?:^|[\\/])npm-cli\.js$/i;
+const UNSAFE_WINDOWS_CMD_ARG_RE = /[\r\n\0"%]/;
+
+/**
+ * Resolves how to spawn `npm` without exposing package specifiers (such as
+ * `better-sqlite3@^12.0.0`, `>=`, or `||`) to Windows `cmd.exe` metacharacter
+ * parsing (`^` is the `cmd.exe` escape character and silently strips the caret,
+ * turning `^12.0.0` into an exact pin to `12.0.0`).
+ *
+ * On Windows, prefers invoking `npm-cli.js` directly through the active Node
+ * executable (or a direct `npm.exe` shim such as Volta). Only when neither can
+ * be located does it fall back to `cmd.exe /d /s /c` with verbatim double-quoted
+ * arguments and unquoted `npm` (preserving `%~dp0` inside `npm.cmd`).
+ */
+export function resolveNpmInvocation(
+  npmArgs: readonly string[],
+  options: ResolveNpmInvocationOptions = {}
+): NpmInvocation {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "win32") {
+    return {
+      command: "npm",
+      args: [...npmArgs],
+      windowsVerbatimArguments: false,
+    };
+  }
+
+  const execPath = options.execPath ?? process.execPath;
+  const env = options.env ?? process.env;
+  const fileExists = options.fileExists ?? existsSync;
+
+  const npmExecPath = env["npm_execpath"]?.trim();
+  if (
+    npmExecPath !== undefined &&
+    npmExecPath.length > 0 &&
+    NPM_CLI_FILENAME_RE.test(npmExecPath) &&
+    fileExists(npmExecPath)
+  ) {
+    return {
+      command: execPath,
+      args: [npmExecPath, ...npmArgs],
+      windowsVerbatimArguments: false,
+    };
+  }
+
+  const bundledNpmCli = win32Path.join(
+    win32Path.dirname(execPath),
+    "node_modules",
+    "npm",
+    "bin",
+    "npm-cli.js"
+  );
+  if (fileExists(bundledNpmCli)) {
+    return {
+      command: execPath,
+      args: [bundledNpmCli, ...npmArgs],
+      windowsVerbatimArguments: false,
+    };
+  }
+
+  const pathEnv = env["PATH"] ?? env["Path"] ?? "";
+  for (const rawEntry of pathEnv.split(";")) {
+    const dir = rawEntry.trim().replace(/^"(.*)"$/, "$1").trim();
+    if (dir.length === 0) {
+      continue;
+    }
+    const pathNpmCli = win32Path.join(
+      dir,
+      "node_modules",
+      "npm",
+      "bin",
+      "npm-cli.js"
+    );
+    if (fileExists(pathNpmCli)) {
+      return {
+        command: execPath,
+        args: [pathNpmCli, ...npmArgs],
+        windowsVerbatimArguments: false,
+      };
+    }
+    const pathNpmExe = win32Path.join(dir, "npm.exe");
+    if (fileExists(pathNpmExe)) {
+      return {
+        command: pathNpmExe,
+        args: [...npmArgs],
+        windowsVerbatimArguments: false,
+      };
+    }
+  }
+
+  const quotedArgs = npmArgs.map((arg) => {
+    if (UNSAFE_WINDOWS_CMD_ARG_RE.test(arg) || arg.endsWith("\\")) {
+      throw new Error(
+        `unsafe character in Windows npm argument: ${JSON.stringify(arg)}`
+      );
+    }
+    return `"${arg}"`;
+  });
+  const commandLine =
+    quotedArgs.length === 0 ? "npm" : `npm ${quotedArgs.join(" ")}`;
+  const comSpec = (env["ComSpec"] ?? env["COMSPEC"] ?? "").trim() || "cmd.exe";
+  return {
+    command: comSpec,
+    args: ["/d", "/s", "/c", `"${commandLine}"`],
+    windowsVerbatimArguments: true,
+  };
+}
+
 export async function defaultRunNpmInstall(
-  request: NpmInstallRequest
+  request: NpmInstallRequest,
+  options: ResolveNpmInvocationOptions = {}
 ): Promise<void> {
   await mkdir(request.pluginsDir, { recursive: true });
   const manifestPath = join(request.pluginsDir, "package.json");
@@ -903,19 +1026,22 @@ export async function defaultRunNpmInstall(
       : `> npm ${npmArgs.join(" ")} (registry: ${registry})`
   );
 
-  // Never pass user-supplied strings as cmd.exe arguments on Windows:
+  // Never pass package specifiers through unquoted cmd.exe parsing on Windows;
   // `npm_config_registry` in `env` configures the registry without shell parsing.
-  const isWin = process.platform === "win32";
-  const command = isWin ? (process.env["ComSpec"] ?? "cmd.exe") : "npm";
-  const args = isWin ? ["/d", "/s", "/c", "npm", ...npmArgs] : npmArgs;
+  const baseEnv = options.env ?? process.env;
+  const invocation = resolveNpmInvocation(npmArgs, {
+    ...options,
+    env: baseEnv,
+  });
 
   await new Promise<void>((resolvePromise, rejectPromise) => {
-    const child = spawn(command, args, {
+    const child = spawn(invocation.command, [...invocation.args], {
       cwd: request.pluginsDir,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       env: {
-        ...process.env,
+        ...baseEnv,
         npm_config_update_notifier: "false",
         ...(registry === undefined ? {} : { npm_config_registry: registry }),
       },

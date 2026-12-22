@@ -19,9 +19,11 @@ import {
   checkCuratedPluginUpdates,
   clearPluginUpdateCache,
   defaultReadHostPackageVersion,
+  defaultRunNpmInstall,
   loadPluginModule,
   loadStartupPlugins,
   readPersistedPluginRegistry,
+  resolveNpmInvocation,
   satisfiesSemverRange,
   setIgnoredPluginUpdate,
   upsertPersistedPlugin,
@@ -1095,6 +1097,296 @@ describe("setup routes & plugin installer", () => {
       );
       assert.equal(fetchCount, 1, "cached update check avoids duplicate network call");
       assert.equal(updates2[0]?.isIgnored, true);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves npm invocation without Windows cmd.exe caret corruption and preserves semver args end-to-end", async () => {
+    const sampleArgs = [
+      "install",
+      "--no-audit",
+      "--no-fund",
+      "--omit=peer",
+      "--loglevel=info",
+      "better-sqlite3@^12.0.0",
+      "pkg@>=1.0.0 <2.0.0",
+      "pkg@^1.0.0 || ^2.0.0",
+    ] as const;
+
+    const cases: ReadonlyArray<{
+      readonly name: string;
+      readonly args: readonly string[];
+      readonly options: {
+        readonly platform: NodeJS.Platform;
+        readonly execPath?: string;
+        readonly env?: NodeJS.ProcessEnv;
+        readonly fileExists?: (filePath: string) => boolean;
+      };
+      readonly expected: {
+        readonly command: string;
+        readonly args: readonly string[];
+        readonly windowsVerbatimArguments: boolean;
+      };
+    }> = [
+      {
+        name: "POSIX invokes npm directly without a shell",
+        args: sampleArgs,
+        options: { platform: "linux" },
+        expected: {
+          command: "npm",
+          args: sampleArgs,
+          windowsVerbatimArguments: false,
+        },
+      },
+      {
+        name: "Windows prefers valid npm_execpath pointing to npm-cli.js",
+        args: sampleArgs,
+        options: {
+          platform: "win32",
+          execPath: "C:\\Program Files\\nodejs\\node.exe",
+          env: {
+            npm_execpath:
+              "C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+          },
+          fileExists: (p) =>
+            p ===
+            "C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        },
+        expected: {
+          command: "C:\\Program Files\\nodejs\\node.exe",
+          args: [
+            "C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+            ...sampleArgs,
+          ],
+          windowsVerbatimArguments: false,
+        },
+      },
+      {
+        name: "Windows ignores non-npm npm_execpath (e.g. pnpm) and uses bundled npm-cli.js beside node.exe",
+        args: sampleArgs,
+        options: {
+          platform: "win32",
+          execPath: "C:\\Program Files\\nodejs\\node.exe",
+          env: { npm_execpath: "C:\\pnpm\\pnpm.cjs" },
+          fileExists: (p) =>
+            p ===
+            "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js",
+        },
+        expected: {
+          command: "C:\\Program Files\\nodejs\\node.exe",
+          args: [
+            "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js",
+            ...sampleArgs,
+          ],
+          windowsVerbatimArguments: false,
+        },
+      },
+      {
+        name: "Windows resolves npm-cli.js from quoted PATH entry when missing beside node.exe",
+        args: sampleArgs,
+        options: {
+          platform: "win32",
+          execPath: "C:\\custom\\node.exe",
+          env: { Path: ' ; "C:\\npm-global" ; C:\\other ' },
+          fileExists: (p) =>
+            p === "C:\\npm-global\\node_modules\\npm\\bin\\npm-cli.js",
+        },
+        expected: {
+          command: "C:\\custom\\node.exe",
+          args: [
+            "C:\\npm-global\\node_modules\\npm\\bin\\npm-cli.js",
+            ...sampleArgs,
+          ],
+          windowsVerbatimArguments: false,
+        },
+      },
+      {
+        name: "Windows invokes npm.exe shim directly when present on PATH (e.g. Volta)",
+        args: sampleArgs,
+        options: {
+          platform: "win32",
+          execPath: "C:\\Users\\dev\\AppData\\Local\\Volta\\bin\\node.exe",
+          env: { PATH: "C:\\Users\\dev\\AppData\\Local\\Volta\\bin" },
+          fileExists: (p) =>
+            p === "C:\\Users\\dev\\AppData\\Local\\Volta\\bin\\npm.exe",
+        },
+        expected: {
+          command: "C:\\Users\\dev\\AppData\\Local\\Volta\\bin\\npm.exe",
+          args: sampleArgs,
+          windowsVerbatimArguments: false,
+        },
+      },
+      {
+        name: "Windows cmd.exe fallback keeps npm unquoted and double-quotes every argument verbatim",
+        args: sampleArgs,
+        options: {
+          platform: "win32",
+          execPath: "C:\\custom\\node.exe",
+          env: { ComSpec: "C:\\Windows\\System32\\cmd.exe", PATH: "C:\\empty" },
+          fileExists: () => false,
+        },
+        expected: {
+          command: "C:\\Windows\\System32\\cmd.exe",
+          args: [
+            "/d",
+            "/s",
+            "/c",
+            '"npm "install" "--no-audit" "--no-fund" "--omit=peer" "--loglevel=info" "better-sqlite3@^12.0.0" "pkg@>=1.0.0 <2.0.0" "pkg@^1.0.0 || ^2.0.0""',
+          ],
+          windowsVerbatimArguments: true,
+        },
+      },
+      {
+        name: "Windows cmd.exe fallback supports COMSPEC uppercase and empty arg list",
+        args: [],
+        options: {
+          platform: "win32",
+          execPath: "C:\\custom\\node.exe",
+          env: { COMSPEC: "D:\\cmd.exe" },
+          fileExists: () => false,
+        },
+        expected: {
+          command: "D:\\cmd.exe",
+          args: ["/d", "/s", "/c", '"npm"'],
+          windowsVerbatimArguments: true,
+        },
+      },
+      {
+        name: "Windows cmd.exe fallback defaults to cmd.exe when ComSpec is absent",
+        args: ["install", "better-sqlite3@^12.0.0"],
+        options: {
+          platform: "win32",
+          execPath: "C:\\custom\\node.exe",
+          env: {},
+          fileExists: () => false,
+        },
+        expected: {
+          command: "cmd.exe",
+          args: ["/d", "/s", "/c", '"npm "install" "better-sqlite3@^12.0.0""'],
+          windowsVerbatimArguments: true,
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const resolved = resolveNpmInvocation(tc.args, tc.options);
+      assert.deepEqual(resolved, tc.expected, tc.name);
+    }
+
+    const unsafeFallbackArgs = [
+      'pkg@"1.0.0"',
+      "pkg@%OS%",
+      "pkg@1.0.0\ncalc",
+      "pkg@1.0.0\rcalc",
+      "pkg@1.0.0\0",
+      "pkg@1.0.0\\",
+    ];
+    for (const badArg of unsafeFallbackArgs) {
+      assert.throws(
+        () =>
+          resolveNpmInvocation(["install", badArg], {
+            platform: "win32",
+            execPath: "C:\\custom\\node.exe",
+            env: {},
+            fileExists: () => false,
+          }),
+        /unsafe character/i,
+        `expected unsafe fallback arg ${JSON.stringify(badArg)} to be rejected`
+      );
+    }
+
+    // End-to-end spawn verification via defaultRunNpmInstall: ensures real child process
+    // receives semver carets/comparators/unions verbatim and honors registry + exit code.
+    const tempRoot = await mkdtemp(join(tmpdir(), "ludens-npm-exec-"));
+    try {
+      const fakeBinDir = join(tempRoot, "fake-npm", "bin");
+      const fakeNpmCli = join(fakeBinDir, "npm-cli.js");
+      const captureFile = join(tempRoot, "captured.json");
+      const pluginsDir = join(tempRoot, "plugins");
+      await mkdir(fakeBinDir, { recursive: true });
+      await writeFile(
+        fakeNpmCli,
+        [
+          'const { writeFileSync } = require("node:fs");',
+          "const argv = process.argv.slice(2);",
+          "if (argv.includes('fail-package@1.0.0')) {",
+          "  console.error('simulated npm failure');",
+          "  process.exit(1);",
+          "}",
+          "writeFileSync(",
+          `  ${JSON.stringify(captureFile)},`,
+          "  JSON.stringify({ argv, registry: process.env.npm_config_registry, notifier: process.env.npm_config_update_notifier }),",
+          '  "utf8"',
+          ");",
+          "console.log('added 1 package');",
+        ].join("\n"),
+        "utf8"
+      );
+
+      const logs: string[] = [];
+      await defaultRunNpmInstall(
+        {
+          pluginsDir,
+          packages: [
+            "better-sqlite3@^12.0.0",
+            "pkg@>=1.0.0 <2.0.0",
+            "pkg@^1.0.0 || ^2.0.0",
+          ],
+          registry: "https://registry.npmmirror.com",
+          omitPeers: true,
+          timeoutMs: 10_000,
+          onLog: (line) => logs.push(line),
+        },
+        {
+          platform: "win32",
+          execPath: process.execPath,
+          env: { ...process.env, npm_execpath: fakeNpmCli },
+        }
+      );
+
+      const captured = JSON.parse(await readFile(captureFile, "utf8")) as {
+        argv: string[];
+        registry?: string;
+        notifier?: string;
+      };
+      assert.deepEqual(captured.argv, [
+        "install",
+        "--no-audit",
+        "--no-fund",
+        "--omit=peer",
+        "--loglevel=info",
+        "better-sqlite3@^12.0.0",
+        "pkg@>=1.0.0 <2.0.0",
+        "pkg@^1.0.0 || ^2.0.0",
+      ]);
+      assert.equal(captured.registry, "https://registry.npmmirror.com");
+      assert.equal(captured.notifier, "false");
+      assert.ok(logs.some((line) => line.includes("added 1 package")));
+
+      // Verify manifest package.json was initialized and non-zero exit rejects with exit code.
+      const manifest = JSON.parse(
+        await readFile(join(pluginsDir, "package.json"), "utf8")
+      ) as { name?: string; private?: boolean };
+      assert.equal(manifest.name, "ludens-installed-plugins");
+      assert.equal(manifest.private, true);
+
+      await assert.rejects(
+        defaultRunNpmInstall(
+          {
+            pluginsDir,
+            packages: ["fail-package@1.0.0"],
+            timeoutMs: 10_000,
+            onLog: () => undefined,
+          },
+          {
+            platform: "win32",
+            execPath: process.execPath,
+            env: { ...process.env, npm_execpath: fakeNpmCli },
+          }
+        ),
+        /npm install exited with code 1/
+      );
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }
