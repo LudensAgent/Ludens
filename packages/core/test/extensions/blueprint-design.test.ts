@@ -124,8 +124,8 @@ test("exposes all operations and inputs within the prefix budget", () => {
   assert.match(tool.description, /quick background spatial layout helper/i);
   assert.match(tool.description, /while you keep playing/i);
   assert.equal(tool.timeoutMs, 30_000);
-  assert.equal(DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS, 360_000);
-  assert.equal(DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS, 210_000);
+  assert.equal(DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS, 600_000);
+  assert.equal(DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS, 300_000);
   assert.equal(DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS, 65_536);
   assert.equal(MAX_DESIGN_SUBAGENT_ATTEMPTS, 4);
   assert.equal(MAX_REPAIR_DRAFT_CHARS, 32_000);
@@ -418,9 +418,9 @@ test("a stalled model times out or disconnects on shutdown even if it ignores it
 test("worker deadlines default for non-finite values and clamp oversized durations", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   for (const [maxDurationMs, expectedTimeoutMs] of [
-    [NaN, 360_000],
-    [Infinity, 360_000],
-    [-Infinity, 360_000],
+    [NaN, 600_000],
+    [Infinity, 600_000],
+    [-Infinity, 600_000],
     [2_147_483_648, 2_147_483_647],
   ] as const) {
     const entered = deferred<AbortSignal | undefined>();
@@ -642,12 +642,12 @@ test("blueprint__design gives slow HTTP generation the worker's time budget", as
   assert.equal((await store.get("panel"))?.title, "Panel");
 });
 
-test("blueprint__design shares its 360-second deadline with repair requests and caps each attempt at 210 seconds", async (t) => {
+test("blueprint__design shares its 600-second deadline with repair requests and caps each attempt at 300 seconds", async (t) => {
   for (const [label, elapsedMs, requestTimeouts, status] of [
-    ["remaining time exceeds the repair cap", 110_000, [210_000, 210_000], "completed"],
-    ["remaining time is below the repair cap", 200_000, [210_000, 160_000], "completed"],
-    ["fractional elapsed time", 200_000.4, [210_000, 160_000], "completed"],
-    ["deadline expired before repair", 360_001, [210_000], "failed"],
+    ["remaining time exceeds the repair cap", 200_000, [300_000, 300_000], "completed"],
+    ["remaining time is below the repair cap", 400_000, [300_000, 200_000], "completed"],
+    ["fractional elapsed time", 400_000.4, [300_000, 200_000], "completed"],
+    ["deadline expired before repair", 600_001, [300_000], "failed"],
   ] as const) {
     await t.test(label, async () => {
       let now = 1_000;
@@ -730,6 +730,55 @@ test("blueprint__design preserves reasoning and the output budget on initial and
       }
       assert.equal(request.maxOutputTokens, DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS, attempt);
       assert.match(request.messages[0]!.content!, /keep internal reasoning brief/i, attempt);
+    });
+  }
+});
+
+test("blueprint__design applies initialReasoning only to a fresh draft, including across jobs", async (t) => {
+  const outOfBounds = panelDesign.replace("[0,0,0,", "[1,0,0,");
+  const disabled = { enabled: false } as const;
+  const low = { enabled: true, effort: "low" } as const;
+  for (const [label, initialReasoning, reasoning, showDraftGuidance, showRepairGuidance] of [
+    ["disabled draft, low-effort repairs", disabled, low, false, true],
+    ["low-effort draft, disabled repairs", low, disabled, true, false],
+    ["disabled draft, provider-default repairs", disabled, undefined, false, true],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const { provider, requests } = fakeModel([outOfBounds, outOfBounds, outOfBounds, outOfBounds, panelDesign]);
+      let completed = deferred<BlueprintDesignJobRecord>();
+      const designer = createBlueprintDesignSubagent({
+        store: createInMemorySpatialBlueprintStore(), model: provider, modelName: "test",
+        initialReasoning, reasoning, onJobCompleted: (job) => completed.resolve(job),
+      });
+      t.after(() => designer.dispose());
+
+      await startDesign(designer.tool, panelRequest);
+      assert.equal((await completed.promise).errorCode, "design_validation_failed");
+      const draft = requests[0]!;
+      assert.deepEqual(draft.reasoning, initialReasoning);
+      const brief = draft.messages[1]!.content!;
+      assert.equal(brief.includes("Thinking budget"), showDraftGuidance);
+      assert.equal(brief.includes(DEFAULT_DESIGN_THINKING_GUIDANCE), showDraftGuidance);
+      assert.equal(requests[1]!.messages[1]!.content, brief, "repair preserves the original brief");
+
+      completed = deferred();
+      await startDesign(designer.tool, panelRequest);
+      const followUp = await completed.promise;
+      assert.equal(followUp.status, "completed", followUp.errorMessage);
+      assert.equal(followUp.attemptsUsed, 1);
+      for (const [step, repair] of [
+        ["attempt 2", requests[1]!],
+        ["reused draft", requests.at(-1)!],
+      ] as const) {
+        assert.equal(repair.messages[2]!.content, outOfBounds, step);
+        if (reasoning === undefined) {
+          assert.equal(Object.hasOwn(repair, "reasoning"), false, step);
+        } else {
+          assert.deepEqual(repair.reasoning, reasoning, step);
+        }
+        const instruction = repair.messages[3]!.content!;
+        assert.equal(instruction.includes(DEFAULT_DESIGN_REPAIR_THINKING_GUIDANCE), showRepairGuidance, step);
+      }
     });
   }
 });
@@ -1984,7 +2033,10 @@ test("blueprint__design appends user-tail thinkingGuidance and repairThinkingGui
       thinkingGuidance: undefined,
       repairThinkingGuidance: undefined,
       expectedInitialTail: DEFAULT_DESIGN_THINKING_GUIDANCE,
-      expectedRepairTail: DEFAULT_DESIGN_REPAIR_THINKING_GUIDANCE,
+      expectedRepairTail:
+        "Hidden reasoning ONLY (STRICT <=50 words, max 2 short sentences; NEVER self-debate or redesign).\n" +
+        "Sentence 1: exact region/cell/phase change fixing each listed error.\n" +
+        "Sentence 2: STOP thinking and emit the repaired JSON object immediately.",
     },
     {
       label: "custom guidance overrides defaults",
@@ -2346,7 +2398,7 @@ test("blueprint__design reuses recent failed drafts across jobs with bounds, TTL
         }
         // Call 11: Job 5 attempt 1 produces failedDraft, then advances clock past deadline -> times out before attempt 2.
         if (call === 11) {
-          now += 400_000;
+          now += 600_001;
           return { content: failedDraft, finishReason: "stop", metadata: { providerId: "sequenced", model: "test" } };
         }
         // Call 12: Job 6 reuses the draft captured before timeout and succeeds.

@@ -78,13 +78,15 @@ const RECENT_FAILED_DRAFT_TTL_MS = 15 * 60_000;
 const MIN_REUSABLE_DRAFT_CHARS = 100;
 export const DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS = 16_384 * 4;
 /** Total worker deadline in milliseconds across generation, truncation recovery, and validation repair. */
-export const DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS = 360_000;
+export const DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS = 600_000;
 /** Model request timeout cap in milliseconds for each design attempt. */
-export const DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS = 210_000;
+export const DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS = 300_000;
 export const DEFAULT_DESIGN_THINKING_GUIDANCE =
   "Thinking budget (STRICT): Keep internal reasoning under ~80 words (max 4 short bullets: footprint/silhouette, architectural hierarchy & lived-in details matching intent, 3-5 phases, bounds/support/access). Never enumerate coordinates cell-by-cell or debate alternatives; emit the single JSON object immediately.";
 export const DEFAULT_DESIGN_REPAIR_THINKING_GUIDANCE =
-  "Thinking budget (STRICT): Keep internal reasoning under ~80 words. Locate only the lines causing the reported errors, apply the minimal targeted fix without redesigning, and output the complete repaired JSON object immediately.";
+  "Hidden reasoning ONLY (STRICT <=50 words, max 2 short sentences; NEVER self-debate or redesign).\n" +
+  "Sentence 1: exact region/cell/phase change fixing each listed error.\n" +
+  "Sentence 2: STOP thinking and emit the repaired JSON object immediately.";
 const MAX_STORED_DESIGN_JOBS = 32;
 const RECENT_DESIGN_FAILURE_MS = 2 * 60_000;
 const RECENT_TERMINAL_DESIGN_JOB_WINDOW_MS = 30 * 60_000;
@@ -543,9 +545,11 @@ export interface BlueprintDesignToolOptions {
   readonly model: ModelProvider;
   readonly modelName: string;
   readonly reasoning?: ReasoningRequest;
-  /** Optional guidance appended to the end of the initial design user brief. Pass "" to disable. */
+  /** Overrides reasoning only on attempt 1 without a reused draft. Defaults to reasoning. */
+  readonly initialReasoning?: ReasoningRequest;
+  /** Appended to the initial brief unless the first request disables reasoning. Pass "" to opt out. */
   readonly thinkingGuidance?: string;
-  /** Optional guidance appended to the end of every repair user prompt. Pass "" to disable. */
+  /** Appended to repair prompts unless reasoning is disabled. Pass "" to opt out. */
   readonly repairThinkingGuidance?: string;
   readonly domainSpec?: BlueprintDesignDomainSpec;
   readonly readObservedRegion?: (
@@ -554,7 +558,7 @@ export interface BlueprintDesignToolOptions {
   ) => Promise<readonly SpatialBlueprintObservedCell[]>;
   readonly sessionId?: string;
   readonly maxResponseBytes?: number;
-  /** Worker deadline in milliseconds, independent of the calling turn. Defaults to 360,000 with a minimum of 100. */
+  /** Worker deadline in milliseconds, independent of the calling turn. Defaults to 600,000 with a minimum of 100. */
   readonly maxDurationMs?: number;
   readonly clock?: () => number;
   readonly onChanged?: (records: readonly SpatialBlueprintRecord[]) => void;
@@ -2225,7 +2229,6 @@ export function createBlueprintDesignSubagent(
         "",
         "Observed site terrain (facts only; unobserved cells are unknown):",
         siteSummary,
-        ...(designThinkingGuidance.length === 0 ? [] : ["", designThinkingGuidance]),
       ];
 
       type DesignMessage = {
@@ -2247,7 +2250,7 @@ export function createBlueprintDesignSubagent(
         createdAt: clock(),
       };
       const appendRepairGuidance = (instruction: string): string =>
-        repairThinkingGuidance.length === 0
+        options.reasoning?.enabled === false || repairThinkingGuidance.length === 0
           ? instruction
           : `${instruction}\n\n${repairThinkingGuidance}`;
 
@@ -2298,10 +2301,17 @@ export function createBlueprintDesignSubagent(
           signal.throwIfAborted();
         }
         const attemptTimeoutMs = Math.min(DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS, remainingMs);
+        const isInitialDraft = attempt === 1 && priorDraft === undefined;
+        const attemptReasoning = isInitialDraft
+          ? (options.initialReasoning ?? options.reasoning)
+          : options.reasoning;
+        if (attempt === 1 && attemptReasoning?.enabled !== false && designThinkingGuidance.length > 0) {
+          initialBriefUserMessage.content += `\n\n${designThinkingGuidance}`;
+        }
         attemptsUsed = attempt;
         currentJob = await persistJob({
           ...currentJob,
-          stage: attempt === 1 && priorDraft === undefined ? "generating" : "repairing",
+          stage: isInitialDraft ? "generating" : "repairing",
           attemptsUsed,
           updatedAt: clock(),
         });
@@ -2318,7 +2328,7 @@ export function createBlueprintDesignSubagent(
             tools: [],
             maxOutputTokens: DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS,
             timeoutMs: attemptTimeoutMs,
-            ...(options.reasoning === undefined ? {} : { reasoning: options.reasoning }),
+            ...(attemptReasoning === undefined ? {} : { reasoning: attemptReasoning }),
           },
           signal
         ));
