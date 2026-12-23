@@ -1198,9 +1198,75 @@ it("leaves legacy blueprint metadata and progress untouched when reconciliation 
 });
 
 describe("summarizeObservedSiteForDesign", () => {
+  const observed = (x: number, y: number, z: number, actual: string | null): SpatialBlueprintObservedCell =>
+    ({ x, y, z, status: "observed", actual, empty: actual === "empty" });
+
+  it("distinguishes exposed fluid, cover and solid decks while preserving unconfigured surface scans", () => {
+    const bounds = { min: { x: 0, y: 61, z: 0 }, max: { x: 2, y: 64, z: 0 } };
+    const cells = [
+      observed(0, 63, 0, "stone"), observed(1, 63, 0, "stone"),
+      observed(2, 61, 0, "slate"), observed(2, 62, 0, "liquid"),
+    ];
+    for (const [label, fluidLabels, above, top, cover] of [
+      ["open fluid", ["liquid"], "empty", "62~liqu", undefined],
+      ["clearable cover", ["liquid"], "film", "62~liqu", "film:1@(2,63,0)"],
+      ["solid deck", ["liquid"], "deck", "63:deck", undefined],
+      ["omitted labels", undefined, "empty", "61:slat", "liquid:1@(2,62,0)"],
+      ["empty labels", [], "empty", "61:slat", "liquid:1@(2,62,0)"],
+    ] as const) {
+      const summary = summarizeObservedSiteForDesign(bounds, [...cells, observed(2, 63, 0, above)], {
+        nonSupportingLabels: ["liquid", "film"], fluidLabels,
+      });
+      const lines = summary.split("\n");
+      assert.equal(lines.at(-1), `  z=0: 63:ston 63:ston ${top}`, label);
+      assert.equal(lines.find(line => line.startsWith("Clearable cover")),
+        cover && `Clearable cover / non-supporting cells: ${cover}`, label);
+      assert.equal(summary.includes("Observed fluid surfaces:"), top === "62~liqu", label);
+      assert.equal(summary.includes("Depressions / pits"), top === "61:slat", label);
+      assert.equal(summary.includes("y~fluid"), Boolean(fluidLabels?.length), label);
+    }
+  });
+
+  it("groups only exposed site fluids by count, elevation and label with eight coordinate samples", () => {
+    const summary = summarizeObservedSiteForDesign(
+      { min: { x: 0, y: 61, z: 0 }, max: { x: 4, y: 64, z: 2 } },
+      [
+        observed(3, 63, 0, "brine"), observed(3, 64, 1, "coolant"), observed(3, 64, 2, "brine"),
+        ...[2, 1, 0].flatMap(z => [2, 1, 0].map(x => observed(x, 62, z, "liquid"))),
+        observed(0, 61, 0, "brine"), observed(5, 62, 2, "liquid"),
+        observed(4, 63, 0, "stone"), observed(4, 63, 1, "stone"), observed(4, 61, 2, "slate"),
+      ],
+      { fluidLabels: ["liquid", "coolant", "brine"] },
+    );
+    const lines = summary.split("\n");
+    assert.equal(lines.find(line => line.startsWith("Observed fluid surfaces:")),
+      "Observed fluid surfaces: liquid y=62: 9 cols spanning x=0..2 z=0..2 at " +
+      "(0,62,0), (1,62,0), (2,62,0), (0,62,1), (1,62,1), (2,62,1), (0,62,2), (1,62,2),+1 more" +
+      " | brine y=64: 1 col spanning x=3..3 z=2..2 at (3,64,2)" +
+      " | coolant y=64: 1 col spanning x=3..3 z=1..1 at (3,64,1)" +
+      " | brine y=63: 1 col spanning x=3..3 z=0..0 at (3,63,0)");
+    assert.equal(lines.find(line => line.startsWith("Depressions / pits")),
+      "Depressions / pits below ground y=63 (1 col(s)): (4,61,2:slate)");
+    assert.doesNotMatch(summary, /Elevated mounds|Clearable cover/);
+  });
+
+  it("measures adjacent drops at the apron fluid surface even when the bed is deeper", () => {
+    const bounds = { min: { x: 0, y: 61, z: 0 }, max: { x: 0, y: 63, z: 0 } };
+    for (const [label, y, expected] of [
+      ["level", 63, "1 cols at y=63..63"],
+      ["one step", 62, "1 cols at y=62..62"],
+      ["drop", 61, "1 adjacent pit/drop col(s) below y=62 at (-1,61,0:brine)"],
+    ] as const) {
+      const summary = summarizeObservedSiteForDesign(bounds, [
+        observed(0, 63, 0, "stone"), observed(-1, 60, 0, "slate"), observed(-1, y, 0, "brine"),
+      ], { nonSupportingLabels: ["brine"], fluidLabels: ["brine"] });
+      assert.equal(summary.split("\n").find(line => line.startsWith("Observed perimeter apron")),
+        `Observed perimeter apron (1..2 cells outside siteBounds): ${expected}`, label);
+      assert.doesNotMatch(summary, /Observed fluid surfaces:/, label);
+    }
+  });
+
   it("maps all 399 compound-site columns and distinguishes solid bottoms, open pits, cover and apron drops", () => {
-    const observed = (x: number, y: number, z: number, actual: string | null): SpatialBlueprintObservedCell =>
-      ({ x, y, z, status: "observed", actual, empty: actual === "empty" });
     const summary = summarizeObservedSiteForDesign(
       { min: { x: 0, y: 65, z: 0 }, max: { x: 18, y: 68, z: 20 } },
       [

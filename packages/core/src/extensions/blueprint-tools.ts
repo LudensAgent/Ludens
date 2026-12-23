@@ -1147,10 +1147,13 @@ export function parseSpatialConstructionRoute(
 export interface SummarizeObservedSiteOptions {
   /** Adapter labels for occupied cells that cannot support a foundation. */
   readonly nonSupportingLabels?: readonly string[];
+  /** Surface labels that take precedence over clearable cover. */
+  readonly fluidLabels?: readonly string[];
 }
 
 type DesignColumnSurface = SpatialCellCoord & (
   | { readonly kind: "solid"; readonly mat: string }
+  | { readonly kind: "fluid"; readonly mat: string }
   | { readonly kind: "open_pit" }
 );
 
@@ -1165,6 +1168,8 @@ export function summarizeObservedSiteForDesign(
   const spanZ = max.z - min.z + 1;
   const totalVolume = spanX * spanZ * (max.y - min.y + 1);
   const nonSupporting = new Set(options?.nonSupportingLabels ?? []);
+  const fluids = new Set(options?.fluidLabels ?? []);
+  const isCover = (mat: string) => nonSupporting.has(mat) && !fluids.has(mat);
   const footprint = new Map<string, Map<number, SpatialBlueprintObservedCell>>();
   const apron = new Map<string, Map<number, SpatialBlueprintObservedCell>>();
   const materials = new Map<string, { count: number; samples: string[] }>();
@@ -1202,19 +1207,20 @@ export function summarizeObservedSiteForDesign(
     column: ReadonlyMap<number, SpatialBlueprintObservedCell>
   ): DesignColumnSurface | undefined => {
     let lowestEmpty: SpatialBlueprintObservedCell | undefined;
-    let hasSolid = false;
+    let hasSurfaceMaterial = false;
     for (const cell of [...column.values()].sort((a, b) => b.y - a.y)) {
       if (cell.empty) {
         lowestEmpty = cell;
-      } else if (cell.actual !== null && !nonSupporting.has(cell.actual)) {
-        hasSolid = true;
+      } else if (cell.actual !== null && !isCover(cell.actual)) {
+        hasSurfaceMaterial = true;
         const above = column.get(cell.y + 1);
-        if (!above || above.empty || (above.actual !== null && nonSupporting.has(above.actual))) {
-          return { x: cell.x, y: cell.y, z: cell.z, kind: "solid", mat: cell.actual };
+        if (!above || above.empty || (above.actual !== null && isCover(above.actual))) {
+          const kind = fluids.has(cell.actual) ? "fluid" : "solid";
+          return { x: cell.x, y: cell.y, z: cell.z, kind, mat: cell.actual };
         }
       }
     }
-    if (!hasSolid && lowestEmpty) {
+    if (!hasSurfaceMaterial && lowestEmpty) {
       return { x: lowestEmpty.x, y: lowestEmpty.y, z: lowestEmpty.z, kind: "open_pit" };
     }
     return undefined;
@@ -1222,6 +1228,7 @@ export function summarizeObservedSiteForDesign(
 
   const surfaces = new Map<string, DesignColumnSurface>();
   const columnTops = new Map<number, Array<{ x: number; z: number; mat: string }>>();
+  const fluidTops = new Map<string, { mat: string; y: number; cols: DesignColumnSurface[] }>();
   for (const [key, column] of footprint) {
     const surface = readSurface(column);
     if (!surface) continue;
@@ -1230,6 +1237,12 @@ export function summarizeObservedSiteForDesign(
       const level = columnTops.get(surface.y) ?? [];
       level.push(surface);
       columnTops.set(surface.y, level);
+    } else if (surface.kind === "fluid" && surface.y >= min.y) {
+      const { mat, y } = surface;
+      const groupKey = `${y}:${mat}`;
+      const group = fluidTops.get(groupKey) ?? { mat, y, cols: [] };
+      group.cols.push(surface);
+      fluidTops.set(groupKey, group);
     }
   }
 
@@ -1240,7 +1253,7 @@ export function summarizeObservedSiteForDesign(
   if (rankedMaterials.length > 0) {
     const topMats = rankedMaterials.slice(0, 10).map(([mat, { count }]) => `${mat}:${count}`);
     lines.push(`Observed materials: ${topMats.join(", ")}`);
-    const cover = rankedMaterials.filter(([mat]) => nonSupporting.has(mat));
+    const cover = rankedMaterials.filter(([mat]) => isCover(mat));
     if (cover.length > 0) {
       const labels = cover.slice(0, 8).map(([mat, { count, samples }]) =>
         `${mat}:${count}@${samples.slice(0, 3).join(",")}`
@@ -1249,20 +1262,41 @@ export function summarizeObservedSiteForDesign(
       lines.push(`Clearable cover / non-supporting cells: ${labels.join(" | ")}`);
     }
   }
+  const span = (cols: readonly Pick<SpatialCellCoord, "x" | "z">[]) => {
+    let minX = cols[0]!.x;
+    let maxX = minX;
+    let minZ = cols[0]!.z;
+    let maxZ = minZ;
+    for (const col of cols) {
+      if (col.x < minX) minX = col.x;
+      if (col.x > maxX) maxX = col.x;
+      if (col.z < minZ) minZ = col.z;
+      if (col.z > maxZ) maxZ = col.z;
+    }
+    return `spanning x=${minX}..${maxX} z=${minZ}..${maxZ}`;
+  };
+  const coordinates = (entries: DesignColumnSurface[], limit: number, includeMaterial = true) => {
+    const samples = entries.sort((a, b) => a.z - b.z || a.x - b.x).slice(0, limit).map(cell =>
+      cell.kind === "open_pit"
+        ? `(${cell.x},<${cell.y},${cell.z}:open_pit)`
+        : `(${cell.x},${cell.y},${cell.z}${includeMaterial ? `:${cell.mat}` : ""})`
+    );
+    return samples.join(", ") + (entries.length > limit ? `,+${entries.length - limit} more` : "");
+  };
+  if (fluidTops.size > 0) {
+    const groups = [...fluidTops.values()]
+      .sort((a, b) => b.cols.length - a.cols.length || b.y - a.y || a.mat.localeCompare(b.mat))
+      .map(({ mat, y, cols }) =>
+        `${mat} y=${y}: ${cols.length} ${cols.length === 1 ? "col" : "cols"} ${span(cols)} at ${coordinates(cols, 8, false)}`
+      );
+    lines.push(`Observed fluid surfaces: ${groups.join(" | ")}`);
+  }
   const levels = [...columnTops.entries()].sort((a, b) => b[0] - a[0]).slice(0, 6);
   if (levels.length > 0) {
     lines.push("Observed exposed top surfaces by elevation y:");
     for (const [y, cols] of levels) {
-      let minX = cols[0]!.x;
-      let maxX = minX;
-      let minZ = cols[0]!.z;
-      let maxZ = minZ;
       const mats = new Map<string, number>();
       for (const col of cols) {
-        if (col.x < minX) minX = col.x;
-        if (col.x > maxX) maxX = col.x;
-        if (col.z < minZ) minZ = col.z;
-        if (col.z > maxZ) maxZ = col.z;
         mats.set(col.mat, (mats.get(col.mat) ?? 0) + 1);
       }
       const dominant = [...mats.entries()]
@@ -1270,13 +1304,11 @@ export function summarizeObservedSiteForDesign(
         .slice(0, 4)
         .map(([m, c]) => `${m}:${c}`)
         .join(",");
-      lines.push(
-        `  y=${y}: ${cols.length} cols spanning x=${minX}..${maxX} z=${minZ}..${maxZ} (${dominant})`
-      );
+      lines.push(`  y=${y}: ${cols.length} cols ${span(cols)} (${dominant})`);
     }
   }
   const minorityCoords = [...materials]
-    .filter(([mat, { count }]) => count <= 20 && !nonSupporting.has(mat))
+    .filter(([mat, { count }]) => count <= 20 && !nonSupporting.has(mat) && !fluids.has(mat))
     .sort((a, b) => a[1].count - b[1].count)
     .slice(0, 24)
     .map(([mat, { count, samples }]) =>
@@ -1288,20 +1320,14 @@ export function summarizeObservedSiteForDesign(
 
   const modalGroundY = [...columnTops]
     .sort(([yA, colsA], [yB, colsB]) => colsB.length - colsA.length || yA - yB)[0]?.[0];
-  const coordinates = (entries: DesignColumnSurface[], limit: number) => {
-    const samples = entries.sort((a, b) => a.z - b.z || a.x - b.x).slice(0, limit).map(cell =>
-      cell.kind === "solid"
-        ? `(${cell.x},${cell.y},${cell.z}:${cell.mat})`
-        : `(${cell.x},<${cell.y},${cell.z}:open_pit)`
-    );
-    return samples.join(", ") + (entries.length > limit ? `,+${entries.length - limit} more` : "");
-  };
   if (modalGroundY !== undefined) {
     // Air observed only above ground leaves support unresolved in both the pit list and the heightmap.
     for (const [key, surface] of surfaces) {
       if (surface.kind === "open_pit" && surface.y > modalGroundY) surfaces.delete(key);
     }
-    const pits = [...surfaces.values()].filter(cell => cell.kind === "open_pit" || cell.y < modalGroundY);
+    const pits = [...surfaces.values()].filter(cell =>
+      cell.kind === "open_pit" || (cell.kind === "solid" && cell.y < modalGroundY)
+    );
     const mounds = [...surfaces.values()].filter(cell => cell.kind === "solid" && cell.y > modalGroundY);
     if (pits.length > 0) {
       lines.push(`Depressions / pits below ground y=${modalGroundY} (${pits.length} col(s)): ${coordinates(pits, 24)}`);
@@ -1318,15 +1344,15 @@ export function summarizeObservedSiteForDesign(
     for (const column of apron.values()) {
       const surface = readSurface(column);
       if (!surface) continue;
-      if (surface.kind === "solid") {
+      if (surface.kind !== "open_pit") {
         minApronY = Math.min(minApronY, surface.y);
         maxApronY = Math.max(maxApronY, surface.y);
         measured += 1;
       }
       if (modalGroundY === undefined) continue;
-      const drop = surface.kind === "solid"
-        ? surface.y <= modalGroundY - 2
-        : column.get(modalGroundY)?.empty && column.get(modalGroundY - 1)?.empty;
+      const drop = surface.kind === "open_pit"
+        ? column.get(modalGroundY)?.empty && column.get(modalGroundY - 1)?.empty
+        : surface.y <= modalGroundY - 2;
       if (drop) apronPits.push(surface);
     }
     const prefix = "Observed perimeter apron (1..2 cells outside siteBounds): ";
@@ -1341,14 +1367,16 @@ export function summarizeObservedSiteForDesign(
   }
 
   if (spanX * spanZ <= 1024) {
-    lines.push(`Top-surface heightmap (rows z=${min.z}..${max.z}, cols x=${min.x}..${max.x}; y:mat, pit<lowest observed empty y, ~ if support unresolved, ? if unobserved):`);
+    const fluidLegend = fluids.size > 0 ? " y~fluid," : "";
+    lines.push(`Top-surface heightmap (rows z=${min.z}..${max.z}, cols x=${min.x}..${max.x}; y:mat,${fluidLegend} pit<lowest observed empty y, ~ if support unresolved, ? if unobserved):`);
     for (let z = min.z; z <= max.z; z += 1) {
       const row: string[] = [];
       for (let x = min.x; x <= max.x; x += 1) {
         const key = `${x},${z}`;
         const surface = surfaces.get(key);
         if (!surface) row.push(footprint.has(key) ? "~" : "?");
-        else row.push(surface.kind === "solid" ? `${surface.y}:${surface.mat.slice(0, 4)}` : `pit<${surface.y}`);
+        else if (surface.kind === "open_pit") row.push(`pit<${surface.y}`);
+        else row.push(`${surface.y}${surface.kind === "fluid" ? "~" : ":"}${surface.mat.slice(0, 4)}`);
       }
       lines.push(`  z=${z}: ${row.join(" ")}`);
     }
@@ -3626,7 +3654,7 @@ export interface BlueprintCultivationSummary {
   readonly observedSubstrateCount: number;
   readonly bareCount: number;
   readonly bareCoords: readonly SpatialCellCoord[];
-  /** Shared substrate label when all observed bare cells use one substrate (for example `"farmland"`). */
+  /** Shared substrate label when all observed bare cells use one substrate. */
   readonly bareSubstrateLabel?: string;
   /** Declared planting items compatible with the observed bare substrate(s). */
   readonly plantableItems: readonly string[];

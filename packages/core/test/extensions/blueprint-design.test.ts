@@ -115,13 +115,23 @@ test("exposes all operations and inputs within the prefix budget", () => {
   const tool = createBlueprintDesignTool({
     store, model: fakeModel([]).provider, modelName: "test",
   });
-  const properties = tool.parameters.properties as Record<string, { enum?: string[] }>;
+  const properties = tool.parameters.properties as Record<string, { enum?: string[]; description?: string }>;
   assert.deepEqual(properties.operation?.enum, ["design", "status", "list_jobs", "cancel"]);
   assert.deepEqual(Object.keys(properties).sort(), [
     "operation", "jobId", "blueprintId", "intent", "siteBounds", "availableMaterials",
     "constraints", "actorPosition",
   ].sort());
   assert.match(tool.description, /quick background spatial layout helper/i);
+  assert.match(tool.description, /for any multi-cell layout/);
+  assert.doesNotMatch(tool.description, /small or large/i);
+  for (const [name, description] of [
+    ["intent", "Brief goal and functional scale of the layout (for cultivated plots or production facilities, size to target yield rather than starter input/seed stock; substrate can be populated gradually)."],
+    ["siteBounds", "Integer world bounds (volume <=32768) with 1–2 cell margin, observed pit depth, and headroom; prefer well-observed open, low-relief terrain over heavily occluded areas."],
+    ["availableMaterials", "Optional list of currently available material/tool labels to guide palette selection."],
+    ["constraints", "Optional hard environmental, material, or layout constraints (avoid capping reusable plot or facility size to current starter input/seed stock)."],
+  ] as const) {
+    assert.equal(properties[name]?.description, description, name);
+  }
   assert.match(tool.description, /while you keep playing/i);
   assert.equal(tool.timeoutMs, 30_000);
   assert.equal(DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS, 600_000);
@@ -133,7 +143,8 @@ test("exposes all operations and inputs within the prefix budget", () => {
   assert.match(tool.description, /blueprint__plan/);
   assert.match(tool.description, /auto-notifies on completion or failure/i);
   const chars = JSON.stringify(tool).length;
-  assert.ok(chars <= 1800, `tool definition is ${chars} characters`);
+  // Four serialized descriptions add 656 characters and the shorter tool summary saves 15.
+  assert.ok(chars <= 1800 + 656 - 15, `tool definition is ${chars} characters`);
 
   const [planWithoutDefine] = createBlueprintTools({ store, allowManualDefine: false });
   assert.match(
@@ -1116,6 +1127,39 @@ test("blueprint__design rejects equivalent groups containing a transformation ta
       equivalentMaterialGroups: [{ members: ["soil", "tilled_soil"] }],
     },
   }), { name: "BlueprintInputError", message: /inPlaceTransformations target "tilled_soil"/ });
+});
+
+test("blueprint__design keeps fluid and occlusion guidance separate from observed site facts across repairs", async (t) => {
+  const { provider, requests } = fakeModel(["{}", panelDesign]);
+  const designer = makeDesigner({
+    store: createInMemorySpatialBlueprintStore(), model: provider, modelName: "test",
+    domainSpec: {
+      domainId: "test.geometry", representation: "voxel-3d", designPrompt: "Panels are solid.",
+      nonSupportingLabels: ["coolant"], fluidLabels: ["coolant"],
+    },
+    readObservedRegion: async () => [
+      { x: 0, y: 0, z: 0, status: "observed", actual: "stone", empty: false },
+      { x: 0, y: -1, z: 0, status: "occluded", actual: null, empty: false },
+      { x: 1, y: -1, z: 0, status: "observed", actual: "coolant", empty: false },
+      { x: 1, y: -2, z: 0, status: "observed", actual: "slate", empty: false },
+    ],
+  });
+  t.after(() => designer.dispose());
+  await startDesign(designer.tool, {
+    ...panelRequest, siteBounds: { min: { x: 0, y: -2, z: 0 }, max: { x: 1, y: 0, z: 0 } },
+  });
+  const { job } = await designer.completed;
+  assert.equal(job.status, "completed", job.errorMessage);
+  const [system, brief] = requests[0]!.messages;
+  assert.equal(brief!.role, "user");
+  assert.match(brief!.content!, /Observed fluid surfaces: coolant .*\(1,-1,0\)/);
+  assert.match(brief!.content!, /^  z=0: 0:ston -1~cool$/m);
+  assert.doesNotMatch(brief!.content!, /Clearable cover|Depressions \/ pits/);
+  assert.equal(system!.role, "system");
+  assert.match(system!.content!, /observed solid ground.*intact.*below.*\(\?\).*occluded/i);
+  assert.match(system!.content!, /y~fluid.*fluid surface.*dry pit/i);
+  assert.doesNotMatch(system!.content!, /coolant/);
+  assert.deepEqual(requests[1]!.messages.slice(0, 2), [system, brief], "repair preserves the prompt prefix");
 });
 
 test("blueprint__design invokes isolated subagent with domainPrompt, repairs domain errors once, and saves resumable route", async () => {

@@ -490,7 +490,7 @@ export interface BlueprintDesignDomainSpec {
   readonly designPrompt: string;
   /** Observed domain labels for cover that provides no structural support. */
   readonly nonSupportingLabels?: readonly string[];
-  /** Observed fluid surfaces excluded from apron grading. */
+  /** Observed fluid surfaces reported in site scans and excluded from apron grading. */
   readonly fluidLabels?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
   readonly equivalentMaterialGroups?: readonly BlueprintEquivalentMaterialGroup[];
@@ -1321,7 +1321,9 @@ function buildDesignSystemPrompt(
     "Design a structurally complete 3D integer-cell layout within siteBounds. Match the footprint, height, functional spaces and multi-material composition requested in Design intent. Size each space for its intended use and assign available materials to their roles within the Agent's constraints.",
     "Match refinement to Design intent: keep shelters/utility/repairs compact, and give dwellings/camps/landmarks clear hierarchy (base/plinth, corner/beam frame, infill with recessed openings, stepped or overhanging roof silhouette), a welcoming transition at main entrances, purposeful interior functional zones, and subtle exterior accents within siteBounds.",
     "You cannot execute game actions, mutate the world, or alter the Agent's goal.",
-    "Inspect the ground heightmap, depressions/pits, clearable cover and perimeter apron drops. Flag out-of-bounds perimeter drops and assumptions about unobserved terrain in route.warnings.",
+    "Inspect the ground heightmap, depressions/pits, clearable cover and perimeter apron drops.",
+    "Treat observed solid ground as intact even if the cell below is unobserved (?) or occluded, and read y~fluid as a fluid surface distinct from a dry pit.",
+    "Flag out-of-bounds perimeter drops and assumptions about unobserved terrain in route.warnings.",
     `Keep all 1..${MAX_LARGE_BLUEPRINT_CELLS} expanded unique cells inside siteBounds. Use exact domain labels for solids, fluids and features, and "empty" for required clearance and openings.`,
     "Use compact inclusive box regions[] and point cells[] (or [x,y,z,expect,phaseId,role?]); optional properties/role allowed. Later entries overwrite earlier ones. Prefer four explicit perimeter wall regions over hollow:true (hollow:true fills all six faces). Order regions[]: (1) exterior clearance collar, (2) continuous solid floor, (3) perimeter walls, (4) interior \"empty\" headroom AFTER all wall regions, (5) doorway/opening cutouts (>=1x2, AFTER walls), (6) roof, (7) interior features (leaving doorway approach/exit clear).",
     'For repairs, extensions or new walkable access (stairs, ramps, walkways, bridges, landings) to an existing structure, portal or threshold, include retained structure, frame and walkway cells inside siteBounds in regions[] or cells[]. Initial reconciliation matches existing cells at zero build cost and keeps them in completionBaseline for future damage patrol. Tag rough pit backfill and observed subgrade footing with "role": "subgrade". Do not declare unobserved underground "role": "subgrade" layers beneath already-observed solid ground unless the cell directly above is planned "empty".',
@@ -1418,11 +1420,13 @@ const BLUEPRINT_DESIGN_PARAMETERS: Record<string, unknown> = {
     },
     intent: {
       type: "string",
+      description: "Brief goal and functional scale of the layout (for cultivated plots or production facilities, size to target yield rather than starter input/seed stock; substrate can be populated gradually).",
       minLength: 1,
       maxLength: 1_000,
     },
     siteBounds: {
       type: "object",
+      description: `Integer world bounds (volume <=${MAX_DESIGN_SITE_VOLUME}) with 1–2 cell margin, observed pit depth, and headroom; prefer well-observed open, low-relief terrain over heavily occluded areas.`,
       properties: {
         min: {
           type: "object",
@@ -1450,11 +1454,13 @@ const BLUEPRINT_DESIGN_PARAMETERS: Record<string, unknown> = {
     },
     availableMaterials: {
       type: "array",
+      description: "Optional list of currently available material/tool labels to guide palette selection.",
       maxItems: 32,
       items: { type: "string", minLength: 1, maxLength: 80 },
     },
     constraints: {
       type: "array",
+      description: "Optional hard environmental, material, or layout constraints (avoid capping reusable plot or facility size to current starter input/seed stock).",
       maxItems: 16,
       items: { type: "string", minLength: 1, maxLength: 240 },
     },
@@ -1716,7 +1722,7 @@ export function createBlueprintDesignSubagent(
   const tool: RegisteredTool = {
     name: BLUEPRINT_TOOL_NAMES.design,
     description:
-      `Quick background spatial layout helper — pass blueprintId, a brief intent, and siteBounds (volume <=${MAX_DESIGN_SITE_VOLUME}) for any small or large multi-cell layout (cultivated plot, enclosure, path/stair, site grading, or shelter/building). ` +
+      `Quick background spatial layout helper — pass blueprintId, a brief intent, and siteBounds (volume <=${MAX_DESIGN_SITE_VOLUME}) for any multi-cell layout (cultivated plot, enclosure, path/stair, site grading, or shelter/building). ` +
       `Runs in the background while you keep playing, reconciles existing blocks, and saves a ready-to-use plan (<=${MAX_LARGE_BLUEPRINT_CELLS} cells) for blueprint__plan. ` +
       "Auto-notifies on completion or failure (do not poll status); status, list_jobs, and cancel are optional.",
     parameters: BLUEPRINT_DESIGN_PARAMETERS,
@@ -2198,7 +2204,10 @@ export function createBlueprintDesignSubagent(
       const siteSummary = summarizeObservedSiteForDesign(
         siteBounds,
         observedCells,
-        { nonSupportingLabels: options.domainSpec?.nonSupportingLabels }
+        {
+          nonSupportingLabels: options.domainSpec?.nonSupportingLabels,
+          fluidLabels: options.domainSpec?.fluidLabels,
+        }
       );
 
       const briefLines: string[] = [
