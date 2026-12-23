@@ -184,6 +184,59 @@ describe("blueprint cultivation", () => {
     assert.equal(bounded.bareCoords.length, 32);
   });
 
+  it("excludes harvest and rotation from structural damage while retaining the plot infrastructure", () => {
+    const crop = { x: 0, y: 1, z: 0, expect: "grain" };
+    const substrate = { x: 0, y: 0, z: 0, expect: "seedbed" };
+    const fluid = { x: 1, y: 0, z: 0, expect: "liquid" };
+    const panel = { x: 2, y: 0, z: 0, expect: "panel" };
+    const record = parseSpatialBlueprintRecord({
+      blueprintId: "plot", revision: 1, title: "Plot", status: "completed", updatedAt: 1,
+      cells: [crop, substrate, fluid, panel],
+    });
+    const options = {
+      cultivationRules: compileBlueprintCultivationRules({ ...rules, substrateLabels: ["seedbed"] }),
+      inPlaceTransformations: compileBlueprintInPlaceTransformations([{ from: ["loam"], to: "seedbed" }]),
+      fluidLabels: new Set(["liquid"]),
+    };
+    for (const [label, target, actual, breaches, status] of [
+      ["harvest", crop, "empty", 0, undefined],
+      ["rotation", crop, "shoot", 0, undefined],
+      ["reverted substrate", substrate, "loam", 1, "in_progress"],
+      ["lost fluid", fluid, "empty", 1, "in_progress"],
+      ["missing panel", panel, "empty", 1, "in_progress"],
+    ] as const) {
+      const observed = [{ ...target, status: "observed", actual, empty: actual === "empty" }];
+      const audit = auditBlueprintIntegrity(record, observed, options);
+      assert.equal(audit.breachedSolidCount, breaches, label);
+      assert.equal(audit.baselineSolidCount, 3, label);
+      assert.equal(audit.degraded, status !== undefined, label);
+      assert.equal(audit.progress?.status, status, label);
+    }
+  });
+
+  it("preserves completion after harvest only for configured crop targets", async () => {
+    const blueprintId = "plot";
+    const cells = [
+      { x: 0, y: 0, z: 0, expect: "seedbed" },
+      { x: 0, y: 1, z: 0, expect: "grain" },
+    ];
+    for (const [label, cultivationRules, status] of [
+      ["declared crop", { ...rules, substrateLabels: ["seedbed"] }, "completed"],
+      ["no domain rules", undefined, "in_progress"],
+    ] as const) {
+      const store = createInMemorySpatialBlueprintStore();
+      const [plan] = createBlueprintTools({ store, cultivationRules });
+      const observed = cells.map((cell) => ({ ...cell, actual: cell.expect }));
+      parseBody(await plan!.handler({ operation: "define", blueprintId, title: "Plot", cells, observed }, CTX));
+      assert.equal((await store.get(blueprintId))?.status, "completed", label);
+      const result = parseBody<{ status: string }>(await plan!.handler({
+        operation: "reconcile", blueprintId, observed: [{ ...cells[1], actual: "empty" }],
+      }, CTX));
+      assert.equal(result.status, status, label);
+      assert.equal((await store.get(blueprintId))?.status, status, label);
+    }
+  });
+
   it("reports a bounded sample of minor clearance defects until patrol reopens the facility", () => {
     const cells = Array.from({ length: 60 }, (_, x) => ({ x, y: 0, z: 0, expect: "empty" }));
     const record = parseSpatialBlueprintRecord({ blueprintId: "court", title: "Court", revision: 1, status: "completed", updatedAt: 1, cells });
@@ -2898,10 +2951,40 @@ describe("blueprint__plan", () => {
         assert.partialDeepStrictEqual(batch[1], { ...missing, support: { x: 3, y: 3, z: 0 } }, label);
       }
       if (inPlace) {
-        assert.match(hint, /convert transform_in_place cells directly without clearing them to empty first/, label);
+        assert.match(hint, /transform_in_place.*without raw block placement or clearing to empty first/, label);
       } else {
         assert.match(hint, /Clear stage:/, label);
       }
+    }
+  });
+
+  it("describes only the interactions in the current next_batch placement steps", async () => {
+    const [plan] = createBlueprintTools({
+      store: createInMemorySpatialBlueprintStore(), fluidLabels: ["liquid"],
+      inPlaceTransformations: [{ from: ["loam"], to: "seedbed" }],
+    });
+    const blueprintId = "interaction-hints";
+    const cells = ["seedbed", "liquid", "panel"].map((expect, x) => ({ x, y: 1, z: 0, expect }));
+    parseBody(await plan!.handler({ operation: "define", blueprintId, title: "Plot", cells }, CTX));
+    for (const [label, surface, fluid, maxCells, targets, transformHint, fluidHint] of [
+      ["plain solid", "seedbed", "liquid", 3, ["panel"], false, false],
+      ["in-place conversion", "loam", "liquid", 3, ["seedbed", "panel"], true, false],
+      ["fluid placement", "seedbed", "empty", 3, ["liquid", "panel"], false, true],
+      ["both interactions", "loam", "empty", 3, ["seedbed", "liquid", "panel"], true, true],
+      ["fluid beyond batch limit", "loam", "empty", 1, ["seedbed"], true, false],
+      ["clearing a fluid site", "loam", "debris", 3, ["liquid"], false, false],
+    ] as const) {
+      const observed = [surface, fluid, "empty"].flatMap((actual, x) => [
+        { x, y: 1, z: 0, actual }, { x, y: 0, z: 0, actual: "support" },
+      ]);
+      const { batch, hint } = parseBody<{ batch: Array<{ expect: string }>; hint: string }>(
+        await plan!.handler({ operation: "next_batch", blueprintId, observed, maxCells }, CTX),
+      );
+      assert.deepEqual(batch.map(({ expect }) => expect), targets, label);
+      if (transformHint) assert.match(hint, /transform_in_place.*tool or item in place/, label);
+      else assert.doesNotMatch(hint, /transform_in_place|tool or item/, label);
+      if (fluidHint) assert.match(hint, /fluid targets.*fluid item or container.*solid block placement/i, label);
+      else assert.doesNotMatch(hint, /fluid|container/i, label);
     }
   });
 
@@ -3225,6 +3308,33 @@ describe("blueprint__plan", () => {
         assert.deepEqual(result.candidateVantages, reachable ? [{ x: 0, y: 68, z: 0, reachableTargets: 1 }] : undefined);
         assert.equal(result.unobservedCount, label === "overhead cleanup" ? 0 : 1);
       });
+    }
+  });
+
+  it("prefers comfortable reach on ties but retains borderline placement and cleanup vantages", async () => {
+    const borderline = { x: -4, y: 1, z: 0, reachableTargets: 1, distanceFromActor: 4 };
+    const comfortable = { x: -3, y: 1, z: 0, reachableTargets: 1, distanceFromActor: 5 };
+    // At x = -4 the visible faces are about 4.05 and 3.97 units away, both inside 4.2 but beyond 3.7.
+    for (const [label, y, expect, actual, stances, expected, reachLimit] of [
+      ["placement tie", 2, "panel", "empty", [-4, -3], [comfortable, borderline]],
+      ["cleanup tie", 4, "empty", "debris", [-4, -3], [comfortable, borderline]],
+      ["both comfortable at longer reach", 2, "panel", "empty", [-4, -3], [borderline, comfortable], 4.6],
+      ["only borderline placement", 2, "panel", "empty", [-4], [borderline]],
+      ["only borderline cleanup", 4, "empty", "debris", [-4], [borderline]],
+    ] as const) {
+      const { tool } = toolWithClock();
+      const blueprintId = "reach-margin";
+      const target = { x: 0, y, z: 0, expect };
+      parseBody(await tool.handler({ operation: "define", blueprintId, title: label, cells: [target] }, CTX));
+      const result = parseBody<{ candidateVantages: unknown[] }>(await tool.handler({
+        operation: "next_batch", blueprintId, reachLimit,
+        actorPosition: { x: -7.5, y: 1, z: 0.5 }, actorEyePosition: { x: -7.5, y: 2.62, z: 0.5 },
+        observed: [
+          { ...target, actual }, { x: 0, y: 1, z: 0, actual: "support" },
+          ...stances.flatMap((x) => [0, 1, 2].map((y) => ({ x, y, z: 0, actual: y === 0 ? "floor" : "empty" }))),
+        ],
+      }, CTX));
+      assert.deepEqual(result.candidateVantages, expected, label);
     }
   });
 
@@ -5505,7 +5615,7 @@ describe("blueprint__plan", () => {
       ];
       const res = parseBody<{
         candidateVantages?: Array<{ y: number; reachableTargets: number }>;
-        stepReachableVantage?: { x: number; y: number; z: number; reachableTargets: number };
+        stepReachableVantage?: { x: number; y: number; z: number; reachableTargets: number; distanceFromActor: number };
         hint: string;
       }>(await tool!.handler({
         operation: "next_batch", blueprintId: "elevated_vantages", observed,
@@ -5513,7 +5623,7 @@ describe("blueprint__plan", () => {
       }, CTX));
       assert.equal(res.candidateVantages?.length, 3);
       assert.ok(res.candidateVantages!.every((v) => v.y === 74));
-      assert.partialDeepStrictEqual(res.stepReachableVantage, { x: 9, y: 70, z: 10, reachableTargets: 1 });
+      assert.deepEqual(res.stepReachableVantage, { x: 9, y: 70, z: 10, reachableTargets: 1, distanceFromActor: 9 });
       assert.match(res.hint, /stepReachableVantage/);
     });
 
