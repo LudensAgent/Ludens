@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Development rules (AGENTS.md)
+    url: https://github.com/LudensAgent/Ludens/blob/main/AGENTS.md
+    about: Project boundaries, agent autonomy constraints, and workflow rules.
+  - name: Architecture decisions (docs/adr)
+    url: https://github.com/LudensAgent/Ludens/tree/main/docs/adr
+    about: Accepted design decisions and their rationale.

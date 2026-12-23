@@ -1,0 +1,61 @@
+name: Agent behavior
+description: The framework runs, but the agent does something undesirable.
+title: "[Behavior] "
+labels: ["agent-behavior"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this when Ludens runs without errors but the agent's behavior is off.
+        Note: `AGENTS.md` deliberately leaves goals, strategies, and trade-offs to the agent — a surprising choice is not necessarily a bug, but it is still worth reporting.
+        English or 中文, both are fine.
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Behavior type
+      description: What kind of problem is this?
+      options:
+        - Stuck / looping
+        - Wrong goal or plan
+        - Tool or skill misuse
+        - Memory / session inconsistency
+        - Autonomy boundary
+        - Cost or latency
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What did it do?
+      description: What it was trying to do, what it actually did, and what seems wrong or what you expected instead.
+      placeholder: |
+        Goal / input: ...
+        It did: ...
+        Expected / seems wrong because: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Model and adapter matter most for behavior reports. Write unknown if you are unsure.
+      value: |
+        - Commit / branch:
+        - Model / provider:
+        - Game adapter:
+        - Node / OS:
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Log excerpt, session export, screenshot, or how often it happens. Leave blank if you have none.
+      render: text
+    validations:
+      required: false
