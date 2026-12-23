@@ -82,7 +82,11 @@ export const DEFAULT_DESIGN_SUBAGENT_TIMEOUT_MS = 600_000;
 /** Model request timeout cap in milliseconds for each design attempt. */
 export const DEFAULT_DESIGN_ATTEMPT_TIMEOUT_MS = 300_000;
 export const DEFAULT_DESIGN_THINKING_GUIDANCE =
-  "Thinking budget (STRICT): Keep internal reasoning under ~80 words (max 4 short bullets: footprint/silhouette, architectural hierarchy & lived-in details matching intent, 3-5 phases, bounds/support/access). Never enumerate coordinates cell-by-cell or debate alternatives; emit the single JSON object immediately.";
+  'Hidden reasoning ONLY (Thinking budget STRICT <=120 words, max 4 short plain-prose sentences; NEVER self-debate, second-guess, or verify cell-by-cell with "wait", "actually", "hmm", "maybe", "let me check", or "recheck").\n' +
+  "Sentence 1: pick footprint, dominant surface y, and silhouette matching Design intent.\n" +
+  "Sentence 2: state compact box regions[], architectural hierarchy & lived-in details matching intent, and functional zones.\n" +
+  "Sentence 3: state 3-5 ordered phases, clearance/support/access, and unobstructed vantages.\n" +
+  "Sentence 4: STOP thinking immediately and emit the single valid JSON object.";
 export const DEFAULT_DESIGN_REPAIR_THINKING_GUIDANCE =
   "Hidden reasoning ONLY (STRICT <=50 words, max 2 short sentences; NEVER self-debate or redesign).\n" +
   "Sentence 1: exact region/cell/phase change fixing each listed error.\n" +
@@ -1313,7 +1317,7 @@ function buildDesignSystemPrompt(
 ): string {
   const generic = [
     "You are an isolated L5 Spatial Blueprint Architect subagent.",
-    "Keep internal reasoning brief. Plan with box regions[] bounds and emit the compact JSON object promptly.",
+    "Keep internal reasoning brief and one-way without self-debate or cell-by-cell checking. Plan with box regions[] bounds and emit the compact JSON object promptly.",
     "Design a structurally complete 3D integer-cell layout within siteBounds. Match the footprint, height, functional spaces and multi-material composition requested in Design intent. Size each space for its intended use and assign available materials to their roles within the Agent's constraints.",
     "Match refinement to Design intent: keep shelters/utility/repairs compact, and give dwellings/camps/landmarks clear hierarchy (base/plinth, corner/beam frame, infill with recessed openings, stepped or overhanging roof silhouette), a welcoming transition at main entrances, purposeful interior functional zones, and subtle exterior accents within siteBounds.",
     "You cannot execute game actions, mutate the world, or alter the Agent's goal.",

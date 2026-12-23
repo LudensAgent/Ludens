@@ -438,7 +438,7 @@ export interface CreateSessionRuntimeInput {
    * observe subagent JSON/text outputs. Defaults to `model`.
    */
   readonly blueprintModel?: ModelProvider;
-  /** Overrides the architect's low reasoning effort or the deliberate profile's explicit disablement. */
+  /** Overrides the architect's default high reasoning effort or the deliberate profile's explicit disablement. */
   readonly blueprintReasoning?: ReasoningRequest;
   /** Receives a persisted terminal job and its blueprint on success. Shutdown suppresses delivery. */
   readonly onBlueprintDesignCompleted?: (record: BlueprintDesignJobRecord, blueprint?: SpatialBlueprintRecord) => void;
@@ -911,7 +911,7 @@ function resolveCarriedPlantables(
     .map((item) => ({ item, count: carried.get(item) ?? 0 }))
     .filter(({ count }) => count > 0)
     .sort((a, b) => b.count - a.count)
-    .slice(0, 3);
+    .slice(0, 6);
 }
 
 function formatBlueprintCultivationDetails(
@@ -1181,11 +1181,11 @@ export function createSpatialDwellTracker(
       const elevationNote =
         blueprintsEnabled &&
         (maxY - minY >= 2 || (anchor !== undefined && Math.abs(Math.round(anchor.coord[1] - y)) >= 2))
-          ? " Single-column vertical stacking lifts one stance in place while leaving a solid column in the path; reusable multi-trip elevation transitions use stepped 1-cell treads with clear overhead headroom."
+          ? " Single-column vertical stacking lifts one stance in place but leaves a pillar in the path. Reusable routes can use stepped 1-cell treads with clear overhead headroom."
           : "";
       const siteBoundsClause = blueprintsEnabled ? `; ${siteBounds}` : "";
       const blueprintOption = blueprintsEnabled
-        ? "blueprint__design for stairs/ramp/bridge/landing pad on bounded siteBounds, "
+        ? "blueprint__design for access, "
         : "";
       return {
         signal: {
@@ -1382,7 +1382,7 @@ function resolveBlueprintDesignerReasoning(
 ): ReasoningRequest {
   if (explicit !== undefined) return explicit;
   if (deliberate?.enabled === false) return { enabled: false };
-  return { enabled: true, effort: "low" };
+  return { enabled: true, effort: "high" };
 }
 
 const MAX_COMPACT_ENUM_VALUES = 12;
@@ -2780,7 +2780,9 @@ export async function createSessionRuntime(
                 : `${identity} status=${job.status} stage=${job.stage} errorCode=${errorCode}${errorMessage ? ` ${errorMessage}` : ""}`;
               const hint = completed
                 ? 'Blueprint saved; call blueprint__plan({ operation: "next_batch", blueprintId }) to inspect/execute reachable phase steps.'
-                : 'Inspect via blueprint__design({ operation: "status", jobId }) before retrying with adjusted siteBounds/constraints.';
+                : errorCode === "design_timeout"
+                  ? 'Generation timed out (model latency or dense/sloped site volume); inspect via blueprint__design({ operation: "status", jobId }) before retrying or simplifying siteBounds/intent.'
+                  : 'Inspect via blueprint__design({ operation: "status", jobId }) before retrying with adjusted siteBounds/constraints.';
               const seq = ++blueprintDesignSequence;
               const signal: GameSignal = {
                 id: `blueprint_design:${job.jobId}:${seq}`,
@@ -4084,9 +4086,11 @@ export async function createSessionRuntime(
         "Also fits compact temporary shelters, multi-layer walls/roofs, and half-built sites (observed already-placed cells reconcile as matched) when manual placement faces body-overlap, support-face visibility, or roof-vantage limits. " +
         "Runs in the background without blocking ongoing actions and notifies automatically on completion. Uses observed site terrain and game rules to check multi-material 3D blueprints (≤16,384 cells, optional properties, resumable route.phases). " +
         "Use a 1–2 cell margin and observed pit depth in siteBounds at foundations/doorways. " +
+        "Observed open, low-relief ground reduces clearing and backfill volume on larger footprints. " +
         "Stepped stairs/ramps reserve 2-cell overhead clearance per 1-cell tread. Temporary 1x1 columns obstruct paths until cleared. " +
         "Model existing portal/frame/support blocks in siteBounds so observed matches reconcile as matched. Include structure and subgrade for future damage patrol. " +
         "Cultivated plots can declare irrigated substrate and empty overhead clearance without locking crop counts to current seeds. " +
+        "Upkeep patrol tracks bare substrate, mature crops, and structural damage without restricting crop choice. " +
         "status/list_jobs show interrupted jobs. " +
         'blueprint__plan next_batch (default 8, max 16) gives reachable steps, visible {support, face}, needsVantageSample, materialProgress via actorEyePosition. ' +
         'Remove temporary step-up supports or pillars in final cleanup. Re-observe and verify via blueprint__plan(operation:"reconcile") (counts.misplaced = 0, saved misplacedCells: 0). ' +
@@ -4689,8 +4693,8 @@ export async function createSessionRuntime(
           }
           const cultivationReports = readNearbyCultivationReports();
           if (cultivationReports.length > 0) {
-            const hasInProgressPlot = cultivationReports.some(({ blueprintId }) =>
-              allActiveBlueprints.some((bp) => bp.blueprintId === blueprintId && bp.status === "in_progress"));
+            const hasUncompletedPlot = cultivationReports.some(({ blueprintId }) =>
+              allActiveBlueprints.some((bp) => bp.blueprintId === blueprintId && bp.status !== "completed"));
             const carriedCounts = readFreshCarriedCounts();
             const lines = cultivationReports.slice(0, 3).map((report) =>
               `${report.blueprintId} ${JSON.stringify(report.title)}: ${formatBlueprintCultivationDetails(report, false, carriedCounts)}`);
@@ -4700,7 +4704,7 @@ export async function createSessionRuntime(
               kind: "observation",
               source: "spatial_blueprint_cultivation",
               summary: cultivationReports.some(({ substrateTotal }) => substrateTotal > 0)
-                ? `Observed ${hasInProgressPlot ? "" : "completed "}blueprint plot state: ${lines.join(" | ")}${more}. ` +
+                ? `Observed ${hasUncompletedPlot ? "" : "completed "}blueprint plot state: ${lines.join(" | ")}${more}. ` +
                   "Factual facility state only; replanting bare substrate cells, harvesting mature crops, restoring minor missing cells, setDetour, or context__agenda is optional."
                 : `Observed completed blueprint maintenance state: ${lines.join(" | ")}${more}. ` +
                   "Factual facility state only; restoring minor missing or blocked cells, setDetour, or context__agenda is optional.",
