@@ -1,0 +1,50 @@
+name: Feature request
+description: Propose a new capability, or request support for a new game adapter.
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the problem first; the implementation can follow.
+        English or 中文, both are fine.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What can't you do today?
+      description: What you want to do, where it gets awkward, and why the current capabilities are not enough.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Best guess at where this belongs; pick "not sure" if you don't know.
+      options:
+        - Cognitive core
+        - Memory / skills
+        - Tools / runtime
+        - Protocol / providers
+        - Game adapter (new game)
+        - Docs
+        - not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Suggested behavior, interface, or approach. Leave blank if you don't have one.
+    validations:
+      required: false
+
+  - type: textarea
+    id: references
+    attributes:
+      label: References or notes
+      description: Links, prior art, constraints, or anything else.
+    validations:
+      required: false

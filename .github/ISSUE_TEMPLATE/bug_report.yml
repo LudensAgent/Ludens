@@ -1,0 +1,70 @@
+name: Bug report
+description: Something is broken or behaves differently from what the docs say.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Keep it short — fill the required fields and leave anything you don't have blank.
+        English or 中文, both are fine.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of Ludens does this affect? Pick "not sure" if you don't know.
+      options:
+        - agent loop
+        - context
+        - protocol / providers
+        - session / memory
+        - tools / skills
+        - runtime
+        - docs / tooling
+        - not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you saw, and what you expected instead.
+      placeholder: |
+        I ran ...
+        It ...
+        I expected ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Fill in what you know; write unknown if you are unsure.
+      value: |
+        - Commit / branch:
+        - Node:
+        - OS:
+        - Model / provider:
+        - Game adapter:
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce or logs
+      description: Commands, stack trace, or a log excerpt. Leave blank if you don't have one.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: Screenshots, links, or related issues.
+    validations:
+      required: false
