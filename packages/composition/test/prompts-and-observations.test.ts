@@ -150,8 +150,11 @@ test("internal thinking protocol and default mode caps are game-agnostic and gua
   } as ContextPromptInput);
   for (const [label, pattern] of [
     ["protocol heading", /Internal thinking protocol \(applies ONLY to your hidden reasoning\/thinking block, NEVER to visible assistant content\):/],
-    ["directive and anti-leakage", /Follow the \[Internal thinking cap\] directive.*never print State\/Action\/Cause\/Options\/Commit\/Audit\/Shift\/Prune\/Emit labels in visible assistant content/],
-    ["neutral list/geometry anti-debate", /never recount large lists\/grids or simulate multi-step spatial geometry\/rules in thinking.*never self-debate/],
+    ["directive and anti-leakage", /Follow the turn-end internal thinking guidance\. Keep internal thinking strictly single-pass plain prose inside the hidden reasoning block; never echo scratchpad headings, bullet templates, raw tool syntax, or draft notes into visible assistant content\./],
+    ["urgent preemption override", /except when an urgent survival threat or worsening hazard requires preempting the active execution immediately with replaceActive: true/],
+    ["blueprint observed terrain scope", /Use blueprint__design for bounded structures or access geometry on observed terrain, not blind excavation through unobserved underground or interior solid volumes/],
+    ["pre-build quantitative facility sizing", /Before sizing a production facility, farm, or storage layout with blueprint__design, check exact-version per-unit yield, cycle\/growth time, and capacity limits.*size the footprint to your target demand rather than anchoring it to current starter input stock/],
+    ["neutral list/geometry anti-debate and arithmetic allowance", /never recount large lists\/grids or simulate multi-step spatial geometry\/pathing in thinking.*never self-debate.*Brief quantitative arithmetic on observed rates, yields, durability, or time budgets is allowed/],
     ["abort offload rule", /unresolved at the mode word cap, STOP thinking immediately and offload to 1 read-only lookup\/planner tool or emit your first viable bounded action/],
   ] as const) {
     assert.match(prompt, pattern, label);
@@ -162,25 +165,25 @@ test("internal thinking protocol and default mode caps are game-agnostic and gua
     readonly name: string;
     readonly guidance: string;
     readonly header: RegExp;
-    readonly labels: readonly string[];
+    readonly required: readonly RegExp[];
   }> = [
     {
       name: "fast",
       guidance: DEFAULT_FAST_THINKING_GUIDANCE,
-      header: /^\[Internal thinking cap — FAST; hidden thinking ONLY, NEVER print labels in visible reply\]/,
-      labels: ["- State:", "- Action:", "- Emit:", "ABORT RULE:"],
+      header: /^Hidden reasoning ONLY \(<=100 words, max 3 short sentences, plain prose — NEVER echo headings, bullet templates, tool names, IDs, or coordinates into visible reply\)\./,
+      required: [/verified per-unit yield and capacity before sizing a facility/, /never self-debate with wait\/actually\/hmm\/maybe/, /preempt immediately with replaceActive:true/, /STOP thinking after sentence 3 \(<=100 words\)/],
     },
     {
       name: "deliberate",
       guidance: DEFAULT_DELIBERATE_THINKING_GUIDANCE,
-      header: /^\[Internal thinking cap — DELIBERATE; hidden thinking ONLY, NEVER print labels in visible reply\]/,
-      labels: ["- Cause:", "- Options:", "- Commit:", "- Emit:", "ABORT RULE:"],
+      header: /^Hidden reasoning ONLY \(<=180 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted reply\/JSON into visible reply\)\./,
+      required: [/quantitative bottleneck/, /brief arithmetic allowed/, /NEVER self-debate with wait\/actually\/hmm\/maybe/, /persist.*context__workspace or context__agenda/, /STOP thinking after sentence 4 \(<=180 words\)/],
     },
     {
       name: "retrospective",
       guidance: DEFAULT_RETROSPECTIVE_THINKING_GUIDANCE,
-      header: /^\[Internal thinking cap — RETROSPECTIVE; hidden thinking ONLY, NEVER print labels in visible reply\]/,
-      labels: ["- Audit:", "- Shift:", "- Prune:", "- Emit:", "ABORT RULE:"],
+      header: /^Hidden reasoning ONLY \(<=220 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted replies into visible reply\)\./,
+      required: [/Mutating actions are paused/, /quantitative expenditure/, /never self-debate with wait\/actually\/hmm\/maybe/, /STOP thinking after sentence 4 \(<=220 words\)/],
     },
   ];
   for (const mode of modes) {
@@ -189,9 +192,14 @@ test("internal thinking protocol and default mode caps are game-agnostic and gua
       `${mode.name}: length ${mode.guidance.length} exceeds ${MAX_THINKING_GUIDANCE_CHARS}`
     );
     assert.match(mode.guidance, mode.header, `${mode.name}: header`);
-    for (const label of mode.labels) {
-      assert.ok(mode.guidance.includes(label), `${mode.name}: missing ${label}`);
+    for (const pattern of mode.required) {
+      assert.match(mode.guidance, pattern, `${mode.name}: missing ${pattern}`);
     }
+    assert.doesNotMatch(
+      mode.guidance,
+      /(?:^|\n)\s*-\s*(?:State|Action|Next|Call|Cause|Options|Commit|Audit|Shift|Prune|Emit):/i,
+      `${mode.name}: must not prescribe bullet-label scratchpad templates that leak into visible content`
+    );
     assert.doesNotMatch(
       mode.guidance,
       /3D geometry|block\/cell|cell\/item|block\/item|\b(?:minecraft|stellaris|pickaxe|spatial\.query|world\.inspect_box)\b/i,

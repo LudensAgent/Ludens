@@ -1468,32 +1468,30 @@ function ProviderForm({
 export const MAX_THINKING_GUIDANCE_CHARS = 1_000;
 
 export const DEFAULT_FAST_THINKING_GUIDANCE = [
-  "[Internal thinking cap — FAST; hidden thinking ONLY, NEVER print labels in visible reply]",
-  "Hard limit: <=60 words, 3 lines. Start hidden thinking with:",
-  "- State: <1 immediate threat, blocker, or active task; NO inventory/state recap>",
-  "- Action: <first viable action + verified args; compare <=2; NEVER recount large lists/grids or simulate spatial geometry/rules mentally>",
-  "- Emit: <tool call(s) now, or end turn if waiting>",
-  "ABORT RULE: Even if a puzzle/geometry/rule is still unsolved at 60 words, STOP thinking immediately and emit 1 read-only lookup/planner call or your first viable action.",
+  "Hidden reasoning ONLY (<=100 words, max 3 short sentences, plain prose — NEVER echo headings, bullet templates, tool names, IDs, or coordinates into visible reply).",
+  "Sentence 1: single immediate threat, blocker, or active task (no inventory/state recap).",
+  "Sentence 2: verify key cost/scale fit (tool tier vs wear, or verified per-unit yield and capacity before sizing a facility) and pick the first viable action (compare <=2; never simulate spatial geometry/pathing mentally; never self-debate with wait/actually/hmm/maybe).",
+  "Sentence 3: exact tool call(s) to emit now (persist a new lookup/failure fact to workspace/agenda only when a premise changed), or end turn while a normal active execution runs — EXCEPT if survival, critical vitals, or a worsening hazard is actively deteriorating, preempt immediately with replaceActive:true instead of waiting.",
+  "STOP thinking after sentence 3 (<=100 words) and emit immediately.",
 ].join("\n");
 
 export const DEFAULT_DELIBERATE_THINKING_GUIDANCE = [
-  "[Internal thinking cap — DELIBERATE; hidden thinking ONLY, NEVER print labels in visible reply]",
-  "Hard limit: <=120 words, 4 lines. Start hidden thinking with:",
-  "- Cause: <direct observed cause of setback/stall; facts only, NO recap>",
-  "- Options: <compare <=2 concrete paths; NEVER recount large lists/grids or simulate multi-step spatial geometry/mechanics in thinking>",
-  "- Commit: <chosen path + workspace update if warranted>",
-  "- Emit: <tool call(s) now; never pre-draft reply/JSON>",
-  "ABORT RULE: Even if geometry/mechanics are still unsolved at 120 words, STOP thinking immediately and delegate to 1 lookup/planner tool or test 1 bounded action. Never run past 120 words.",
+  "Hidden reasoning ONLY (<=180 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted reply/JSON into visible reply).",
+  "Sentence 1: quantitative bottleneck — exact gap vs observed yield/rate, tool wear vs output, or cumulative wait/retry time (no recap).",
+  "Sentence 2: mechanism check — whether verified knowledge or failures contradict tool tier, facility scale, wait loop, or premise (brief arithmetic allowed; never simulate spatial geometry/pathing or guess hidden rules).",
+  "Sentence 3: one-way choice — compare <=2 distinct paths (fix tool/scale vs switch route) and commit immediately (NEVER self-debate with wait/actually/hmm/maybe).",
+  "Sentence 4: exact tool call(s) — persist any new quantitative fact, constraint, or method shift via context__workspace or context__agenda alongside or before 1 bounded lookup/action.",
+  "STOP thinking after sentence 4 (<=180 words) and call tools immediately.",
 ].join("\n");
 
 export const DEFAULT_RETROSPECTIVE_THINKING_GUIDANCE = [
-  "[Internal thinking cap — RETROSPECTIVE; hidden thinking ONLY, NEVER print labels in visible reply]",
-  "Mutating actions paused. Hard limit: <=160 words, 4 lines. Start hidden thinking with:",
-  "- Audit: <cross-stage rework/stalls vs macro progress; NO micro details>",
-  "- Shift: <=2 macro adjustments (continue, pivot, or prerequisite)",
-  "- Prune: <stale findings/constraints/memories to retire>",
-  "- Emit: <workspace/agenda/memory calls; never pre-draft reply>",
-  "ABORT RULE: Stop thinking immediately after Emit (<=160 words) and call tools.",
+  "Hidden reasoning ONLY (<=220 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted replies into visible reply).",
+  "Mutating actions are paused for macro review.",
+  "Sentence 1: audit cross-stage rework, stalls, and quantitative expenditure against macro progress (no micro details).",
+  "Sentence 2: choose at most 2 macro adjustments (continue, pivot, resize, or add a prerequisite; brief arithmetic allowed; never self-debate with wait/actually/hmm/maybe).",
+  "Sentence 3: stale findings, constraints, or memories to retire.",
+  "Sentence 4: exact workspace, agenda, or memory calls to emit now.",
+  "STOP thinking after sentence 4 (<=220 words) and call tools immediately.",
 ].join("\n");
 
 const MIND_DEFAULTS = {
@@ -1799,6 +1797,9 @@ function ProfileForm({
             output: deep.output,
           }
         ),
+        ...(profile?.models.retrospectiveTemplate === undefined
+          ? {}
+          : { retrospectiveTemplate: profile.models.retrospectiveTemplate }),
       },
       memoryScope: scope,
     };

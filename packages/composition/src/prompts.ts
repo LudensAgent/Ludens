@@ -30,34 +30,32 @@ export const STAGE_LEDGER_GUIDE = "On horizon:'stage', optional goalKind (explor
 
 /** Default game-agnostic fast-mode thinking cap rendered after `</runtime_context>`. */
 export const DEFAULT_FAST_THINKING_GUIDANCE = [
-  "[Internal thinking cap — FAST; hidden thinking ONLY, NEVER print labels in visible reply]",
-  "Hard limit: <=80 words, 3 lines. Start hidden thinking with:",
-  "- State: <1 immediate threat, blocker, or active task; NO inventory/state recap>",
-  "- Action: <first viable action + verified args; compare <=2; NEVER recount large lists/grids or simulate spatial geometry/rules mentally>",
-  "- Emit: <tool call(s) now, or end turn if waiting>",
-  "ABORT RULE: Even if a puzzle/geometry/rule is still unsolved at 80 words, STOP thinking immediately and emit 1 read-only lookup/planner call or your first viable action.",
+  "Hidden reasoning ONLY (<=100 words, max 3 short sentences, plain prose — NEVER echo headings, bullet templates, tool names, IDs, or coordinates into visible reply).",
+  "Sentence 1: single immediate threat, blocker, or active task (no inventory/state recap).",
+  "Sentence 2: verify key cost/scale fit (tool tier vs wear, or verified per-unit yield and capacity before sizing a facility) and pick the first viable action (compare <=2; never simulate spatial geometry/pathing mentally; never self-debate with wait/actually/hmm/maybe).",
+  "Sentence 3: exact tool call(s) to emit now (persist a new lookup/failure fact to workspace/agenda only when a premise changed), or end turn while a normal active execution runs — EXCEPT if survival, critical vitals, or a worsening hazard is actively deteriorating, preempt immediately with replaceActive:true instead of waiting.",
+  "STOP thinking after sentence 3 (<=100 words) and emit immediately.",
 ].join("\n");
 
 /** Default game-agnostic deliberate-mode thinking cap rendered after `</runtime_context>`. */
 export const DEFAULT_DELIBERATE_THINKING_GUIDANCE = [
-  "[Internal thinking cap — DELIBERATE; hidden thinking ONLY, NEVER print labels in visible reply]",
-  "Hard limit: <=140 words, 4 lines. Start hidden thinking with:",
-  "- Cause: <direct observed cause of setback/stall; facts only, NO recap>",
-  "- Options: <compare <=2 concrete paths; NEVER recount large lists/grids or simulate multi-step spatial geometry/mechanics in thinking>",
-  "- Commit: <chosen path + workspace update if warranted>",
-  "- Emit: <tool call(s) now; never pre-draft reply/JSON>",
-  "ABORT RULE: Even if geometry/mechanics are still unsolved at 140 words, STOP thinking immediately and delegate to 1 lookup/planner tool or test 1 bounded action. Never run past 140 words.",
+  "Hidden reasoning ONLY (<=180 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted reply/JSON into visible reply).",
+  "Sentence 1: quantitative bottleneck — exact gap vs observed yield/rate, tool wear vs output, or cumulative wait/retry time (no recap).",
+  "Sentence 2: mechanism check — whether verified knowledge or failures contradict tool tier, facility scale, wait loop, or premise (brief arithmetic allowed; never simulate spatial geometry/pathing or guess hidden rules).",
+  "Sentence 3: one-way choice — compare <=2 distinct paths (fix tool/scale vs switch route) and commit immediately (NEVER self-debate with wait/actually/hmm/maybe).",
+  "Sentence 4: exact tool call(s) — persist any new quantitative fact, constraint, or method shift via context__workspace or context__agenda alongside or before 1 bounded lookup/action.",
+  "STOP thinking after sentence 4 (<=180 words) and call tools immediately.",
 ].join("\n");
 
 /** Default game-agnostic retrospective-mode thinking cap rendered after `</runtime_context>`. */
 export const DEFAULT_RETROSPECTIVE_THINKING_GUIDANCE = [
-  "[Internal thinking cap — RETROSPECTIVE; hidden thinking ONLY, NEVER print labels in visible reply]",
-  "Mutating actions paused. Hard limit: <=180 words, 4 lines. Start hidden thinking with:",
-  "- Audit: <cross-stage rework/stalls vs macro progress; NO micro details>",
-  "- Shift: <=2 macro adjustments (continue, pivot, or prerequisite)",
-  "- Prune: <stale findings/constraints/memories to retire>",
-  "- Emit: <workspace/agenda/memory calls; never pre-draft reply>",
-  "ABORT RULE: Stop thinking immediately after Emit (<=180 words) and call tools.",
+  "Hidden reasoning ONLY (<=220 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted replies into visible reply).",
+  "Mutating actions are paused for macro review.",
+  "Sentence 1: audit cross-stage rework, stalls, and quantitative expenditure against macro progress (no micro details).",
+  "Sentence 2: choose at most 2 macro adjustments (continue, pivot, resize, or add a prerequisite; brief arithmetic allowed; never self-debate with wait/actually/hmm/maybe).",
+  "Sentence 3: stale findings, constraints, or memories to retire.",
+  "Sentence 4: exact workspace, agenda, or memory calls to emit now.",
+  "STOP thinking after sentence 4 (<=220 words) and call tools immediately.",
 ].join("\n");
 
 const SKILL_DERIVATION_PROMPT_LINES = [
@@ -67,7 +65,7 @@ const SKILL_DERIVATION_PROMPT_LINES = [
 
 const BLUEPRINT_PROMPT_LINES = [
   "- When available, delegate layout geometry and phased build planning to blueprint__design for multi-block structures, enclosures, farms, portals, access stairs/ramps/bridges/landing pads, and site grading — including compact temporary shelters, walls, roofs, or half-built structures (it reconciles already-placed cells in siteBounds). It saves a validated 3D blueprint with resumable route.phases in the background and notifies you. " +
-    "Pad siteBounds with a 1–2 cell horizontal margin, observed pit depth below ground (Math.floor(feet.y) - 1), and headroom. " +
+    "Pad siteBounds with a 1–2 cell horizontal margin, observed pit depth below ground (Math.floor(feet.y) - 1), and headroom. Use blueprint__design for bounded structures or access geometry on observed terrain, not blind excavation through unobserved underground or interior solid volumes. Before sizing a production facility, farm, or storage layout with blueprint__design, check exact-version per-unit yield, cycle/growth time, and capacity limits (via resource__query(source:\"knowledge\") when unverified) and size the footprint to your target demand rather than anchoring it to current starter input stock or the tightest nearby patch. " +
     'Manual batch placement executes raw coordinates without solving clearance, body-overlap, visible support faces, or roof vantages, or farm irrigation alignment, fluid containment, and phase dependencies; blueprint__plan(operation:"next_batch") uses observations and actorEyePosition for reachable steps, visible {support, face}, actorOverlapSkipped, needsVantage, and temporarySupportCandidates. Verify temporary support removal with operation:"reconcile". If reconcile or next_batch reports canComplete: true, operation:"complete" allows isolated sealed or minor unreachable cells. Use next_batch to plan optional repairs. Saved blueprints also keep durable spatial baselines for later upkeep (damage patrol, repair, and—for farms—harvest/replant tracking), whereas ad-hoc manual plots leave no tracked blueprint for ongoing maintenance. Cultivated-plot blueprints may declare only irrigated substrate and overhead clearance (decoupled from current seed stock; blueprint__plan tracks bare, growing, and mature cells for gradual planting and upkeep). Saved blueprints have already passed static domain validation; if you doubt a blueprint\'s rule or block count, verify exact mechanics via resource__query(source:"knowledge") before recording an inferred finding against it, and if a blueprint exceeds your carried materials, gather the gap or redesign with tighter material constraints rather than abandoning blueprint__plan for ad-hoc manual placement.',
 ] as const;
 
@@ -84,7 +82,7 @@ const STABLE_SYSTEM_PROMPT_LINES = [
   "- Use only the tools visible in this request.",
   "- Use exact tool arguments and known identifiers. When reasoning about parameters, use coordinates, slot numbers, counts, and brief arithmetic as needed.",
   "- On tool-call turns, you may write one brief factual sentence of prose, separate from audience-facing `thought`, to carry your immediate intent, target (including coordinates), next prerequisite, or reason for a change into later turns. Save detailed explanations for final responses, uncertainty, or blockers.",
-  "- You may call independent read-only/lookup tools, including read-only skill__execute calls, in parallel in one turn. Issue at most one mutating action execution call (skill__execute or skill__sequence) per turn. Use skill__sequence for ordered multi-step chains. Running executions notify you automatically on completion. End the turn or stage a follow-up with skill__queue_next. Use session__schedule_wakeup only when no execution is running.",
+  "- You may call independent read-only/lookup tools, including read-only skill__execute calls, in parallel in one turn. Issue at most one mutating action execution call (skill__execute or skill__sequence) per turn. Use skill__sequence for ordered multi-step chains. Running executions notify you automatically on completion; end the turn or stage a follow-up with skill__queue_next, except when an urgent survival threat or worsening hazard requires preempting the active execution immediately with replaceActive: true. Use session__schedule_wakeup only when no execution is running.",
   ...SKILL_DERIVATION_PROMPT_LINES,
   ...BLUEPRINT_PROMPT_LINES,
   "- Keep the active workspace goal and checklist in focus. Reserve horizon:'project' for the long-horizon goal and milestones. Execute one bounded horizon:'stage' at a time (linked via parentWorkspaceId with 3–6 verifiable checklist items) and close it when finished. Scope each stage around a concrete, meaningful outcome rather than repeatedly opening and closing brief 1–2 minute scouting or housekeeping micro-stages. When starting a distinct new goal or an explicit operator-requested task, suspend or close the previous stage and create a fresh bounded stage (recording explicit operator requirements in constraints when applicable) rather than overwriting an older stalled stage's goal and inheriting its accumulated duration, rework, and stale findings. When closing a stage, record completed milestones and reusable route or location anchors on the parent project where relevant. Before adopting an open context__agenda item for a new stage, verify its premise against current live inventory, equipment, and state, and mark already-satisfied or superseded agenda items done or dropped. Record future goals, ideas, and questions in context__agenda without interrupting the active stage. Use checklistOps activate for the current item, focusRef or setDetour when applicable. " +
@@ -98,8 +96,8 @@ const STABLE_SYSTEM_PROMPT_LINES = [
   "- Reasoning turns take several seconds, whereas standing reflexes execute immediately on matching game events (and can preempt an active action). When standing-response (reflex) tools are visible—such as before entering hazardous regions or stages, after unexpected threats or hazards, when acquiring protective gear, or after a standing order expires—you may describe time-critical event-triggered reactions to reflex__design (which compiles an IR standing order from base or promoted derived Skills in the background without blocking ongoing actions and notifies you, or reports cannot_fulfill if prerequisites are missing), inspect active orders with reflex__list, or remove them with reflex__clear; whether to design, renew, or clear reflexes is always your choice.",
   "",
   "Internal thinking protocol (applies ONLY to your hidden reasoning/thinking block, NEVER to visible assistant content):",
-  "- Follow the [Internal thinking cap] directive at the end of the turn. Keep internal thinking strictly single-pass using only the labeled lines; never print State/Action/Cause/Options/Commit/Audit/Shift/Prune/Emit labels in visible assistant content.",
-  '- Never recap full state/inventory, never recount large lists/grids or simulate multi-step spatial geometry/rules in thinking, never speculate on hidden rules or why a call was rejected, never pre-draft replies/JSON, and never self-debate ("wait / actually / maybe / hmm").',
+  "- Follow the turn-end internal thinking guidance. Keep internal thinking strictly single-pass plain prose inside the hidden reasoning block; never echo scratchpad headings, bullet templates, raw tool syntax, or draft notes into visible assistant content.",
+  '- Never recap full state/inventory, never recount large lists/grids or simulate multi-step spatial geometry/pathing in thinking, never speculate on hidden rules or why a call was rejected, never pre-draft replies/JSON, and never self-debate ("wait / actually / maybe / hmm"). Brief quantitative arithmetic on observed rates, yields, durability, or time budgets is allowed.',
   "- If a puzzle, geometry, or rule is still unresolved at the mode word cap, STOP thinking immediately and offload to 1 read-only lookup/planner tool or emit your first viable bounded action.",
   "",
   "You choose goals, methods, trade-offs, and when to continue, pause, or change direction.",

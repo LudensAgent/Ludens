@@ -368,6 +368,14 @@ describe("profile management page", () => {
           maxDurationMs: 120_000,
           maxOutputTokens: 8_000,
         },
+        retrospectiveTemplate: {
+          reasoning: { enabled: true, effort: "max" },
+          thinkingGuidance: "Keep macro reviews concise.",
+          maxModelCalls: 6,
+          maxToolCalls: 20,
+          maxDurationMs: 180_000,
+          maxOutputTokens: 16_000,
+        },
       },
     };
     renderWith(<ProfilesPage profileId="alpha" />, (path, _url, init) => {
@@ -416,6 +424,9 @@ describe("profile management page", () => {
     expect(
       (updated.models.deliberateTemplate as { thinkingGuidance?: string }).thinkingGuidance
     ).toBe("Custom deep guidance.");
+    expect(updated.models.retrospectiveTemplate).toEqual(
+      richProfile.models.retrospectiveTemplate
+    );
   });
 
   it("keeps the draft and shows the reloaded server value after a revision conflict", async () => {

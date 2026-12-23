@@ -922,6 +922,14 @@ export function parseProfile(value: unknown, path = "profile"): AgentProfileView
               `${path}.models.deliberateTemplate`
             ),
           }),
+      ...(models["retrospectiveTemplate"] === undefined
+        ? {}
+        : {
+            retrospectiveTemplate: parseTemplate(
+              models["retrospectiveTemplate"],
+              `${path}.models.retrospectiveTemplate`
+            ),
+          }),
     },
     memoryScope: oneOf(entry["memoryScope"], `${path}.memoryScope`, [
       "per_session",

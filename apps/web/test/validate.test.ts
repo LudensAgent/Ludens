@@ -87,13 +87,26 @@ describe("response validation", () => {
             maxModelCalls: 50,
             context: { mode: "fast", budget: { maxInputTokens: 256_000, maxOutputTokens: 4_000 } },
           },
+          retrospectiveTemplate: {
+            reasoning: { enabled: true, effort: "max" },
+            thinkingGuidance: "Macro review only.",
+            maxModelCalls: 6,
+            maxOutputTokens: 16_000,
+          },
         },
-      }).models.fastTemplate
-    ).toEqual({
-      reasoning: { enabled: true, effort: "low" },
-      thinkingGuidance: "Keep internal thinking concise.",
-      maxModelCalls: 50,
-      context: { mode: "fast", budget: { maxInputTokens: 256_000, maxOutputTokens: 4_000 } },
+      }).models
+    ).toMatchObject({
+      fastTemplate: {
+        reasoning: { enabled: true, effort: "low" },
+        thinkingGuidance: "Keep internal thinking concise.",
+        maxModelCalls: 50,
+      },
+      retrospectiveTemplate: {
+        reasoning: { enabled: true, effort: "max" },
+        thinkingGuidance: "Macro review only.",
+        maxModelCalls: 6,
+        maxOutputTokens: 16_000,
+      },
     });
     expect(parseWorkspace({ workspace: null }).workspace).toBeNull();
     expect(parseAgendaList(agendaListSample).items).toHaveLength(2);

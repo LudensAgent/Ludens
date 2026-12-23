@@ -31,6 +31,10 @@ import type {
 const LEGACY_REVIEW_FOLLOWUP_MS = DEFAULT_ACTIVE_WORKSPACE_FOLLOWUP_SECONDS * 1_000;
 /** Cap consecutive fast follow-ups after budget-exhausted runs to avoid runaway loops. */
 const MAX_CONSECUTIVE_BUDGET_FOLLOWUPS = 2;
+/** Consecutive blocking `mode: "fast"` agent wakeups before releasing withheld `stage_review` signals. */
+const FAST_IDLE_WAKEUP_REVIEW_COUNT = 3;
+/** Cumulative blocking wait (ms) across consecutive `mode: "fast"` agent wakeups before releasing `stage_review`. */
+const FAST_IDLE_WAKEUP_REVIEW_MS = 5 * 60_000;
 const RUN_WINDOW_MS = 3_600_000;
 
 export interface DriverTimer {
@@ -159,6 +163,8 @@ interface DriverSession {
   pendingPeerChatWakeup: boolean;
   pendingReflexWakeup: boolean;
   consecutiveIdleHeartbeats: number;
+  consecutiveFastIdleWakeups: number;
+  cumulativeFastIdleWaitMs: number;
   lastRunBudgetExhausted: boolean;
   consecutiveBudgetFollowups: number;
   toolBatchCount: number;
@@ -332,6 +338,8 @@ export function createSessionDriver(
       pendingPeerChatWakeup: false,
       pendingReflexWakeup: false,
       consecutiveIdleHeartbeats: 0,
+      consecutiveFastIdleWakeups: 0,
+      cumulativeFastIdleWaitMs: 0,
       lastRunBudgetExhausted: false,
       consecutiveBudgetFollowups: 0,
       toolBatchCount: 0,
@@ -406,6 +414,14 @@ export function createSessionDriver(
         input.trigger.reason === "pre_plan" ||
         input.trigger.reason === "reflex_result" ||
         (input.trigger.reason === "agent_wakeup" && input.trigger.mode === "fast"));
+    if (
+      !isFastLockedWakeup &&
+      (input.trigger.type !== "scheduled" ||
+        input.trigger.reason !== "agent_wakeup")
+    ) {
+      state.consecutiveFastIdleWakeups = 0;
+      state.cumulativeFastIdleWaitMs = 0;
+    }
     const serviceSignals = port.drainSignals(
       isFastLockedWakeup ? { reasoningMode: "fast" } : undefined
     );
@@ -748,7 +764,29 @@ export function createSessionDriver(
       }
       state.limited = false;
       // `wakeup.mode` is the Agent's recorded preference; the core default
-      // mapping routes it as an Agent suggestion.
+      // mapping routes it as an Agent suggestion. Repeated blocking `fast`
+      // wakeups (count >= 3 or cumulative wait >= 5 min) release withheld
+      // `stage_review` observations so fast polling cannot suppress review
+      // signals indefinitely.
+      const wakeupWaitMs =
+        typeof wakeup.scheduledAt === "number" &&
+        Number.isFinite(wakeup.scheduledAt)
+          ? Math.max(0, wakeup.at - wakeup.scheduledAt)
+          : 0;
+      const isBlockingFastWakeup = wakeup.mode === "fast" && wakeupWaitMs > 0;
+      const nextFastIdleCount = isBlockingFastWakeup
+        ? state.consecutiveFastIdleWakeups + 1
+        : 0;
+      const nextFastIdleWaitMs = isBlockingFastWakeup
+        ? state.cumulativeFastIdleWaitMs + wakeupWaitMs
+        : 0;
+      const releaseFastStageReview =
+        isBlockingFastWakeup &&
+        (nextFastIdleCount >= FAST_IDLE_WAKEUP_REVIEW_COUNT ||
+          nextFastIdleWaitMs >= FAST_IDLE_WAKEUP_REVIEW_MS);
+      const effectiveWakeupMode = releaseFastStageReview
+        ? undefined
+        : wakeup.mode;
       const signals: ContextSignal[] =
         wakeup.note === undefined
           ? []
@@ -765,12 +803,21 @@ export function createSessionDriver(
         trigger: {
           type: "scheduled",
           reason: "agent_wakeup",
-          ...(wakeup.mode === undefined ? {} : { mode: wakeup.mode }),
+          ...(effectiveWakeupMode === undefined
+            ? {}
+            : { mode: effectiveWakeupMode }),
         },
         signals,
       });
       if (wakeupStatus === "skipped_active_run") {
         return;
+      }
+      if (releaseFastStageReview || !isBlockingFastWakeup) {
+        state.consecutiveFastIdleWakeups = 0;
+        state.cumulativeFastIdleWaitMs = 0;
+      } else {
+        state.consecutiveFastIdleWakeups = nextFastIdleCount;
+        state.cumulativeFastIdleWaitMs = nextFastIdleWaitMs;
       }
       {
         const current = await options.wakeups.read(sessionKey);

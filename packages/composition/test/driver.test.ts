@@ -4993,6 +4993,186 @@ describe("Session Driver", () => {
     }
   });
 
+  it("releases withheld stage_review after repeated or prolonged blocking fast agent_wakeups while resetting on non-blocking or non-fast turns", async () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly steps: ReadonlyArray<{
+        readonly waitMs: number;
+        readonly mode?: "fast" | "deliberate";
+        readonly interveningHeartbeat?: boolean;
+        readonly expectReleased: boolean;
+      }>;
+    }> = [
+      {
+        label: "3rd consecutive blocking fast wakeup releases stage_review and resets counter",
+        steps: [
+          { waitMs: 60_000, mode: "fast", expectReleased: false },
+          { waitMs: 60_000, mode: "fast", expectReleased: false },
+          { waitMs: 60_000, mode: "fast", expectReleased: true },
+          { waitMs: 60_000, mode: "fast", expectReleased: false },
+        ],
+      },
+      {
+        label: "cumulative blocking fast wait >= 5 min releases stage_review on 2nd wakeup",
+        steps: [
+          { waitMs: 180_000, mode: "fast", expectReleased: false },
+          { waitMs: 120_000, mode: "fast", expectReleased: true },
+        ],
+      },
+      {
+        label: "non-blocking afterSeconds=0 fast wakeup resets streak and keeps stage_review withheld",
+        steps: [
+          { waitMs: 60_000, mode: "fast", expectReleased: false },
+          { waitMs: 60_000, mode: "fast", expectReleased: false },
+          { waitMs: 0, mode: "fast", expectReleased: false },
+          { waitMs: 60_000, mode: "fast", expectReleased: false },
+        ],
+      },
+      {
+        label: "intervening non-fast heartbeat run resets blocking fast wakeup streak",
+        steps: [
+          { waitMs: 60_000, mode: "fast", expectReleased: false },
+          { waitMs: 60_000, mode: "fast", expectReleased: false },
+          { waitMs: 60_000, mode: "fast", interveningHeartbeat: true, expectReleased: false },
+        ],
+      },
+    ];
+
+    for (const tc of cases) {
+      const drainCalls: Array<{ readonly reasoningMode?: string } | undefined> = [];
+      const deliveredSources: string[][] = [];
+      const triggerModes: Array<string | undefined> = [];
+      const queue: Array<{
+        readonly id: string;
+        readonly kind: "observation";
+        readonly source: string;
+        readonly summary: string;
+        readonly createdAt: number;
+      }> = [];
+      let now = 10_000;
+      let wakeup: {
+        id: string;
+        scheduledAt: number;
+        at: number;
+        mode?: "fast" | "deliberate";
+      } | null = null;
+      const service = {
+        async get() {
+          return { sessionKey: "s-fast-streak", phase: "running", briefDelivered: true, updatedAt: now };
+        },
+        async spec() {
+          return {
+            driver: { idleHeartbeatSeconds: 60, maxIdleHeartbeatSeconds: 300 },
+            limits: { maxRunsPerHour: 100, maxConsecutiveFailedRuns: 5 },
+          };
+        },
+        async driverPort() {
+          return {
+            sessionId: "ses-fast-streak",
+            observer: { subscribe: () => () => undefined },
+            drainSignals: (opts?: { readonly reasoningMode?: string }) => {
+              drainCalls.push(opts);
+              if (opts?.reasoningMode === "fast") {
+                const out = queue.filter((s) => s.source !== "stage_review");
+                queue.splice(0, queue.length, ...queue.filter((s) => s.source === "stage_review"));
+                return out;
+              }
+              return queue.splice(0);
+            },
+            runtime: {
+              async getSessionStatus() {
+                return { activeRun: undefined, openExecutionIds: [] };
+              },
+              async getPendingEventCount() {
+                return 0;
+              },
+              async run(input: {
+                trigger?: { mode?: string };
+                signals?: ReadonlyArray<{ source?: string }>;
+              }) {
+                triggerModes.push(input.trigger?.mode);
+                deliveredSources.push((input.signals ?? []).map((s) => s.source ?? "unknown"));
+                return { runId: "run-1", status: "completed", endReason: "final_response" };
+              },
+            },
+          };
+        },
+        async openingRunInput() {
+          return null;
+        },
+        async markOpeningDelivered() {},
+        async recordRunFinished() {},
+        subscribeReflexTriggers() {
+          return () => undefined;
+        },
+        adapterHealth() {
+          return null;
+        },
+      };
+      const driver = createSessionDriver({
+        service: service as never,
+        wakeups: {
+          async read() {
+            return wakeup;
+          },
+          async clear() {
+            wakeup = null;
+          },
+          subscribe() {
+            return () => undefined;
+          },
+        } as never,
+        clock: () => now,
+        timer: { schedule: () => () => undefined },
+      });
+      try {
+        await driver.start("s-fast-streak");
+        for (let i = 0; i < tc.steps.length; i += 1) {
+          const step = tc.steps[i]!;
+          if (step.interveningHeartbeat) {
+            wakeup = null;
+            now += 65_000;
+            await driver.tick("s-fast-streak");
+          }
+          queue.length = 0;
+          queue.push({
+            id: `sr-${i}`,
+            kind: "observation",
+            source: "stage_review",
+            summary: "review",
+            createdAt: now,
+          });
+          const scheduledAt = now;
+          now += step.waitMs;
+          wakeup = {
+            id: `w-${i}`,
+            scheduledAt,
+            at: now,
+            ...(step.mode === undefined ? {} : { mode: step.mode }),
+          };
+          await driver.tick("s-fast-streak");
+          assert.deepEqual(
+            drainCalls.at(-1),
+            step.expectReleased ? undefined : { reasoningMode: "fast" },
+            `${tc.label} [step ${i + 1}]: drainSignals mode`
+          );
+          assert.equal(
+            triggerModes.at(-1),
+            step.expectReleased ? undefined : step.mode,
+            `${tc.label} [step ${i + 1}]: trigger mode`
+          );
+          assert.deepEqual(
+            deliveredSources.at(-1),
+            step.expectReleased ? ["stage_review"] : [],
+            `${tc.label} [step ${i + 1}]: delivered stage_review`
+          );
+        }
+      } finally {
+        await driver.stop("s-fast-streak");
+      }
+    }
+  });
+
   it("honors effectiveDriver pacing (activeWorkspaceFollowupSeconds=0, activeWorkspaceMaxIdleSeconds) and conditional macro_retrospective note & preferredMode", async () => {
     const scheduledDelays: number[] = [];
     const seenGateModes: Array<string | undefined> = [];
