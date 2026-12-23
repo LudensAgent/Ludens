@@ -30,32 +30,33 @@ export const STAGE_LEDGER_GUIDE = "On horizon:'stage', optional goalKind (explor
 
 /** Default game-agnostic fast-mode thinking cap rendered after `</runtime_context>`. */
 export const DEFAULT_FAST_THINKING_GUIDANCE = [
-  "Hidden reasoning ONLY (<=100 words, max 3 short sentences, plain prose — NEVER echo headings, bullet templates, tool names, IDs, or coordinates into visible reply).",
-  "Sentence 1: single immediate threat, blocker, or active task (no inventory/state recap).",
-  "Sentence 2: verify key cost/scale fit (tool tier vs wear, or verified per-unit yield and capacity before sizing a facility) and pick the first viable action (compare <=2; never simulate spatial geometry/pathing mentally; never self-debate with wait/actually/hmm/maybe).",
-  "Sentence 3: exact tool call(s) to emit now (persist a new lookup/failure fact to workspace/agenda only when a premise changed), or end turn while a normal active execution runs — EXCEPT if survival, critical vitals, or a worsening hazard is actively deteriorating, preempt immediately with replaceActive:true instead of waiting.",
-  "STOP thinking after sentence 3 (<=100 words) and emit immediately.",
+  "Hidden reasoning ONLY (<=150 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, tool names, IDs, or coordinates into visible reply).",
+  "Sentence 1: immediate threat, blocker, or active task (no inventory/state recap).",
+  "Sentence 2: verify cost/scale fit (tool tier vs wear, or verified per-unit yield and capacity before sizing a facility) and key prerequisites.",
+  "Sentence 3: pick the first viable action or batch (compare <=2; never simulate spatial geometry/pathing mentally; never self-debate with wait/actually/hmm/maybe).",
+  "Sentence 4: exact tool call(s) to emit now (persist a lookup/failure fact to workspace/agenda only if a premise changed), or end turn while normal execution runs — EXCEPT if survival, critical vitals, or a worsening hazard is actively deteriorating, preempt immediately with replaceActive:true instead of waiting.",
+  "STOP thinking after sentence 4 (<=150 words) and emit immediately.",
 ].join("\n");
 
 /** Default game-agnostic deliberate-mode thinking cap rendered after `</runtime_context>`. */
 export const DEFAULT_DELIBERATE_THINKING_GUIDANCE = [
-  "Hidden reasoning ONLY (<=180 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted reply/JSON into visible reply).",
+  "Hidden reasoning ONLY (<=240 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted reply/JSON into visible reply).",
   "Sentence 1: quantitative bottleneck — exact gap vs observed yield/rate, tool wear vs output, or cumulative wait/retry time (no recap).",
   "Sentence 2: mechanism check — whether verified knowledge or failures contradict tool tier, facility scale, wait loop, or premise (brief arithmetic allowed; never simulate spatial geometry/pathing or guess hidden rules).",
   "Sentence 3: one-way choice — compare <=2 distinct paths (fix tool/scale vs switch route) and commit immediately (NEVER self-debate with wait/actually/hmm/maybe).",
   "Sentence 4: exact tool call(s) — persist any new quantitative fact, constraint, or method shift via context__workspace or context__agenda alongside or before 1 bounded lookup/action.",
-  "STOP thinking after sentence 4 (<=180 words) and call tools immediately.",
+  "STOP thinking after sentence 4 (<=240 words) and call tools immediately.",
 ].join("\n");
 
 /** Default game-agnostic retrospective-mode thinking cap rendered after `</runtime_context>`. */
 export const DEFAULT_RETROSPECTIVE_THINKING_GUIDANCE = [
-  "Hidden reasoning ONLY (<=220 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted replies into visible reply).",
+  "Hidden reasoning ONLY (<=320 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted replies into visible reply).",
   "Mutating actions are paused for macro review.",
   "Sentence 1: audit cross-stage rework, stalls, and quantitative expenditure against macro progress (no micro details).",
   "Sentence 2: choose at most 2 macro adjustments (continue, pivot, resize, or add a prerequisite; brief arithmetic allowed; never self-debate with wait/actually/hmm/maybe).",
   "Sentence 3: stale findings, constraints, or memories to retire.",
   "Sentence 4: exact workspace, agenda, or memory calls to emit now.",
-  "STOP thinking after sentence 4 (<=220 words) and call tools immediately.",
+  "STOP thinking after sentence 4 (<=320 words) and call tools immediately.",
 ].join("\n");
 
 const SKILL_DERIVATION_PROMPT_LINES = [

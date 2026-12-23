@@ -170,20 +170,20 @@ test("internal thinking protocol and default mode caps are game-agnostic and gua
     {
       name: "fast",
       guidance: DEFAULT_FAST_THINKING_GUIDANCE,
-      header: /^Hidden reasoning ONLY \(<=100 words, max 3 short sentences, plain prose — NEVER echo headings, bullet templates, tool names, IDs, or coordinates into visible reply\)\./,
-      required: [/verified per-unit yield and capacity before sizing a facility/, /never self-debate with wait\/actually\/hmm\/maybe/, /preempt immediately with replaceActive:true/, /STOP thinking after sentence 3 \(<=100 words\)/],
+      header: /^Hidden reasoning ONLY \(<=150 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, tool names, IDs, or coordinates into visible reply\)\./,
+      required: [/verified per-unit yield and capacity before sizing a facility/, /never self-debate with wait\/actually\/hmm\/maybe/, /preempt immediately with replaceActive:true/, /STOP thinking after sentence 4 \(<=150 words\)/],
     },
     {
       name: "deliberate",
       guidance: DEFAULT_DELIBERATE_THINKING_GUIDANCE,
-      header: /^Hidden reasoning ONLY \(<=180 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted reply\/JSON into visible reply\)\./,
-      required: [/quantitative bottleneck/, /brief arithmetic allowed/, /NEVER self-debate with wait\/actually\/hmm\/maybe/, /persist.*context__workspace or context__agenda/, /STOP thinking after sentence 4 \(<=180 words\)/],
+      header: /^Hidden reasoning ONLY \(<=240 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted reply\/JSON into visible reply\)\./,
+      required: [/quantitative bottleneck/, /brief arithmetic allowed/, /NEVER self-debate with wait\/actually\/hmm\/maybe/, /persist.*context__workspace or context__agenda/, /STOP thinking after sentence 4 \(<=240 words\)/],
     },
     {
       name: "retrospective",
       guidance: DEFAULT_RETROSPECTIVE_THINKING_GUIDANCE,
-      header: /^Hidden reasoning ONLY \(<=220 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted replies into visible reply\)\./,
-      required: [/Mutating actions are paused/, /quantitative expenditure/, /never self-debate with wait\/actually\/hmm\/maybe/, /STOP thinking after sentence 4 \(<=220 words\)/],
+      header: /^Hidden reasoning ONLY \(<=320 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted replies into visible reply\)\./,
+      required: [/Mutating actions are paused/, /quantitative expenditure/, /never self-debate with wait\/actually\/hmm\/maybe/, /STOP thinking after sentence 4 \(<=320 words\)/],
     },
   ];
   for (const mode of modes) {
