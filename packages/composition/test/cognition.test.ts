@@ -2746,6 +2746,41 @@ describe("createCognitionLayer", () => {
     });
   });
 
+  it("distinguishes harvested crops from structural losses on completed plots", async (t) => {
+    const cells = Array.from({ length: 4 }, (_, x) => [
+      { x, y: 0, z: 0, expect: "bed" }, { x, y: 1, z: 0, expect: "grain" },
+      { x, y: 0, z: 1, expect: "fluid" }, { x, y: 0, z: 2, expect: "wall" },
+    ]).flat();
+    const plot = { blueprintId: "plot", title: "Plot", status: "completed", revision: 1, updatedAt: 1,
+      cells, ...buildBlueprintMetadata(cells) } as const;
+    for (const [label, missing] of [
+      ["harvest alone", undefined], ["missing substrate", "bed"], ["lost irrigation", "fluid"], ["missing wall", "wall"],
+    ] as const) await t.test(label, async () => {
+      await withCognition(async (layer) => {
+        const alerts = await layer.patrolCompletedBlueprints({ force: true });
+        if (missing === undefined) {
+          assert.deepEqual(alerts, []);
+          assert.partialDeepStrictEqual(layer.readActiveBlueprints(), [{ blueprintId: "plot", status: "completed" }]);
+          assert.partialDeepStrictEqual(layer.readBlueprintCultivationReports(), [{
+            blueprintId: "plot", bareCount: 4, matureCount: 0, minorMissingCount: 0,
+          }]);
+        } else {
+          assert.partialDeepStrictEqual(alerts, [{
+            blueprintId: "plot", baselineSolidCount: 12, breachedSolidCount: 4, missingByMaterial: { [missing]: 4 },
+          }]);
+          assert.partialDeepStrictEqual(layer.readActiveBlueprints(), [{ blueprintId: "plot", status: "in_progress" }]);
+        }
+      }, {
+        initialBlueprints: [plot], useSpatialMemory: false,
+        blueprintDesigner: { ...plotDesigner, domainSpec: { ...plotDesigner.domainSpec, fluidLabels: ["fluid"] } },
+        observeSpatialRegion: async () => cells.map(({ x, y, z, expect }) => {
+          const empty = expect === "grain" || expect === missing;
+          return { x, y, z, status: "observed", actual: empty ? "empty" : expect, empty };
+        }),
+      });
+    });
+  });
+
   it("tracks observed plot maintenance while a completed blueprint remains intact enough", async () => {
     const cells = Array.from({ length: 195 }, (_, i) => ({
       x: i % 15, y: 0, z: Math.floor(i / 15), expect: i < 4 || i === 10 ? "bed" : "post",
@@ -2775,7 +2810,7 @@ describe("createCognitionLayer", () => {
       assert.deepEqual(layer.readActiveBlueprints(), [blueprint]);
       assert.deepEqual(readPlot({ spaceId, actorPosition }), [{
         blueprintId: "plot", title: "Cultivation plot", bounds: blueprint.bounds, spaceId,
-        substrateTotal: 5, observedSubstrateCount: 5, bareCount: 2, plantableItems: ["kernel"],
+        substrateTotal: 5, observedSubstrateCount: 5, bareCount: 2, bareSubstrateLabel: "bed", plantableItems: ["kernel"],
         bareSampleCoords: [{ x: 10, y: 0, z: 0 }, { x: 0, y: 0, z: 0 }], reachableBareCount: 1,
         matureCount: 1, matureByCrop: { grain: 1 }, growingCount: 1, unverifiedStageCount: 1,
         minorMissingCount: 1, minorMissingCells: [{ x: 14, y: 0, z: 12, expect: "post" }],
@@ -2971,16 +3006,18 @@ describe("createCognitionLayer", () => {
     });
   });
 
-  it("retains established in-progress cultivation until observations or blueprint status change", async (t) => {
-    for (const [label, total, established, operation] of [
-      ["four of eight, then paused", 8, 4, "pause"],
-      ["four of nine falls below half, then abandoned", 9, 5, "abandon"],
-      ["three of six falls below four, then deleted", 6, 4, "delete"],
-      ["four of four, then completed by reconciliation", 4, 4, "reconcile"],
+  it("retains established cultivation on planned and in-progress plots until observations or status change", async (t) => {
+    for (const [label, status, total, established, operation] of [
+      ["planned with four of eight, then paused", "planned", 8, 4, "pause"],
+      ["legacy with five of nine, then paused", undefined, 9, 5, "pause"],
+      ["four of eight, then paused", "in_progress", 8, 4, "pause"],
+      ["four of nine falls below half, then abandoned", "in_progress", 9, 5, "abandon"],
+      ["three of six falls below four, then deleted", "in_progress", 6, 4, "delete"],
+      ["four of four, then completed by reconciliation", "in_progress", 4, 4, "reconcile"],
     ] as const) await t.test(label, async () => {
       const beds = Array.from({ length: total }, (_, x) => ({ x, y: 0, z: 0, expect: x % 2 === 0 ? "bed" : "tray" }));
       const cells = [...beds, { x: 12, y: 0, z: 0, expect: "post" }, { x: 13, y: 0, z: 0, expect: "empty" }];
-      const plot = { blueprintId: "plot", title: "Plot", status: "in_progress", spaceId: "space-a", revision: 1,
+      const plot = { blueprintId: "plot", title: "Plot", status, spaceId: "space-a", revision: 1,
         updatedAt: 5, cells, ...buildBlueprintMetadata(cells) } as const;
       const annex = [{ x: 50, y: 0, z: 0, expect: "panel" }];
       let observedBeds: number = established;
@@ -3003,10 +3040,13 @@ describe("createCognitionLayer", () => {
         assert.ok(!Object.hasOwn(first[0]!, "minorObstructedCount") && !Object.hasOwn(first[0]!, "minorObstructedCells"));
         await call("pause", "annex");
         assert.deepEqual(read(), first, "an unrelated blueprint update preserves the observation");
-        await call("next_batch", "plot");
-        assert.partialDeepStrictEqual(layer.readActiveBlueprints().find(({ blueprintId }) => blueprintId === "plot"),
-          { status: "in_progress", revision: 1, progress: { revision: 1 } });
-        assert.deepEqual(read(), first, "a progress checkpoint at the same revision preserves the observation");
+        assert.equal(layer.readActiveBlueprints().find(({ blueprintId }) => blueprintId === "plot")?.status, status);
+        if (status === "in_progress") {
+          await call("next_batch", "plot");
+          assert.partialDeepStrictEqual(layer.readActiveBlueprints().find(({ blueprintId }) => blueprintId === "plot"),
+            { status: "in_progress", revision: 1, progress: { revision: 1 } });
+          assert.deepEqual(read(), first, "a progress checkpoint at the same revision preserves the observation");
+        }
 
         for (const [reason, count, state] of [
           ["insufficient observed substrate", established - 1, "mixed"],
@@ -3025,6 +3065,10 @@ describe("createCognitionLayer", () => {
         intact = true;
         await call(operation, "plot");
         assert.deepEqual(read(), [], operation);
+        if (operation === "pause" || operation === "abandon") {
+          await patrol();
+          assert.deepEqual(read(), [], "inactive plots stay out of patrol");
+        }
         if (operation === "reconcile") assert.partialDeepStrictEqual(layer.readActiveBlueprints().find(({ blueprintId }) =>
           blueprintId === "plot"), { status: "completed", revision: 1 });
       }, {
@@ -3850,7 +3894,7 @@ describe("createCognitionLayer", () => {
       for (const [actual, placement] of [
         ["soil", { expect: "tilled_soil", action: "transform_in_place" }],
         ["turf", { expect: "tilled_soil", action: "transform_in_place" }],
-        ["coarse_soil", { expect: "soil", targetExpect: "tilled_soil", action: "clear_then_place" }],
+        ["coarse_soil", { expect: "soil", targetExpect: "tilled_soil", action: "clear" }],
       ] as const) {
         const result = await callPlan("next_batch", [observeSurface(actual), changedGround]);
         assert.deepEqual(result.batch, [{ ...target, actual, ...placement }], actual);
@@ -3961,9 +4005,12 @@ describe("createCognitionLayer", () => {
   });
 
   it("forwards optional blueprint designer reasoning to the architect model", async () => {
-    for (const [label, reasoning] of [
-      ["explicit effort", { enabled: true, effort: "high" }],
-      ["provider default", undefined],
+    const high = { enabled: true, effort: "high" } as const;
+    const low = { enabled: true, effort: "low" } as const;
+    for (const [label, reasoning, initialReasoning, expected] of [
+      ["explicit effort", high, undefined, high],
+      ["provider default", undefined, undefined, undefined],
+      ["fresh draft override", high, low, low],
     ] as const) {
       const requests: ModelRequest[] = [];
       const events = new EventEmitter();
@@ -3987,6 +4034,7 @@ describe("createCognitionLayer", () => {
         blueprintDesigner: {
           modelName: "architect",
           reasoning,
+          initialReasoning,
           onJobCompleted: (job, blueprint) => events.emit("completed", job, blueprint),
           model: {
             id: "test-architect",
@@ -4006,10 +4054,10 @@ describe("createCognitionLayer", () => {
         },
       });
       assert.equal(requests.length, 1, label);
-      if (reasoning === undefined) {
+      if (expected === undefined) {
         assert.equal(Object.hasOwn(requests[0], "reasoning"), false, label);
       } else {
-        assert.deepEqual(requests[0].reasoning, reasoning, label);
+        assert.deepEqual(requests[0].reasoning, expected, label);
       }
     }
   });

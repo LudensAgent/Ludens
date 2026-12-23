@@ -55,10 +55,11 @@ import type {
 import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import type { ModelProvider } from "@ludensagent/core/providers";
 import { createInMemoryExecutionJournal } from "@ludensagent/core/execution";
-import type {
-  ModelRequest,
-  ModelResponse,
-  ToolCall,
+import {
+  ProviderError,
+  type ModelRequest,
+  type ModelResponse,
+  type ToolCall,
 } from "@ludensagent/core/protocol";
 import {
   buildReasoningProfiles,
@@ -742,18 +743,19 @@ describe("createSessionRuntime", () => {
     });
   }
 
-  it("defaults the background architect to low reasoning and honors explicit overrides", async () => {
+  it("defaults the background architect to high reasoning and honors explicit overrides", async () => {
     const low = { enabled: true, effort: "low" } as const;
+    const high = { enabled: true, effort: "high" } as const;
     for (const [label, deliberate, blueprintReasoning, expected] of [
-      ["unspecified profile reasoning", undefined, undefined, low],
-      ["unspecified effort", { enabled: true }, undefined, low],
-      ["low effort", low, undefined, low],
-      ["medium effort", { enabled: true, effort: "medium" }, undefined, low],
-      ["high effort", { enabled: true, effort: "high" }, undefined, low],
-      ["max effort", { enabled: true, effort: "max" }, undefined, low],
+      ["unspecified profile reasoning", undefined, undefined, high],
+      ["unspecified effort", { enabled: true }, undefined, high],
+      ["low effort", low, undefined, high],
+      ["medium effort", { enabled: true, effort: "medium" }, undefined, high],
+      ["high effort", high, undefined, high],
+      ["max effort", { enabled: true, effort: "max" }, undefined, high],
       ["disabled reasoning", { enabled: false }, undefined, { enabled: false }],
       ["explicit low effort", { enabled: false }, low, low],
-      ["explicit high effort", low, { enabled: true, effort: "high" }, { enabled: true, effort: "high" }],
+      ["explicit high effort", low, high, high],
       ["explicit disable", { enabled: true, effort: "max" }, { enabled: false }, { enabled: false }],
     ] as const) {
       await withRuntime(async (input) => {
@@ -799,10 +801,11 @@ describe("createSessionRuntime", () => {
 
   for (const [outcome, error, errorCode] of [
     ["completed", undefined, undefined],
-    ["failed", `Invalid design: ${"long detail ".repeat(75)}`, "subagent_exception"],
-    ["disconnected", "Connection closed", "provider_disconnected"],
+    ["failed", new Error(`Invalid design: ${"long detail ".repeat(75)}`), "subagent_exception"],
+    ["failed", new ProviderError({ code: "timeout", message: "Model request timed out" }), "design_timeout"],
+    ["disconnected", new Error("Connection closed"), "provider_disconnected"],
   ] as const) {
-    it(`finishes the calling turn while blueprint design is running and wakes the session when ${outcome}`, async () => {
+    it(`finishes the calling turn while blueprint design is running and wakes the session on ${errorCode ?? outcome}`, async () => {
       await withRuntime(async (input) => {
         const events = new EventEmitter();
         const release = once(events, "release");
@@ -825,7 +828,7 @@ describe("createSessionRuntime", () => {
             id: "gated-architect",
             async generate(request) {
               await release;
-              if (error) throw new Error(error);
+              if (error) throw error;
               return {
                 finishReason: "stop",
                 content: panelDesign,
@@ -873,7 +876,10 @@ describe("createSessionRuntime", () => {
           } else {
             assert.ok(summary.includes(`status=${outcome}`) && summary.includes(`errorCode=${errorCode}`), summary);
             assert.match(summary, /stage=generating/);
-            assert.ok(summary.includes(error!.slice(0, 16)), summary);
+            assert.ok(summary.includes(error.message.slice(0, 16)), summary);
+            assert.ok(summary.endsWith(errorCode === "design_timeout"
+              ? 'Generation timed out (model latency or dense/sloped site volume); inspect via blueprint__design({ operation: "status", jobId }) before retrying or simplifying siteBounds/intent.'
+              : 'Inspect via blueprint__design({ operation: "status", jobId }) before retrying with adjusted siteBounds/constraints.'), summary);
             assert.match(summary, /blueprint__design\(\{ operation: "status", jobId \}\).*before retrying/);
             assert.match(context, /\[signal:blueprint:design_jobs\]/);
             now += 1_800_001;
@@ -3239,6 +3245,9 @@ describe("createSessionRuntime", () => {
                 { crop: "shoot", plantWith: "flora:bud" },
                 { crop: "frond", plantWith: "spore" },
                 { crop: "bloom", plantWith: "pip" },
+                { crop: "herb", plantWith: "sprig" },
+                { crop: "root", plantWith: "bulb" },
+                { crop: "shrub", plantWith: "nut" },
               ],
             },
           },
@@ -3357,15 +3366,15 @@ describe("createSessionRuntime", () => {
             { item: "pip", count: 4 }, { item: "flora:bud", count: 7 }, { item: "spore", count: 4 }, { item: "kernel", count: 4 },
           ],
         }, { origin: "reported" });
-        const carried = "flora:bud x7, kernel x4, spore x4";
+        const carried = "flora:bud x7, kernel x4, spore x4, pip x4";
         await read();
         assertStock(carried, carried, "fresh self inventory on both surfaces");
         const ranked = new Map([["pip", 5], ["spore", 5], ["flora:bud", 8], ["kernel", 5], ["other", 99]]);
         const reported = new Map([["spore", 3]]);
         const partial = new Map([["pip", 2]]);
         for (const [label, facts, expected] of [
-          ["observed, ranked and capped", { assetCounts: ranked, reportedAssetCounts: reported, partialAssetCounts: partial },
-            "flora:bud x8, kernel x5, spore x5"],
+          ["observed, ranked and filtered", { assetCounts: ranked, reportedAssetCounts: reported, partialAssetCounts: partial },
+            "flora:bud x8, kernel x5, spore x5, pip x5"],
           ["reported before partial", { reportedAssetCounts: reported, partialAssetCounts: partial }, "spore x3"],
           ["partial", { partialAssetCounts: partial }, "pip x2"],
           ["observed zero", { assetCounts: new Map([["kernel", 0]]), reportedAssetCounts: reported }, undefined],
@@ -3409,6 +3418,9 @@ describe("createSessionRuntime", () => {
           ["unknown inventory", { type: "json", schemaId: "pack-v1", value: null }, undefined, undefined],
           ["late reading superseded by unknown inventory", otherStock, offlineSince + 1, undefined],
           ["observed count map", { type: "json", schemaId: "pack-v1", value: { pip: 1 } }, undefined, "pip x1"],
+          ["six most numerous of seven carried plantables", { type: "json", schemaId: "pack-v1",
+            value: { pip: 1, "flora:bud": 7, spore: 4, kernel: 5, sprig: 3, bulb: 2, nut: 6 } }, undefined,
+            "flora:bud x7, nut x6, kernel x5, spore x4, sprig x3, bulb x2"],
           ["non-inventory scalar", { type: "number", value: 9 }, undefined, undefined],
           ["partial inventory", { type: "json", schemaId: "pack-v1", value: [{ item: "spore", count: 2 }, {}] }, undefined, "spore x2"],
           ["zero matching stock", { type: "string", value: "kernel x0, other x4" }, undefined, undefined],
@@ -4190,10 +4202,12 @@ describe("createSessionRuntime", () => {
         assert.match(blueprint, /Also fits compact temporary shelters, multi-layer walls\/roofs, and half-built sites.*already-placed cells reconcile as matched.*body-overlap.*support-face visibility.*roof-vantage limits/);
         assert.match(blueprint, /existing portal\/frame\/support blocks in siteBounds.*reconcile as matched.*structure and subgrade.*future damage patrol/);
         assert.match(blueprint, /Cultivated plots can declare irrigated substrate and empty overhead clearance without locking crop counts to current seeds\./);
+        assert.match(blueprint, /Upkeep patrol tracks bare substrate, mature crops, and structural damage without restricting crop choice\./);
         assert.match(blueprint, /background without blocking ongoing actions.*notif\w*.*automatically.*completion/i);
         assert.match(blueprint, /observed site terrain.*game rules/i);
         assert.match(blueprint, /stepped.*stairs.*ramps.*2-cell overhead clearance.*1-cell tread.*1x1.*columns obstruct paths until cleared/i);
         assert.match(blueprint, /1[–-]2 cell margin.*pit depth.*siteBounds.*foundations.*doorways/i);
+        assert.match(blueprint, /Observed open, low-relief ground reduces clearing and backfill volume on larger footprints\./);
         assert.match(blueprint, /multi-material 3D blueprint.*16,384 cells.*properties.*route\.phases/);
         assert.match(blueprint, /status.*list_jobs.*interrupted jobs/);
         assert.match(blueprint, /blueprint__plan.*next_batch.*default 8.*max 16.*\{support, face\}.*needsVantage.*materialProgress/);
@@ -7790,8 +7804,12 @@ describe("createSessionRuntime", () => {
     });
   });
 
-  it("invalidates cached blueprint patrol on completed mutating executions without bypassing throttle on read-only probes", async () => {
-    await withRuntime(async (input) => {
+  it("invalidates cached blueprint patrol on completed mutating executions without bypassing throttle on read-only probes", async (t) => {
+    for (const [label, status, heading] of [
+      ["completed plot", "completed", "Observed completed blueprint plot state:"],
+      ["planned plot", "planned", "Observed blueprint plot state:"],
+      ["legacy plot", undefined, "Observed blueprint plot state:"],
+    ] as const) await t.test(label, () => withRuntime(async (input) => {
       const base = GRIDWORLD_BASE_SKILLS[0];
       const baseDef = gridworldBaseDefinitionFor(base.skillId);
       const skillRefs = new Map<string, SkillRef>();
@@ -7829,7 +7847,7 @@ describe("createSessionRuntime", () => {
       const plotBlueprint = {
         blueprintId: "farm_plot",
         title: "Farm plot",
-        status: "completed" as const,
+        status,
         revision: 1,
         updatedAt: 1_000,
         spaceId: "space-a",
@@ -7949,6 +7967,8 @@ describe("createSessionRuntime", () => {
         } while (!deadline.aborted);
         assert.equal(patrolReads, 1);
         assert.match(seenPrompts.at(-1) ?? "", /\[signal:blueprint:cultivation\][\s\S]*bare 4/);
+        const plotState = seenPrompts.at(-1)?.match(/\[signal:blueprint:cultivation\][^\n]*\n([^\n]+)/)?.[1];
+        assert.ok(plotState?.startsWith(`${heading} farm_plot "Farm plot": tilled 4/4, bare 4`), plotState);
 
         // A completed read-only probe within 15s must NOT invalidate the patrol throttle.
         planted = true;
@@ -7976,7 +7996,7 @@ describe("createSessionRuntime", () => {
         stopObs();
         await handle.close();
       }
-    });
+    }));
   });
 
   it("reconciles orphaned running executions during restoreSession without TDZ ReferenceError", async () => {

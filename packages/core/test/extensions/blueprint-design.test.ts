@@ -817,7 +817,9 @@ test("the architect's compact example saves a multi-material layout with clear s
   assert.match(capturedPrompt, /doorway\/opening cutouts.*1x2.*AFTER walls/i);
   assert.match(capturedPrompt, /base\/plinth.*corner\/beam frame.*recessed openings.*overhanging roof silhouette/i);
   assert.match(capturedPrompt, /welcoming transition.*functional zones/i);
+  assert.match(capturedPrompt, /one-way without self-debate or cell-by-cell checking/i);
   assert.match(DEFAULT_DESIGN_THINKING_GUIDANCE, /architectural hierarchy & lived-in details/i);
+  assert.match(DEFAULT_DESIGN_THINKING_GUIDANCE, /Thinking budget STRICT <=120 words.*NEVER self-debate, second-guess, or verify cell-by-cell/);
   const parsedExample = JSON.parse(capturedExample) as { regions: readonly { hollow?: boolean }[] };
   assert.ok(parsedExample.regions.every((region) => !region.hollow), "example should use explicit perimeter walls instead of hollow:true");
   const saved = await store.get("example");
