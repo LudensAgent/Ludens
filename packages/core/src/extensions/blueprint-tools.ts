@@ -395,7 +395,7 @@ export interface BlueprintToolsOptions {
   readonly clock?: () => number;
   /** Occupied labels that do not provide solid support or occlude sightlines. */
   readonly nonSupportingLabels?: readonly string[];
-  /** Observed fluid surfaces excluded from apron grading. */
+  /** Fluid labels used for integrity checks, placement hints, and exclusion from apron grading. */
   readonly fluidLabels?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
   readonly equivalentMaterialGroups?: readonly BlueprintEquivalentMaterialGroup[];
@@ -3242,6 +3242,7 @@ function findCandidateVantages(
     return { candidateVantages: [], stepReachableVantage: undefined };
   }
   const vantageReach = geometry.reachLimit ?? 4.2;
+  const comfortableReach = Math.max(1.5, vantageReach - 0.5);
   // Include the neighborhood for stance eligibility and any cell
   // whose face can be reached from the candidate eye.
   const searchReach = Math.max(vantageReach, 4.2);
@@ -3342,24 +3343,24 @@ function findCandidateVantages(
     }
     if (nearby === undefined) continue;
     const eye = { x: x + 0.5, y: y + 1.62, z: z + 0.5 };
+    const canReach = (target: typeof remaining[number], reach: number) => target.kind === "missing"
+      ? findPlacementSupport(
+          target, solidAt, eye, reach, allowedFacesByKey.get(cellKey(target.x, target.y, target.z)),
+        ) !== undefined
+      : canSeeClearFace(target, eye, solidAt, reach);
     let eligible = false;
     let reachableTargets = 0;
+    let comfortableTargets = 0;
     for (const target of nearby) {
       const dx = Math.abs(target.x - x), dy = target.y - y, dz = Math.abs(target.z - z);
       if (dx <= horizontal && dz <= horizontal && dy >= minY && dy <= maxY) eligible = true;
       else if (exactOffsets && (!fringe || dx > horizontal + 1 || dz > horizontal + 1 || dy < minY - 1 || dy > maxY + 1)) continue;
-      if (target.kind === "missing"
-        ? findPlacementSupport(
-            target,
-            solidAt,
-            eye,
-            vantageReach,
-            allowedFacesByKey.get(cellKey(target.x, target.y, target.z)),
-          ) !== undefined
-        : canSeeClearFace(target, eye, solidAt, vantageReach)) reachableTargets++;
+      if (!canReach(target, vantageReach)) continue;
+      reachableTargets++;
+      if (canReach(target, comfortableReach)) comfortableTargets++;
     }
     if (eligible && reachableTargets > 0) candidateVantages.push({
-      x, y, z, reachableTargets,
+      x, y, z, reachableTargets, comfortableTargets,
       ...(actorPosition === undefined ? {} : {
         distanceFromActor: pointDistance(actorPosition, { x: x + 0.5, y, z: z + 0.5 }),
       }),
@@ -3367,6 +3368,7 @@ function findCandidateVantages(
   }
   candidateVantages.sort((left, right) =>
     right.reachableTargets - left.reachableTargets ||
+    right.comfortableTargets - left.comfortableTargets ||
     (left.distanceFromActor ?? 0) - (right.distanceFromActor ?? 0) ||
     left.y - right.y || left.x - right.x || left.z - right.z
   );
@@ -3378,7 +3380,11 @@ function findCandidateVantages(
     !top.some((vantage) => Math.abs(vantage.y - actorFloorY) <= 1)
       ? candidateVantages.find((vantage) => Math.abs(vantage.y - actorFloorY) <= 1)
       : undefined;
-  return { candidateVantages: top, stepReachableVantage };
+  const publicVantage = ({ comfortableTargets, ...vantage }: typeof top[number]) => vantage;
+  return {
+    candidateVantages: top.map(publicVantage),
+    stepReachableVantage: stepReachableVantage === undefined ? undefined : publicVantage(stepReachableVantage),
+  };
 }
 
 function lastMaterialProgress(
@@ -3510,13 +3516,17 @@ function reconciliationProgress(
   };
 }
 
-/** Checks baseline solids and exposed clearance targets against fresh occupancy evidence. */
+/** Checks structural targets and exposed clearances against fresh evidence, excluding declared crops. */
 export function auditBlueprintIntegrity(
   record: SpatialBlueprintRecord,
   observations: readonly SpatialBlueprintObservedCell[],
-  options: BlueprintObservationRules & { readonly clock?: () => number; readonly ignoreClearance?: boolean } = {},
+  options: BlueprintObservationRules & {
+    readonly clock?: () => number;
+    readonly ignoreClearance?: boolean;
+    readonly cultivationRules?: CompiledBlueprintCultivationRules;
+  } = {},
 ): BlueprintIntegrityAuditResult {
-  const solids = record.cells.filter((cell) => cell.expect !== "empty");
+  const solids = record.cells.filter((cell) => cell.expect !== "empty" && !options.cultivationRules?.crops.has(cell.expect));
   const savedKeys = new Set(record.progress?.completionBaseline?.intactSolidKeys);
   const prior = record.progress?.observedCellStatuses;
   const priorTransforms = record.progress?.observedInPlaceTransforms;
@@ -4140,7 +4150,7 @@ export function createBlueprintTools(
   const boundSessionId = options.sessionId;
   const allowManualDefine = options.allowManualDefine ?? true;
   const nonSupportingLabels = new Set(options.nonSupportingLabels);
-  compileBlueprintCultivationRules(options.cultivationRules);
+  const cultivationRules = compileBlueprintCultivationRules(options.cultivationRules);
   const { inPlaceTransformations, emptyPlacementByTarget } = compileBlueprintTransformationRules(options.inPlaceTransformations);
   const { equivalentMaterials, equivalentPlaceWithByTarget } =
     compileBlueprintEquivalentMaterialRules(options.equivalentMaterialGroups, inPlaceTransformations);
@@ -4176,7 +4186,9 @@ export function createBlueprintTools(
 
   const reconcileProgress = (record: SpatialBlueprintRecord, reconciliation: ReturnType<typeof reconcileBlueprint>) => {
     const damage = record.status === "completed"
-      ? auditBlueprintIntegrity(record, [...reconciliation.geometry.observedMap.values()], { ...observationRules, clock }).progress
+      ? auditBlueprintIntegrity(record, [...reconciliation.geometry.observedMap.values()], {
+          ...observationRules, cultivationRules, clock,
+        }).progress
       : undefined;
     if (damage === undefined) {
       return {
@@ -4560,10 +4572,11 @@ export function createBlueprintTools(
               actorPosition !== undefined && cell.y === Math.floor(actorPosition.y - 1e-4) &&
               overlapsHorizontally(cell);
 
-            const batch: Array<Record<string, unknown>> = [];
+            type BatchStep = Record<string, unknown> & { action: string; expect: string };
+            const batch: BatchStep[] = [];
             const deferredOutOfReach: Array<Record<string, unknown>> = [];
             const deferredOverlap: Array<Record<string, unknown>> = [];
-            const deferredUnderfoot: Array<Record<string, unknown>> = [];
+            const deferredUnderfoot: BatchStep[] = [];
             const deferredCleanup = [];
             let sealedClearCount = 0;
             const deferredPlacements = [];
@@ -4931,7 +4944,7 @@ export function createBlueprintTools(
             };
 
             const placements = [];
-            const deferredLayerBarrierReady: Array<typeof readyNow[number] & Record<string, unknown>> = [];
+            const deferredLayerBarrierReady: Array<typeof readyNow[number] & BatchStep> = [];
             const deferredLayerBarrierKeys = new Set<string>();
             for (const item of readyNow) {
               const key = cellKey(item.x, item.y, item.z);
@@ -5541,7 +5554,12 @@ export function createBlueprintTools(
                       ? 'If you need a batch-editing skill, look it up with capability__list({ query: "batch" }). Clear stage: submit all listed clear/mine steps in order (top-down, near-to-far) in one batch call. Placements begin automatically once clearing finishes.' +
                         (nextVantages.length > 0 ? " After this batch, nextVantages[0] reaches additional remaining cells in this phase." : "") +
                         (canComplete ? ` ${completionHint}` : "")
-                      : 'If you need a batch-editing skill, look it up with capability__list({ query: "batch" }). Place stage: submit the listed steps in order in one batch call (bottom-up, far-to-near; convert transform_in_place cells directly without clearing them to empty first). Orientation-independent placements may omit support and face hints if the skill resolves visible adjacent supports.' +
+                      : 'If you need a batch-editing skill, look it up with capability__list({ query: "batch" }). Place stage: submit the listed steps in order in one batch call (bottom-up, far-to-near).' +
+                        (batch.some(({ action }) => action === "transform_in_place")
+                          ? " transform_in_place steps use a tool or item in place, without raw block placement or clearing to empty first." : "") +
+                        (batch.some(({ expect }) => fluidLabels.has(expect))
+                          ? " Fluid targets use a fluid item or container instead of solid block placement." : "") +
+                        " Orientation-independent placements may omit support and face hints if the skill resolves visible adjacent supports." +
                         (nextVantages.length > 0 ? " After this batch, nextVantages[0] reaches additional remaining cells in this phase." : "") +
                         (canComplete ? ` ${completionHint}` : "")
                     : phaseComplete
