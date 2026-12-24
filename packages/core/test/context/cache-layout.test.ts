@@ -159,6 +159,40 @@ function tokensBeforeTail({ request }: ContextBuildResult, factor = 1): number {
   return [...messages, ...tools].reduce((total, tokens) => total + Math.ceil(tokens * factor), 0);
 }
 
+async function appendEpochPair({ manager, session }: CacheHarness, runId: string, step = runId) {
+  const owner = { metadata: { runId } };
+  await manager.appendMessages(session.id, [
+    assistantToolCall(`assistant_${step}`, `call_${step}`, undefined, owner),
+    toolResultMessage(`result_${step}`, `call_${step}`, undefined, owner),
+  ]);
+}
+
+const epochCatalog = {
+  id: "catalog", kind: "observation", summary: "known locations ".repeat(140), createdAt: 1,
+} as const;
+
+async function createRecallHarness(messages = [user()]) {
+  let searches = 0;
+  const harness = await createHarness(undefined, messages, {
+    ports: {
+      memory: {
+        async search() {
+          searches += 1;
+          const documentId = `doc_${searches}`;
+          return {
+            entries: [{
+              id: "memory:note", type: "memory", source: "memory", content: `Observation ${searches}`,
+              createdAt: 1, provenance: "source", freshness: "recent", references: [documentId],
+            }],
+            references: [{ id: `ref_${searches}`, source: "knowledge", documentId, contentHash: `hash_${searches}` }],
+          };
+        },
+      },
+    },
+  });
+  return { ...harness, searches: () => searches };
+}
+
 test("an unchanged prefix reuses canonical message and tool-list fingerprints across cloned requests", async (t) => {
   const harness = await createHarness(undefined, [
     user(), assistantToolCall("msg_call", "call_1"), toolResultMessage("msg_result", "call_1"),
@@ -2235,6 +2269,238 @@ test("Session Epoch Anchor preserves cross-Run prefixes and warm memories and ro
     assert.ok(runE1DifferentModel.selectedEntryIds.includes("memory:farm_notes"));
   } finally {
     await base.cleanup();
+  }
+});
+
+test("high → max → high → max restores each anchor and frozen overlay at its original position", async (t) => {
+  const harness = await createHarness(undefined, [user()]);
+  t.after(harness.cleanup);
+  const build = (effort: "high" | "max", runId: string, version: number) => harness.build({
+    runId,
+    reasoning: { enabled: true, effort },
+    signals: [
+      epochCatalog,
+      { id: "reading", kind: "observation", summary: `${effort} v${version} ${"7".repeat(240)}`, createdAt: 1 },
+    ],
+  });
+  const pin = async (effort: "high" | "max") => {
+    await build(effort, effort, 1);
+    await appendEpochPair(harness, effort, `${effort}_1`);
+    await build(effort, effort, 2);
+    await appendEpochPair(harness, effort, `${effort}_2`);
+    const pinned = await build(effort, effort, 2);
+    await appendEpochPair(harness, effort, `${effort}_3`);
+    return pinned;
+  };
+  const high = await pin("high");
+  const max = await pin("max");
+
+  // Two system messages and one user precede high. Each run then appends three tool pairs.
+  for (const [effort, previous, anchorIndex, pinIndex] of [
+    ["high", high, 3, 8],
+    ["max", max, 9, 14],
+  ] as const) {
+    const resumed = await build(effort, `resume_${effort}`, 2);
+    const anchor = previous.request.messages[anchorIndex]!.content!;
+    const overlay = previous.request.messages[pinIndex]!.content!;
+    assert.ok(anchor.includes(`${effort} v1`), effort);
+    assert.ok(overlay.includes(`${effort} v2`), effort);
+    assert.equal(resumed.request.messages[anchorIndex]?.content, anchor, effort);
+    assert.equal(resumed.request.messages[pinIndex]?.content, overlay, effort);
+    assert.equal(resumed.request.messages[pinIndex + 1]?.id, `assistant_${effort}_3`, effort);
+    // Session diagnostics compare adjacent calls. Compare the same effort's segments across the switch.
+    assert.equal(resumed.trace.cache?.previous?.firstDivergent, "model", effort);
+    const before = allSegmentHashes(previous);
+    const firstDivergent = allSegmentHashes(resumed).findIndex((hash, index) => hash !== before[index]);
+    assert.equal(firstDivergent, before.length - 1, `${effort} matches through its pin before the old tail`);
+    assert.doesNotMatch(resumed.request.messages.at(-1)!.content!, /signal:reading/, effort);
+  }
+});
+
+test("fast calls keep their anchor and the latest deliberate recall across repeated zero-source builds", async (t) => {
+  const harness = await createRecallHarness();
+  t.after(harness.cleanup);
+  const fast = (runId: string) => harness.build({
+    runId, signals: [epochCatalog], reasoning: { enabled: true, effort: "high" },
+    profile: { ...profile, mode: "fast", retrieval: "minimal" }, retrievalPlan: { sources: [] },
+  });
+  const deliberate = (runId: string, effort: "low" | "max") => harness.build({
+    runId, signals: [epochCatalog], reasoning: { enabled: true, effort },
+    profile: { ...profile, mode: "deliberate", retrieval: "full" }, retrievalPlan: { sources: ["memory"] },
+  });
+  await deliberate("seed", "low");
+  const opening = await fast("fast");
+  const anchor = opening.request.messages[3]!.content!;
+  assert.match(anchor, /Observation 1/);
+  await appendEpochPair(harness, "fast");
+  const recalled = await deliberate("deliberate", "max");
+  assert.equal(recalled.trace.retrievalSnapshotStatus, "fresh");
+  await appendEpochPair(harness, "deliberate");
+  // An omitted plan is not a warm read, and its empty snapshot must not mask the latest memory.
+  const empty = await harness.build({
+    runId: "empty", signals: [epochCatalog], reasoning: { enabled: true, effort: "medium" },
+  });
+  assert.ok(!empty.selectedEntryIds.includes("memory:note"));
+
+  for (const runId of ["resume", "repeat"]) {
+    const result = await fast(runId);
+    assert.equal(result.request.messages[3]?.content, anchor, runId);
+    assert.match(result.request.messages.at(-1)!.content!, /Observation 2/, runId);
+    assert.ok(result.selectedEntryIds.includes("memory:note"), runId);
+    assert.deepEqual(result.documentRefs.map(ref => ref.documentId), ["doc_2"], runId);
+    assert.equal(result.trace.retrievalSnapshotStatus, undefined, runId);
+    assert.equal(harness.searches(), 2, runId);
+    await appendEpochPair(harness, runId);
+  }
+});
+
+test("a Call 1 retry across keys suppresses warm recall without discarding the returning key's layout", async (t) => {
+  const harness = await createRecallHarness();
+  t.after(harness.cleanup);
+  const high = {
+    reasoning: { enabled: true, effort: "high" }, signals: [epochCatalog],
+  } satisfies Partial<ContextBuildRequest>;
+  const opening = await harness.build({ ...high, runId: "original" });
+  await appendEpochPair(harness, "original");
+  await harness.build({
+    runId: "retry", reasoning: { enabled: true, effort: "max" }, retrievalPlan: { sources: ["memory"] },
+  });
+  await harness.build({
+    runId: "other", reasoning: { enabled: true, effort: "low" }, signals: [epochCatalog],
+  });
+  const result = await harness.build({ ...high, runId: "retry", retrievalPlan: { sources: [] } });
+  assert.equal(result.request.messages[3]?.content, opening.request.messages[3]?.content);
+  assert.ok(!result.selectedEntryIds.includes("memory:note"));
+  assert.deepEqual(result.documentRefs, []);
+  assert.equal(harness.searches(), 1);
+});
+
+test("history trims and Active Context changes retire stale sibling anchors", async (t) => {
+  for (const [label, trim, replace, expectedRefs] of [
+    ["trim with a new anchor", true, true, ["doc_3"]],
+    ["new Active Context with the same first message", false, true, ["doc_3"]],
+    ["trim without a replacement anchor", true, false, []],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const history = [user("old"), user("current")];
+      const harness = await createRecallHarness(history);
+      t.after(harness.cleanup);
+      const efforts = ["high", "low"] as const;
+      for (const effort of efforts) {
+        await harness.build({
+          runId: `old_${effort}`, reasoning: { enabled: true, effort }, retrievalPlan: { sources: ["memory"] },
+        });
+      }
+      if (!trim) {
+        const active = await harness.manager.getActiveContext(harness.session.id);
+        await harness.manager.saveActiveContext(harness.session.id, {
+          ...active, transcriptAnchor: 1, items: [{ message: history[0], transcriptSequence: 1 }],
+        });
+      }
+      const window = trim ? { ...profile, maxHistoryMessages: 1 } : profile;
+      const reset = await harness.build({
+        runId: "reset", profile: window, reasoning: { enabled: true, effort: "max" },
+        retrievalPlan: replace ? { sources: ["memory"] } : undefined,
+      });
+      assert.equal(reset.request.messages[2]?.id, trim ? "current" : "old");
+      for (const effort of efforts) {
+        // An unpruned origin would suppress the new recall as a retry. Without a
+        // replacement, a fresh run would instead pick up the stale memory.
+        const resumed = await harness.build({
+          runId: replace ? `old_${effort}` : `fresh_${effort}`,
+          profile: window, reasoning: { enabled: true, effort }, retrievalPlan: { sources: [] },
+        });
+        assert.deepEqual(resumed.documentRefs.map(ref => ref.documentId), expectedRefs, effort);
+      }
+    });
+  }
+});
+
+test("a fourth cache key evicts the least recently used anchor after a reuse", async (t) => {
+  const harness = await createHarness(undefined, [user()]);
+  t.after(harness.cleanup);
+  // Each new anchor follows the user and all preceding tool pairs.
+  const calls = [
+    ["high", 3], ["max", 5], ["low", 7], ["high", 3],
+    ["medium", 11], ["low", 7], ["high", 3], ["max", 17],
+  ] as const;
+  for (const [step, [effort, expectedIndex]] of calls.entries()) {
+    const runId = `run_${step}`;
+    const { request } = await harness.build({
+      runId,
+      reasoning: { enabled: true, effort },
+      signals: [epochCatalog],
+    });
+    const index = request.messages.findIndex(message => message.content?.includes("signal:catalog"));
+    assert.equal(index, expectedIndex, `step ${step} (${effort})`);
+    await appendEpochPair(harness, runId);
+  }
+});
+
+test("reusing an anchor protects its session when the 65th session opens", async (t) => {
+  const harness = await createRecallHarness();
+  t.after(harness.cleanup);
+  const idle = await harness.manager.create("idle");
+  for (const sessionId of [harness.session.id, idle.id]) {
+    await harness.build({ sessionId, runId: "seed", retrievalPlan: { sources: ["memory"] } });
+  }
+  await appendEpochPair(harness, "seed");
+  const openSession = async (index: number) => {
+    const session = await harness.manager.create(`world_epoch_${index}`);
+    await harness.build({ sessionId: session.id, signals: [epochCatalog] });
+  };
+  for (let index = 3; index <= 64; index += 1) await openSession(index);
+  const reused = await harness.build({ runId: "reuse", retrievalPlan: { sources: [] } });
+  assert.match(reused.request.messages[3]?.content ?? "", /Observation 1/);
+  await openSession(65);
+
+  for (const [sessionId, expectedRefs] of [[harness.session.id, ["doc_1"]], [idle.id, []]] as const) {
+    const result = await harness.build({ sessionId, runId: "resume", retrievalPlan: { sources: [] } });
+    assert.deepEqual(result.documentRefs.map(ref => ref.documentId), expectedRefs, sessionId);
+  }
+});
+
+test("an anchorless Call 1 drops only the selected key when the window is unchanged", async (t) => {
+  const harness = await createHarness(undefined, [user()]);
+  t.after(harness.cleanup);
+  const build = (effort: "high" | "max", runId: string) => harness.build({
+    runId, reasoning: { enabled: true, effort }, signals: [epochCatalog],
+  });
+  await build("high", "original");
+  await appendEpochPair(harness, "original");
+  await build("max", "sibling");
+  await appendEpochPair(harness, "sibling");
+  const cleared = await harness.build({ runId: "clear", reasoning: { enabled: true, effort: "high" } });
+  assert.equal(cleared.request.messages.at(-2)?.id, "result_sibling");
+  for (const [effort, expectedIndex] of [["max", 5], ["high", 7]] as const) {
+    const { request } = await build(effort, `resume_${effort}`);
+    assert.match(request.messages[expectedIndex]?.content ?? "", /signal:catalog/, effort);
+  }
+});
+
+test("a temporary mid-Run fallback interrupts only the active key's delta observations", async (t) => {
+  const harness = await createHarness(undefined, []);
+  t.after(harness.cleanup);
+  const reading = { id: "reading", kind: "observation", summary: "7".repeat(240), createdAt: 2 } as const;
+  const efforts = ["high", "max"] as const;
+  for (const effort of efforts) {
+    await harness.build({ reasoning: { enabled: true, effort }, signals: [epochCatalog] });
+  }
+  await appendEpochPair(harness, "run_1");
+  const changed = (effort: "high" | "max") => harness.build({
+    reasoning: { enabled: true, effort }, signals: [epochCatalog, reading],
+  });
+  for (const effort of efforts) {
+    const first = await changed(effort);
+    assert.match(first.request.messages.at(-1)!.content!, /signal:reading/, effort);
+  }
+  const fallback = await harness.build({ reasoning: { enabled: true, effort: "high" } });
+  assert.equal(fallback.request.messages[2]?.id, "assistant_run_1");
+  for (const [effort, pinned] of [["high", false], ["max", true]] as const) {
+    const { request } = await changed(effort);
+    assert.match(request.messages[2]?.content ?? "", /signal:catalog/, effort);
+    assert.equal(request.messages.at(-1)!.content!.includes("signal:reading"), !pinned, effort);
+    assert.equal(request.messages.at(-2)!.content!.includes("signal:reading"), pinned, effort);
   }
 });
 

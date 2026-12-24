@@ -18,6 +18,7 @@ import type {
   ActiveContextSnapshot,
   ExecutionRef,
   MindSession,
+  SessionId,
   TranscriptEntry,
 } from "@ludensagent/core/session/types.ts";
 import { isCancelled } from "@ludensagent/core/context/abort.ts";
@@ -101,6 +102,7 @@ import type {
 const MAX_TRACKED_CACHE_SESSIONS = 64;
 const MAX_TRACKED_RETRIEVAL_SNAPSHOTS = 64;
 const MAX_TRACKED_EPOCH_ANCHORS = 64;
+const MAX_EPOCH_ANCHORS_PER_SESSION = 3;
 const MAX_TRACKED_HISTORY_STARTS = 64;
 const MAX_EPOCH_DELTA_RATIO = 0.65;
 const SLID_HISTORY_BRIDGE_READ_LIMIT = 24;
@@ -382,7 +384,6 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
   }
   interface EpochAnchorSnapshot {
     readonly originRunId: string;
-    readonly cacheModelKey: string;
     readonly activeContextVersion: number;
     readonly anchorFirstHistoryId?: string;
     readonly anchorAfterMessageId?: string;
@@ -398,7 +399,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
     readonly retrievedReferences: readonly DocumentReference[];
   }
   const retrievalSnapshots = new Map<string, RetrievalSnapshot>();
-  const epochAnchors = new Map<string, EpochAnchorSnapshot>();
+  const epochAnchors = new Map<SessionId, Map<string, EpochAnchorSnapshot>>();
   const cacheFingerprints = new Map<string, { segments: ContextCacheSegments; memo: FingerprintMemo }>();
   const historyStarts = new Map<string, string>();
 
@@ -619,14 +620,32 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       const hasRetrievalSources = sourceCount > 0;
       const retrievalKey = `${sessionId}\u0000${input.runId}`;
       const planKey = JSON.stringify(input.retrievalPlan ?? null);
-      const cachedEpoch = epochAnchors.get(sessionId);
+      // Model and reasoning settings partition the provider's cached prefixes.
+      const cacheModelKey = JSON.stringify([
+        input.model,
+        input.reasoning?.enabled ?? false,
+        input.reasoning?.effort ?? null,
+      ]);
+      const sessionAnchors = epochAnchors.get(sessionId);
+      const cachedEpoch = sessionAnchors?.get(cacheModelKey);
       const hasLoadedSameRunMessage =
         active.items.some((item) =>
           isPostCall1RunMessage(item.message, input.runId)
         ) ||
         tail.some((entry) => isPostCall1RunMessage(entry.message, input.runId));
-      const isSameRunRetryBeforeHistory =
-        cachedEpoch?.originRunId === input.runId && !hasLoadedSameRunMessage;
+      let warmEpoch: EpochAnchorSnapshot | undefined;
+      if (!hasRetrievalSources && input.retrievalPlan !== undefined && sessionAnchors !== undefined) {
+        // Layouts are per key, but explicit zero-source calls can reuse the
+        // session's latest recall. A discarded Call 1 may have used another key.
+        const recent = [...sessionAnchors.values()].reverse();
+        const isSameRunRetryBeforeHistory =
+          !hasLoadedSameRunMessage && recent.some((epoch) => epoch.originRunId === input.runId);
+        if (!isSameRunRetryBeforeHistory) {
+          warmEpoch = recent.find((epoch) =>
+            epoch.activeContextVersion === active.version && epoch.retrievedEntries.length > 0
+          );
+        }
+      }
       const cachedRetrieval = hasRetrievalSources
         ? retrievalSnapshots.get(retrievalKey)
         : undefined;
@@ -638,20 +657,10 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       ) {
         retrieval = cachedRetrieval.result;
         retrievalSnapshotStatus = "reused";
-      } else if (
-        !hasRetrievalSources &&
-        input.retrievalPlan !== undefined &&
-        cachedEpoch !== undefined &&
-        !isSameRunRetryBeforeHistory &&
-        cachedEpoch.activeContextVersion === active.version &&
-        cachedEpoch.retrievedEntries.length > 0
-      ) {
-        // Explicit zero-source plans (such as fast-mode Runs) keep memories
-        // recalled earlier in the same Session Epoch warm at zero retrieval I/O
-        // cost, avoiding both memory blindness and cleared-entry tombstones.
+      } else if (warmEpoch !== undefined) {
         retrieval = {
-          entries: cachedEpoch.retrievedEntries.map((entry) => ({ ...entry })),
-          references: [...cachedEpoch.retrievedReferences],
+          entries: warmEpoch.retrievedEntries.map((entry) => ({ ...entry })),
+          references: [...warmEpoch.retrievedReferences],
           unavailableSources: [],
           traces: [],
         };
@@ -771,18 +780,11 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       ) {
         priorRunsHistoryEnd -= 1;
       }
-      const cacheModelKey = JSON.stringify([
-        input.model,
-        input.reasoning?.enabled ?? false,
-        input.reasoning?.effort ?? null,
-      ]);
-
       let anchorSplitAt: number | undefined;
       if (
         cachedEpoch !== undefined &&
         !isSameRunCall1Retry &&
         !hasPriorSameRunMessage &&
-        cachedEpoch.cacheModelKey === cacheModelKey &&
         cachedEpoch.activeContextVersion === active.version
       ) {
         if (cachedEpoch.anchorAfterMessageId === undefined) {
@@ -1178,30 +1180,44 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           MAX_TRACKED_RETRIEVAL_SNAPSHOTS
         );
       }
+      const snapshotRetrieval = () => ({
+        retrievedEntries: extraction.entries.map((entry) => ({ ...entry })),
+        retrievedReferences: mergeDocumentRefs(retrieval.references, extraction.references),
+      });
+      const pruneStaleAnchors = () => {
+        if (sessionAnchors === undefined) return;
+        const firstHistoryId = selection.history[0]?.id;
+        for (const [key, epoch] of sessionAnchors) {
+          if (
+            epoch.activeContextVersion !== active.version ||
+            (firstHistoryId !== undefined &&
+              epoch.anchorFirstHistoryId !== undefined &&
+              epoch.anchorFirstHistoryId !== firstHistoryId)
+          ) {
+            sessionAnchors.delete(key);
+          }
+        }
+      };
+      const rememberEpoch = (epoch: EpochAnchorSnapshot) => {
+        const anchors = sessionAnchors ?? new Map<string, EpochAnchorSnapshot>();
+        rememberBounded(anchors, cacheModelKey, epoch, MAX_EPOCH_ANCHORS_PER_SESSION);
+        rememberBounded(epochAnchors, sessionId, anchors, MAX_TRACKED_EPOCH_ANCHORS);
+      };
       // A new split already has a layout.runAnchor on the call that opens the Epoch.
       if (assembled.tailSnapshot !== undefined) {
-        rememberBounded(
-          epochAnchors,
-          sessionId,
-          {
-            originRunId: input.runId,
-            cacheModelKey,
-            activeContextVersion: active.version,
-            ...(selection.history.length === 0
-              ? {}
-              : {
-                  anchorFirstHistoryId: selection.history[0]!.id,
-                  anchorAfterMessageId: selection.history.at(-1)!.id,
-                }),
-            ...assembled.tailSnapshot,
-            retrievedEntries: extraction.entries.map((entry) => ({ ...entry })),
-            retrievedReferences: mergeDocumentRefs(
-              retrieval.references,
-              extraction.references
-            ),
-          },
-          MAX_TRACKED_EPOCH_ANCHORS
-        );
+        pruneStaleAnchors();
+        rememberEpoch({
+          originRunId: input.runId,
+          activeContextVersion: active.version,
+          ...(selection.history.length === 0
+            ? {}
+            : {
+                anchorFirstHistoryId: selection.history[0]!.id,
+                anchorAfterMessageId: selection.history.at(-1)!.id,
+              }),
+          ...assembled.tailSnapshot,
+          ...snapshotRetrieval(),
+        });
       } else if (
         cachedEpoch !== undefined &&
         anchorSplitAt !== undefined &&
@@ -1228,29 +1244,23 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
             },
           ];
         }
-        rememberBounded(
-          epochAnchors,
-          sessionId,
-          {
-            ...cachedEpoch,
-            entriesById,
-            ...(overlayPins === undefined ? {} : { overlayPins }),
-            lastDeltaRenderedById: assembled.reusedAnchorDeltaById,
-            ...(hasRetrievalSources ? {
-              retrievedEntries: extraction.entries.map((entry) => ({ ...entry })),
-              retrievedReferences: mergeDocumentRefs(
-                retrieval.references,
-                extraction.references
-              ),
-            } : {}),
-          },
-          MAX_TRACKED_EPOCH_ANCHORS
-        );
+        // Promoting a layout must not make its older recall the newest one again.
+        const recall = hasRetrievalSources ? snapshotRetrieval() : warmEpoch ?? cachedEpoch;
+        rememberEpoch({
+          ...cachedEpoch,
+          entriesById,
+          ...(overlayPins === undefined ? {} : { overlayPins }),
+          lastDeltaRenderedById: assembled.reusedAnchorDeltaById,
+          retrievedEntries: recall.retrievedEntries,
+          retrievedReferences: recall.retrievedReferences,
+        });
       } else if (isCall1OfRun || isMidRunEpochReset || isMidRunAnchorRetry) {
-        epochAnchors.delete(sessionId);
+        sessionAnchors?.delete(cacheModelKey);
+        pruneStaleAnchors();
+        if (sessionAnchors?.size === 0) epochAnchors.delete(sessionId);
       } else if (cachedEpoch?.lastDeltaRenderedById !== undefined) {
         // A temporary fallback keeps the anchor but breaks consecutive delta observations.
-        epochAnchors.set(sessionId, { ...cachedEpoch, lastDeltaRenderedById: undefined });
+        sessionAnchors?.set(cacheModelKey, { ...cachedEpoch, lastDeltaRenderedById: undefined });
       }
       // The token boundary is in-memory. After a restart the first build
       // recomputes it from the full candidates by trimming to the low

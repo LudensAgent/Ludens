@@ -49,6 +49,22 @@ test("agenda tool accepts explicit edits and returns structured failures", async
   ]) assert.equal((await call(args)).metadata?.errorCode, "invalid_request", JSON.stringify(args));
 });
 
+test("default agenda limits accept 200 text and 180 note characters without truncation", async () => {
+  const store = createAgendaStore();
+  const [tool] = createAgendaTools({ store });
+  const context = { ...testContext(), toolCallId: "call_limits" };
+  for (const [field, limit] of [["text", 200], ["note", 180]] as const) {
+    assert.partialDeepStrictEqual(tool.parameters, { properties: { [field]: { maxLength: limit } } }, field);
+    const value = "X".repeat(limit);
+    const args = { operation: "add", text: "with note", [field]: value };
+    const result = await tool.handler(args, context);
+    assert.equal(result.status, "completed", `${field} at ${limit}`);
+    assert.ok((await store.listOpen()).some(item => item[field] === value), field);
+    const rejected = await tool.handler({ ...args, [field]: value + "X" }, context);
+    assert.equal(rejected.metadata?.errorCode, "invalid_request", `${field} at ${limit + 1}`);
+  }
+});
+
 test("bounded agenda protects active items, sheds later work first and trims terminal history", async () => {
   let now = 100;
   const store = createAgendaStore({ clock: () => ++now, limits: { maxOpenItems: 3, maxHistoryItems: 1 } });
@@ -132,8 +148,8 @@ test("edits, dedup thresholds, ordering and validation survive failed requests",
   assert.equal(entries.length, 2);
   for (const run of [
     () => store.add([]), () => store.add(Array(9).fill({ text: "many" })),
-    () => store.add([{ text: " " }]), () => store.add([{ text: "X".repeat(121) }]),
-    () => store.setStatus(first.id, "done", { note: "X".repeat(101) }),
+    () => store.add([{ text: " " }]), () => store.add([{ text: "X".repeat(201) }]),
+    () => store.setStatus(first.id, "done", { note: "X".repeat(181) }),
     () => store.activateForWorkspace(first.id, " "), () => store.list({ limit: -1 }),
     () => store.setStatus(first.id, "invalid" as AgendaItem["status"]),
     () => store.list({ status: "invalid" as AgendaItem["status"] }),
