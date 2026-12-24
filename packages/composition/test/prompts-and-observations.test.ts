@@ -13,6 +13,7 @@ import {
 import {
   buildSessionReasoningProfiles,
   buildSessionRetrospectiveProfile,
+  inspectSameModelCacheCompatibility,
 } from "@ludensagent/composition/session-service";
 
 test("output rules allow parallel read-only Skill calls and limit mutating calls per turn", () => {
@@ -208,7 +209,7 @@ test("internal thinking protocol and default mode caps are game-agnostic and gua
   }
 });
 
-test("examples/games persona and profile templates validate cleanly and stay aligned with defaults", () => {
+test("examples/games persona and profile templates validate with game-specific guidance", () => {
   const examplesRoot = resolve(import.meta.dirname, "../../../examples/games");
   for (const [game, expectedProfileId] of [
     ["minecraft", "minecraft-curio"],
@@ -233,9 +234,26 @@ test("examples/games persona and profile templates validate cleanly and stay ali
 
     const built = buildSessionReasoningProfiles(draft.models);
     const retro = buildSessionRetrospectiveProfile(draft.models);
-    assert.equal(built.fast.thinkingGuidance, DEFAULT_FAST_THINKING_GUIDANCE, `${game}: fast thinkingGuidance`);
-    assert.equal(built.deliberate.thinkingGuidance, DEFAULT_DELIBERATE_THINKING_GUIDANCE, `${game}: deliberate thinkingGuidance`);
-    assert.equal(retro?.thinkingGuidance, DEFAULT_RETROSPECTIVE_THINKING_GUIDANCE, `${game}: retrospective thinkingGuidance`);
+    if (game === "minecraft") {
+      assert.equal(built.fast.thinkingGuidance, DEFAULT_FAST_THINKING_GUIDANCE, `${game}: fast thinkingGuidance`);
+      assert.equal(built.deliberate.thinkingGuidance, DEFAULT_DELIBERATE_THINKING_GUIDANCE, `${game}: deliberate thinkingGuidance`);
+      assert.equal(retro?.thinkingGuidance, DEFAULT_RETROSPECTIVE_THINKING_GUIDANCE, `${game}: retrospective thinkingGuidance`);
+      continue;
+    }
+    assert.deepEqual(inspectSameModelCacheCompatibility(draft.models), [], game);
+    for (const [mode, profile, limits, focus] of [
+      ["fast", built.fast, "<=100 words, max 3 short sentences", /idle capacity.*slots.*caps.*wakeup/is],
+      ["deliberate", built.deliberate, "<=160 words, max 4 short sentences", /bottleneck.*prerequisites.*<=2 macro paths.*context__workspace/is],
+      ["retrospective", retro, "<=200 words, max 4 short sentences", /mutating game actions are paused.*retire stale constraints.*memory__record.*1–2/is],
+    ] as const) {
+      const label: string = `${game} ${mode}`;
+      assert.deepEqual(profile?.reasoning, { enabled: true, effort: "high" }, label);
+      const guidance = profile?.thinkingGuidance;
+      assert.ok(guidance && guidance.length <= 450, label);
+      assert.ok(guidance.includes(limits), label);
+      assert.match(guidance, focus, label);
+      assert.doesNotMatch(guidance, /tool tier|wear|spatial geometry|pathing|survival|vitals|replaceActive/i, label);
+    }
   }
 });
 

@@ -242,6 +242,22 @@ function readRenderedHandoff(context: string | undefined): string | undefined {
   )?.[1];
 }
 
+function adapterPollingSession(input: CreateSessionRuntimeInput) {
+  // Expose the actual handlers independent of progressive package selection.
+  const { fast, deliberate } = input.profiles;
+  return {
+    ...input,
+    toolPackages: { mode: "all" as const },
+    profiles: {
+      fast: {
+        ...fast, maxModelCalls: 3,
+        context: { ...fast.context, budget: { ...fast.context.budget, maxInputTokens: 64_000 } },
+      },
+      deliberate: { ...deliberate, maxModelCalls: 3 },
+    },
+  };
+}
+
 async function withRuntime(
   run: (input: CreateSessionRuntimeInput) => Promise<void>,
   world: typeof WORLD = WORLD
@@ -6199,6 +6215,269 @@ describe("createSessionRuntime", () => {
         await handle.close();
       }
     });
+  });
+
+  it("reuses only adapter facts after pure batches within one Run", async () => {
+    await withRuntime(async (input) => {
+      let reads = 0;
+      let milestones = 0;
+      const host: GameAdapterHost = Object.create(input.host);
+      host.readRunObservations = () => [{
+        id: "marker", summary: `Observed marker ${++reads}`, observedAt: 1_000,
+      }];
+      host.readProgression = () => ({
+        status: "available", reached: ++milestones, total: 10, tracks: [], observedAt: 1_000,
+      });
+      const requests: string[] = [];
+      const handle = await createSessionRuntime({
+        ...adapterPollingSession(input),
+        host,
+        contextState: { enabled: true, agenda: { store: createAgendaStore({ clock: input.clock }) } },
+        getActiveContinuation: () => requests.length === 2
+          ? { executionId: "queued-17", skillLabel: "sample/observe@1" }
+          : null,
+        model: {
+          id: "adapter-facts",
+          async generate(request) {
+            requests.push(request.messages.map(message => message.content).join("\n"));
+            const metadata = { providerId: "fake", model: request.model };
+            if (requests.length === 2) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  { id: "work", name: "context__workspace", arguments: { operation: "list" } },
+                  { id: "agenda", name: "context__agenda", arguments: { operation: "list" } },
+                  { id: "refs", name: "resource__query", arguments: { source: "memory", query: "marker" } },
+                ],
+                metadata,
+              };
+            }
+            return { finishReason: "stop", content: "done", metadata };
+          },
+        },
+      });
+      try {
+        for (const [content, expected] of [["seed", 1], ["review", 2], ["next", 3]] as const) {
+          await handle.runtime.run({ trigger: { type: "user_input", content } });
+          assert.deepEqual([reads, milestones], [expected, expected], content);
+        }
+        assert.equal(requests.length, 4);
+        assert.partialDeepStrictEqual(
+          handle.observer.history().find(event => event.kind === "tool:batch_after")?.payload,
+          { callCount: 3, statusCounts: { completed: 3 } },
+          "workspace, agenda and resource query must all complete"
+        );
+        assert.match(requests[1]!, /session\.last-run-handoff/);
+        assert.doesNotMatch(requests[1]!, /session\.in-flight-execution/);
+        assert.doesNotMatch(requests[2]!, /session\.last-run-handoff/);
+        assert.match(requests[2]!, /session\.in-flight-execution[^]*queued-17/);
+        assert.match(requests[2]!, /Observed marker 2/);
+        assert.match(requests[2]!, /2\/10 reached/);
+        assert.match(requests[3]!, /Observed marker 3/);
+        assert.match(requests[3]!, /3\/10 reached/);
+        assert.doesNotMatch(requests[3]!, /session\.in-flight-execution/);
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
+  it("limits adapter snapshot reuse to non-empty pure batches", async (t) => {
+    const workspace = { id: "work", name: "context__workspace", arguments: { operation: "list" } };
+    const execute = { id: "act", name: "skill__execute", arguments: { skill: "grid.move_step", inputs: { target: "east" } } };
+    for (const [label, toolCalls, expected] of [
+      ["memory and context tools", [
+        { id: "artifact", name: "context__read", arguments: { ref: "art_1" } },
+        { id: "record", name: "memory__record", arguments: { kind: "semantic", claim: "hypothesis", category: "marker", content: "A possible marker." } },
+        { id: "retire", name: "memory__retire", arguments: { target: "doc_1", reason: "superseded" } },
+        { id: "read", name: "resource__read", arguments: { ref: "doc_1" } },
+      ], 1],
+      ["skill", [execute], 2],
+      ["read-only skill", [execute], 2],
+      ["sequence", [{ id: "seq", name: "skill__sequence", arguments: { steps: [{ id: "step", ...execute.arguments }] } }], 2],
+      ["mixed", [workspace, execute], 2],
+      ...["world__status", "skill__result", "skill__queue_next", "session__schedule_wakeup",
+        "capability__list", "blueprint__plan", "learning__review", "context__commit", "unknown__tool",
+      ].map(name => [name, [{ id: "probe", name, arguments: {} }], 2] as const),
+    ] as const) {
+      await t.test(label, async () => withRuntime(async (input) => {
+        const skill = await registerMoveStep(input.stores);
+        const { baseRegistration } = await input.stores.registry.getExact(skill, {
+          actorId: "installer", source: "test", permissions: ["registry.read"], readableNamespaces: ["gridworld"],
+        });
+        assert.ok(baseRegistration);
+        let observations = 0;
+        let progression = 0;
+        const host: GameAdapterHost = Object.create(input.host);
+        host.readRunObservations = () => {
+          observations++;
+          return [];
+        };
+        host.readProgression = () => {
+          progression++;
+          return undefined;
+        };
+        const requests: ModelRequest[] = [];
+        const handle = await createSessionRuntime({
+          ...adapterPollingSession(input),
+          host,
+          // A rejected dispatch produces no world events that could mask the batch policy.
+          stores: {
+            ...input.stores,
+            l4: {
+              ...input.stores.l4,
+              async start({ executionId }) {
+                return { kind: "rejected", executionId, code: "busy", reason: "adapter busy" };
+              },
+            },
+          },
+          baseImplementations: {
+            entries: input.baseImplementations.entries.map(entry =>
+              entry.identity.bindingKey === baseRegistration.implementation.bindingKey ? {
+                ...entry, readOnly: label === "read-only skill",
+                identity: { ...entry.identity, registrationId: baseRegistration.registrationId },
+              } : entry),
+          },
+          model: {
+            id: "batch-probe",
+            async generate(request) {
+              requests.push(request);
+              const metadata = { providerId: "fake", model: request.model };
+              return requests.length === 1
+                ? { finishReason: "tool_calls", toolCalls: [...toolCalls], metadata }
+                : { finishReason: "stop", content: "done", metadata };
+            },
+          },
+        });
+        try {
+          await handle.runtime.run({ trigger: { type: "user_input", content: label } });
+          assert.equal(requests.length, 2);
+          assert.partialDeepStrictEqual(
+            handle.observer.history().find(event => event.kind === "tool:batch_after")?.payload,
+            { callCount: toolCalls.length }, label
+          );
+          if (label === "read-only skill") {
+            assert.ok(requests[0]!.messages.some(m => m.content?.includes("[RO] grid.move_step")));
+          }
+          assert.deepEqual([observations, progression], [expected, expected], label);
+          assert.doesNotMatch(requests[1]!.messages.map(m => m.content).join("\n"), /\[signal:adapter:progression\]/);
+        } finally {
+          await handle.close();
+        }
+      }));
+    }
+  });
+
+  it("invalidates the adapter snapshot on incoming facts or lost readiness during a pure batch", async (t) => {
+    for (const [change, revisions] of [
+      ["no feed", [1, 1, 1]],
+      ["empty feed", [1, 1, 1]],
+      ["resubscribe", [1, 2, 2]],
+      ["observation", [1, 2, 2]],
+      ["adapter event", [1, 2, 2]],
+      ["execution", [1, 2, 2]],
+      ["disconnect", [1, 2, 3]],
+    ] as const) {
+      await t.test(change, async () => withRuntime(async (input) => {
+        let receive: ((batch: WorldObservationBatch) => void) | undefined;
+        let publish: ((raw: unknown) => void | Promise<void>) | undefined;
+        const eventSource: NonNullable<GameAdapterHost["eventSource"]> = {
+          source: {
+            id: "test-events",
+            async subscribe(listener) {
+              publish = listener;
+              return () => { publish = undefined; };
+            },
+          },
+          createNormalizer: sessionId => ({ normalize: () => ({
+            id: "new-event", type: "changed", sessionId, gameId: "gridworld", source: "test-events",
+            category: "world", summary: "Marker changed", timestamp: 1_000, urgency: "low", handlingHint: "passive", payload: {},
+          }) }),
+        };
+        let ready = true;
+        let observations = 0;
+        let progression = 0;
+        const host: GameAdapterHost = Object.assign(Object.create(input.host), { eventSource });
+        host.subscribeObservations = change === "no feed" ? undefined : listener => {
+          receive = listener;
+          return () => { receive = undefined; };
+        };
+        host.readHealth = () => ({ state: ready ? "ready" : "disconnected", since: 1_000 });
+        host.readRunObservations = () => [{
+          id: "marker", source: "markers", summary: `Marker revision ${++observations}`, observedAt: 1_000,
+        }];
+        host.readProgression = () => ({
+          status: "partial", reached: ++progression, total: 5, observedAt: 1_000,
+          tracks: [{ id: "marks", label: "Marks", reached: 1, total: 2 }], recentUnlocks: ["First"],
+        });
+        const listeners = new Set<(event: SkillExecutionLifecycleEvent) => void>();
+        const requests: string[] = [];
+        const handle = await createSessionRuntime({
+          ...adapterPollingSession(input),
+          host,
+          leaseManager: createLeaseManager(host),
+          stores: {
+            ...input.stores,
+            l4: {
+              ...input.stores.l4,
+              subscribe(listener) {
+                listeners.add(listener);
+                return () => { listeners.delete(listener); };
+              },
+            },
+          },
+          model: {
+            id: "adapter-change",
+            async generate(request) {
+              requests.push(request.messages.map(m => m.content).join("\n"));
+              const metadata = { providerId: "fake", model: request.model };
+              if (requests.length === 2) ready = true;
+              return requests.length < 3
+                ? { finishReason: "tool_calls", toolCalls: [{
+                    id: `work-${requests.length}`, name: "context__workspace", arguments: { operation: "list" },
+                  }], metadata }
+                : { finishReason: "stop", content: "done", metadata };
+            },
+          },
+        });
+        const unsubscribe = handle.observer.subscribe(({ kind }) => {
+          const delivery = change === "observation" ? "tool:batch_before" : "tool:batch_after";
+          if (kind !== delivery || requests.length !== 1) return;
+          if (change === "resubscribe") handle.resubscribeObservations?.();
+          if (change === "disconnect") ready = false;
+          if (change === "adapter event") void publish?.("changed");
+          if (change === "execution") {
+            for (const listener of listeners) listener({
+              eventId: "terminal", executionId: `queued_${handle.sessionId}_1`, revision: 1, occurredAt: 1_000,
+              type: "completed", status: "completed", summary: "Finished", resultRefs: [],
+            });
+          }
+          if (change === "observation" || change === "empty feed") {
+            const world = { adapterId: "gridworld", gameId: "gridworld", worldId: WORLD.worldId, generation: WORLD.generation };
+            receive?.({ world, observations: change === "empty feed" ? [] : [{
+              observationId: "new-marker", world, kind: "assertion", origin: "observed", observedAt: 1_000, recordedAt: 1_000,
+              source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: 1_000 }, evidenceRefs: [],
+              subject: { kind: "entity", entityId: "agent", worldId: WORLD.worldId, generation: WORLD.generation },
+              property: { namespace: "gridworld", name: "marker" }, value: { type: "number", value: 2 },
+            }] });
+          }
+        });
+        try {
+          assert.ok((change === "no feed" || receive) && publish && listeners.size > 0);
+          await handle.runtime.run({ trigger: { type: "user_input", content: change } });
+          assert.equal(requests.length, 3);
+          assert.deepEqual([observations, progression], [revisions[2], revisions[2]], change);
+          revisions.forEach((revision, index) => {
+            const label = `${change}, step ${index + 1}`;
+            assert.ok(requests[index]!.includes(`Marker revision ${revision}`), label);
+            assert.ok(requests[index]!.includes(`${revision}/5 reached | Marks 1/2 | recent: First`), label);
+          });
+        } finally {
+          unsubscribe();
+          await handle.close();
+        }
+      }));
+    }
   });
 
   it("emits session.last-run-handoff on Step 1 only and restores it on the next Run's Step 1", async () => {
