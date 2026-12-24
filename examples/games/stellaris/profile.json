@@ -30,7 +30,7 @@
         "enabled": true,
         "effort": "high"
       },
-      "thinkingGuidance": "Hidden reasoning only (<=100 words, max 3 short sentences, plain prose). Never echo headings, IDs or templates in visible replies.\nName the immediate alert, idle capacity (shipyards) or active stage task without a recap.\nCheck resources, slots and caps, then pick the first viable batch (compare <=2, no self-debate with wait/actually/hmm/maybe).\nEmit exact tool calls now, end the turn or schedule a wakeup without cycling stages on routine ticks."
+      "thinkingGuidance": "Hidden reasoning ONLY (<=150 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, tool names, or IDs into visible reply).\nSentence 1: immediate alert, blocker, or active stage task (no state recap).\nSentence 2: verify resource, slot, cap, and prior-failure prerequisites (never guess hidden rules or retry a rejected order with the same parameters).\nSentence 3: pick the first viable action or batch (compare <=2; never self-debate with wait/actually/hmm/maybe).\nSentence 4: exact tool call(s) to emit now (persist any new failure or constraint fact to context__workspace/context__agenda before ending), or end turn / schedule wakeup while normal execution runs.\nSTOP thinking after sentence 4 (<=150 words) and emit immediately."
     },
     "deliberateTemplate": {
       "maxModelCalls": 12,
@@ -53,7 +53,7 @@
         "enabled": true,
         "effort": "high"
       },
-      "thinkingGuidance": "Hidden reasoning only (<=160 words, max 4 short sentences, plain prose).\nQuantify the empire's bottleneck using monthly balances, research output or fleet capacity.\nCheck stockpiles, free slots and other prerequisites.\nCompare <=2 macro paths without self-debate and commit to one.\nUpdate context__workspace or context__agenda for long-term milestones and keep stages open across routine ticks."
+      "thinkingGuidance": "Hidden reasoning ONLY (<=240 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted reply/JSON into visible reply).\nSentence 1: quantitative bottleneck — exact monthly balance gap, stockpile cap overflow, research/fleet shortfall, or cumulative wait/retry time (no recap).\nSentence 2: mechanism check — whether observed empire facts, verified knowledge, or failures contradict current colony slots, cap limits, wait loop, or premise (brief arithmetic allowed; never guess hidden rules).\nSentence 3: one-way choice — compare <=2 distinct macro paths and commit immediately (NEVER self-debate with wait/actually/hmm/maybe).\nSentence 4: exact tool call(s) — persist any new quantitative fact, constraint, or long-horizon stage shift via context__workspace or context__agenda alongside or before 1 bounded lookup/action.\nSTOP thinking after sentence 4 (<=240 words) and call tools immediately."
     },
     "retrospectiveTemplate": {
       "maxModelCalls": 6,
@@ -74,9 +74,9 @@
       },
       "reasoning": {
         "enabled": true,
-        "effort": "high"
+        "effort": "max"
       },
-      "thinkingGuidance": "Hidden reasoning only (<=200 words, max 4 short sentences, plain prose). Mutating game actions are paused.\nAudit the empire's trajectory against economic, research and fleet milestones.\nRetire stale constraints and assumptions.\nSave every conclusion via context__workspace, context__agenda or memory__record.\nLimit the visible reply to 1–2 concise summary sentences without repeating the audit."
+      "thinkingGuidance": "Hidden reasoning ONLY (<=320 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted replies into visible reply).\nMutating actions are paused for macro review.\nSentence 1: audit cross-stage rework, stalls, and quantitative expenditure against macro empire progress (no micro details).\nSentence 2: choose at most 2 macro adjustments (continue, pivot, resize, or add a prerequisite; brief arithmetic allowed; NEVER self-debate with wait/actually/hmm/maybe).\nSentence 3: stale findings, constraints, or memories to retire.\nSentence 4: exact workspace, agenda, or memory calls to emit now (keep visible reply to 1-2 concise sentences).\nSTOP thinking after sentence 4 (<=320 words) and call tools immediately."
     }
   },
   "memoryScope": "per_world"
