@@ -28,9 +28,9 @@
       },
       "reasoning": {
         "enabled": true,
-        "effort": "low"
+        "effort": "high"
       },
-      "thinkingGuidance": "Hidden reasoning ONLY (<=150 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, tool names, IDs, or coordinates into visible reply).\nSentence 1: immediate threat, blocker, or active task (no inventory/state recap).\nSentence 2: verify cost/scale fit (tool tier vs wear, or verified per-unit yield and capacity before sizing a facility) and key prerequisites.\nSentence 3: pick the first viable action or batch (compare <=2; never simulate spatial geometry/pathing mentally; never self-debate with wait/actually/hmm/maybe).\nSentence 4: exact tool call(s) to emit now (persist a lookup/failure fact to workspace/agenda only if a premise changed), or end turn while normal execution runs — EXCEPT if survival, critical vitals, or a worsening hazard is actively deteriorating, preempt immediately with replaceActive:true instead of waiting.\nSTOP thinking after sentence 4 (<=150 words) and emit immediately."
+      "thinkingGuidance": "Hidden reasoning only (<=100 words, max 3 short sentences, plain prose). Never echo headings, IDs or templates in visible replies.\nName the immediate alert, idle capacity (shipyards) or active stage task without a recap.\nCheck resources, slots and caps, then pick the first viable batch (compare <=2, no self-debate with wait/actually/hmm/maybe).\nEmit exact tool calls now, end the turn or schedule a wakeup without cycling stages on routine ticks."
     },
     "deliberateTemplate": {
       "maxModelCalls": 12,
@@ -51,9 +51,9 @@
       },
       "reasoning": {
         "enabled": true,
-        "effort": "low"
+        "effort": "high"
       },
-      "thinkingGuidance": "Hidden reasoning ONLY (<=240 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted reply/JSON into visible reply).\nSentence 1: quantitative bottleneck — exact gap vs observed yield/rate, tool wear vs output, or cumulative wait/retry time (no recap).\nSentence 2: mechanism check — whether verified knowledge or failures contradict tool tier, facility scale, wait loop, or premise (brief arithmetic allowed; never simulate spatial geometry/pathing or guess hidden rules).\nSentence 3: one-way choice — compare <=2 distinct paths (fix tool/scale vs switch route) and commit immediately (NEVER self-debate with wait/actually/hmm/maybe).\nSentence 4: exact tool call(s) — persist any new quantitative fact, constraint, or method shift via context__workspace or context__agenda alongside or before 1 bounded lookup/action.\nSTOP thinking after sentence 4 (<=240 words) and call tools immediately."
+      "thinkingGuidance": "Hidden reasoning only (<=160 words, max 4 short sentences, plain prose).\nQuantify the empire's bottleneck using monthly balances, research output or fleet capacity.\nCheck stockpiles, free slots and other prerequisites.\nCompare <=2 macro paths without self-debate and commit to one.\nUpdate context__workspace or context__agenda for long-term milestones and keep stages open across routine ticks."
     },
     "retrospectiveTemplate": {
       "maxModelCalls": 6,
@@ -74,9 +74,9 @@
       },
       "reasoning": {
         "enabled": true,
-        "effort": "low"
+        "effort": "high"
       },
-      "thinkingGuidance": "Hidden reasoning ONLY (<=320 words, max 4 short sentences, plain prose — NEVER echo headings, bullet templates, or pre-drafted replies into visible reply).\nMutating actions are paused for macro review.\nSentence 1: audit cross-stage rework, stalls, and quantitative expenditure against macro progress (no micro details).\nSentence 2: choose at most 2 macro adjustments (continue, pivot, resize, or add a prerequisite; brief arithmetic allowed; never self-debate with wait/actually/hmm/maybe).\nSentence 3: stale findings, constraints, or memories to retire.\nSentence 4: exact workspace, agenda, or memory calls to emit now.\nSTOP thinking after sentence 4 (<=320 words) and call tools immediately."
+      "thinkingGuidance": "Hidden reasoning only (<=200 words, max 4 short sentences, plain prose). Mutating game actions are paused.\nAudit the empire's trajectory against economic, research and fleet milestones.\nRetire stale constraints and assumptions.\nSave every conclusion via context__workspace, context__agenda or memory__record.\nLimit the visible reply to 1–2 concise summary sentences without repeating the audit."
     }
   },
   "memoryScope": "per_world"

@@ -138,6 +138,7 @@ import {
   isCursorHandle,
   isDocumentHandle,
   isSkillHandle,
+  MEMORY_TOOL_NAMES,
   WORLD_STATUS_TOOL_NAME,
   type BlueprintDesignJobRecord,
   type FacilityApronMaterialCell,
@@ -148,6 +149,7 @@ import {
   type ToolHandleStore,
 } from "@ludensagent/core/extensions";
 import {
+  CONTEXT_STATE_TOOL_NAMES,
   DEFAULT_AGENDA_LIMITS,
   createInMemoryWorkingContextPersistence,
   createWorkingContextStore,
@@ -653,6 +655,16 @@ function createObserver(): {
     },
   };
 }
+
+const PURE_METACOGNITIVE_TOOL_NAMES = new Set<string>([
+  CONTEXT_STATE_TOOL_NAMES.workspace,
+  CONTEXT_STATE_TOOL_NAMES.agenda,
+  CONTEXT_STATE_TOOL_NAMES.read,
+  MEMORY_TOOL_NAMES.record,
+  MEMORY_TOOL_NAMES.retire,
+  "resource__query",
+  "resource__read",
+]);
 
 const REPETITION_WINDOW_SIZE = 12;
 const REPETITION_MIN_SAMPLES = 6;
@@ -2094,17 +2106,47 @@ export async function createSessionRuntime(
   // Run's cached history, so re-sending it in the volatile tail is pure cost.
   let activeRunId: string | undefined;
   let activeRunModelCalls = 0;
+  let cachedAdapterRunObservations: readonly ContextSignal[] | undefined;
+  let cachedAdapterProgression: { readonly signal: ContextSignal | undefined } | undefined;
+  let canReuseAdapterRunObservations = false;
+  let pureBatchOperationId: string | undefined;
+  const invalidateAdapterRunObservations = () => {
+    cachedAdapterRunObservations = undefined;
+    cachedAdapterProgression = undefined;
+    canReuseAdapterRunObservations = false;
+    pureBatchOperationId = undefined;
+  };
   observerState.hooks.register({
-    id: "composition-active-run-model-calls",
-    events: ["model:after"],
+    id: "composition-active-run",
+    events: ["model:after", "tool:batch_before", "tool:batch_after", "event:decision"],
     timeoutMs: 1_000,
     handle: async (event) => {
-      if (
-        event.scope === "main" &&
-        event.runId !== undefined &&
-        event.runId === activeRunId
-      ) {
+      if (event.scope !== "main" || activeRunId === undefined) return;
+      if (event.event === "event:decision") {
+        invalidateAdapterRunObservations();
+        return;
+      }
+      if (event.runId !== activeRunId) return;
+      if (event.event === "model:after") {
         activeRunModelCalls += 1;
+        canReuseAdapterRunObservations = false;
+      } else if (event.event === "tool:batch_before") {
+        // Only the before hook carries names. Invalidation also drops the pending operation.
+        const { toolNames } = event.payload;
+        if (
+          Array.isArray(toolNames) &&
+          toolNames.length > 0 &&
+          toolNames.every((name) => PURE_METACOGNITIVE_TOOL_NAMES.has(name))
+        ) {
+          pureBatchOperationId = event.operationId;
+        } else {
+          invalidateAdapterRunObservations();
+        }
+      } else if (event.operationId === pureBatchOperationId) {
+        pureBatchOperationId = undefined;
+        canReuseAdapterRunObservations = cachedAdapterRunObservations !== undefined;
+      } else {
+        invalidateAdapterRunObservations();
       }
     },
   });
@@ -2356,6 +2398,7 @@ export async function createSessionRuntime(
             // Author completion can publish a candidate without going through the
             // management tool, so refresh the learned-skill tail here as well.
             onJobCompleted: (record) => {
+              invalidateAdapterRunObservations();
               try {
                 input.onSkillAuthorCompleted?.(record);
               } finally {
@@ -2752,6 +2795,7 @@ export async function createSessionRuntime(
               ? {}
               : { domainSpec: input.module.blueprintDesign }),
             onJobCompleted(job, blueprint) {
+              invalidateAdapterRunObservations();
               try {
                 void Promise.resolve(input.onBlueprintDesignCompleted?.(job, blueprint)).catch(() => undefined);
               } catch {
@@ -3074,6 +3118,7 @@ export async function createSessionRuntime(
     }).catch(() => undefined);
   };
   const refreshObservationsBeforeRun = async (sid: SessionId) => {
+    invalidateAdapterRunObservations();
     await verifyCarriedInventory();
     if (workspaceStore !== undefined) {
       await observeOpenWorkspaces(workspaceStore, sid).catch(() => undefined);
@@ -3375,6 +3420,7 @@ export async function createSessionRuntime(
       readonly externalExecutionId?: unknown;
     }
   ): void => {
+    invalidateAdapterRunObservations();
     activeRunId = runId;
     activeRunModelCalls = 0;
     activeRunTrace = {
@@ -3426,6 +3472,7 @@ export async function createSessionRuntime(
       activeRunTrace = undefined;
     }
     if (activeRunId === runId) {
+      invalidateAdapterRunObservations();
       activeRunId = undefined;
       activeRunModelCalls = 0;
     }
@@ -3785,10 +3832,12 @@ export async function createSessionRuntime(
     cancel: (executionId, request, signal) =>
       rawExecutionPort.cancel(executionId, request, signal),
     subscribe: (listener) => rawExecutionPort.subscribe((event) => {
+      invalidateAdapterRunObservations();
       const root = trialRoots.get(event.executionId);
       const status = event.snapshot?.status ?? event.type;
       if (status === "completed" || status === "failed" || status === "cancelled") {
         void withTerminalFacts(event, status === "completed" ? root : undefined).then((terminal) => {
+          invalidateAdapterRunObservations();
           listener(terminal);
           trialRoots.delete(event.executionId);
         });
@@ -3861,9 +3910,17 @@ export async function createSessionRuntime(
     : undefined;
   let observationsClosed = false;
   const attachObservationFeed = (): (() => void) | undefined => {
-    if (worldProvider === undefined) return undefined;
+    const subscribe = input.host.subscribeObservations?.bind(input.host);
+    if (worldProvider === undefined || subscribe === undefined) return undefined;
     return startObservationFeed({
-      host: input.host,
+      host: {
+        ...input.host,
+        // Invalidate on receipt, before asynchronous world ingestion can lag a model call.
+        subscribeObservations: (listener) => subscribe((batch) => {
+          if (batch.observations.length > 0) invalidateAdapterRunObservations();
+          listener(batch);
+        }),
+      },
       provider: worldProvider,
       scope: input.resourceScope,
       expectedAdapterId: input.module.descriptor.adapterId,
@@ -3946,6 +4003,7 @@ export async function createSessionRuntime(
   const isExplosionEventName = (event: unknown): boolean =>
     typeof event === "string" && event.toLowerCase().includes("explosion");
   stopExecution = input.stores.l4.subscribe((event) => {
+    invalidateAdapterRunObservations();
     if (
       event.type === "completed" ||
       event.type === "failed" ||
@@ -4175,7 +4233,35 @@ export async function createSessionRuntime(
   );
   const readRunObservations =
     input.host.readRunObservations?.bind(input.host);
-  const readProgression = input.host.readProgression?.bind(input.host);
+  const readProgressionSignal = (): ContextSignal | undefined => {
+    const progression = input.host.readProgression?.();
+    if (
+      progression !== undefined &&
+      (progression.status === "available" ||
+        progression.status === "partial") &&
+      progression.total > 0
+    ) {
+      const trackParts = progression.tracks
+        .slice(0, 6)
+        .map((track) => `${track.label} ${track.reached}/${track.total}`)
+        .join("; ");
+      const recent =
+        progression.recentUnlocks !== undefined &&
+        progression.recentUnlocks.length > 0
+          ? ` | recent: ${progression.recentUnlocks.slice(-3).join(", ")}`
+          : "";
+      const partialTag =
+        progression.status === "partial" ? ", partial" : "";
+      return {
+        id: "adapter:progression",
+        kind: "observation",
+        summary: `Game progression (observed milestones${partialTag}, reference facts only — not mandatory goals): ${progression.reached}/${progression.total} reached${trackParts.length > 0 ? ` | ${trackParts}` : ""}${recent}`,
+        source: "game_progression",
+        createdAt: progression.observedAt,
+      };
+    }
+    return undefined;
+  };
   const hasQueueNext = input.additionalTools?.some((tool) => tool.name === "skill__queue_next");
   interface CachedStandingReflex {
     readonly id: string;
@@ -4442,6 +4528,7 @@ export async function createSessionRuntime(
       }
     | undefined;
   const recordTerminalExecution = (executionId: string): Promise<void> | undefined => {
+    invalidateAdapterRunObservations();
     const metrics = input.skillMetrics;
     const sessionId = activeSessionIdForTail;
     if (sessionId === undefined) return;
@@ -4529,19 +4616,32 @@ export async function createSessionRuntime(
         if (ready && blueprintsEnabled) {
           void cognition.patrolCompletedBlueprints({ anchors: readNearbyPatrolAnchors(sessionId) }).catch(() => undefined);
         }
-        const out: ContextSignal[] =
-          readRunObservations === undefined
-            ? []
-            : normalizeRunObservationIds(readRunObservations()).map(
-                (observation) => ({
-                  id: observation.id,
-                  kind: "observation" as const,
-                  summary: observation.summary,
-                  source:
-                    observation.source ?? input.module.descriptor.adapterId,
-                  createdAt: observation.observedAt,
-                })
-              );
+        let adapterObservations = cachedAdapterRunObservations;
+        let progressionSignal = cachedAdapterProgression?.signal;
+        if (
+          !ready ||
+          activeRunModelCalls === 0 ||
+          !canReuseAdapterRunObservations ||
+          adapterObservations === undefined
+        ) {
+          invalidateAdapterRunObservations();
+          adapterObservations = normalizeRunObservationIds(readRunObservations?.() ?? []).map(
+            (observation) => ({
+              id: observation.id,
+              kind: "observation",
+              summary: observation.summary,
+              source: observation.source ?? input.module.descriptor.adapterId,
+              createdAt: observation.observedAt,
+            })
+          );
+          progressionSignal = readProgressionSignal();
+          if (ready && activeRunId !== undefined) {
+            cachedAdapterRunObservations = adapterObservations;
+            cachedAdapterProgression = { signal: progressionSignal };
+          }
+        }
+        // Only adapter facts survive a pure batch. Rebuild the rest of the tail every call.
+        const out = [...adapterObservations];
         const activeContinuation = input.getActiveContinuation?.() ?? undefined;
         const inFlight = activeContinuation ??
           (input.getActiveExecution === undefined ? undefined : runningSkill);
@@ -4592,32 +4692,7 @@ export async function createSessionRuntime(
             createdAt: lastRunHandoff.endedAt,
           });
         }
-        const progression = readProgression?.();
-        if (
-          progression !== undefined &&
-          (progression.status === "available" ||
-            progression.status === "partial") &&
-          progression.total > 0
-        ) {
-          const trackParts = progression.tracks
-            .slice(0, 6)
-            .map((track) => `${track.label} ${track.reached}/${track.total}`)
-            .join("; ");
-          const recent =
-            progression.recentUnlocks !== undefined &&
-            progression.recentUnlocks.length > 0
-              ? ` | recent: ${progression.recentUnlocks.slice(-3).join(", ")}`
-              : "";
-          const partialTag =
-            progression.status === "partial" ? ", partial" : "";
-          out.push({
-            id: "adapter:progression",
-            kind: "observation" as const,
-            summary: `Game progression (observed milestones${partialTag}, reference facts only — not mandatory goals): ${progression.reached}/${progression.total} reached${trackParts.length > 0 ? ` | ${trackParts}` : ""}${recent}`,
-            source: "game_progression",
-            createdAt: progression.observedAt,
-          });
-        }
+        if (progressionSignal !== undefined) out.push(progressionSignal);
         const allActiveBlueprints = blueprintsEnabled ? cognition.readActiveBlueprints() : [];
         const designJobs = blueprintsEnabled ? cognition.readBlueprintDesignJobs() : [];
         if (blueprintsEnabled) {
@@ -5034,6 +5109,7 @@ export async function createSessionRuntime(
               payload: { eventId: signal.id, source: signal.source },
             }),
           onSignal: (signal) => {
+            invalidateAdapterRunObservations();
             if (isExplosionEventName(signal.type)) lastExplosionAt = clock();
             input.onSignal?.(signal);
           },
@@ -6123,6 +6199,7 @@ export async function createSessionRuntime(
               skillAuthorTool: skillAuthor.tool,
               capabilityListTool,
               onMainAgentSignal: (signal: ContextSignal) => {
+                invalidateAdapterRunObservations();
                 const previous = candidateReminders.findIndex((entry) => entry.id === signal.id);
                 if (previous !== -1) candidateReminders.splice(previous, 1);
                 if (candidateReminders.length >= 8) candidateReminders.shift();
@@ -6195,6 +6272,7 @@ export async function createSessionRuntime(
         : {
             resubscribeObservations() {
               if (observationsClosed) return;
+              invalidateAdapterRunObservations();
               stopObservations?.();
               stopObservations = attachObservationFeed();
             },
@@ -6202,6 +6280,7 @@ export async function createSessionRuntime(
       ...(restored === undefined ? {} : { restore: restored }),
       async close(closeOptions?: { readonly timeoutMs?: number }) {
         observationsClosed = true;
+        invalidateAdapterRunObservations();
         blueprintDesignListeners.clear();
         await cognition.disposeBlueprintDesigner();
         await skills.skillAuthor?.dispose();
@@ -6233,6 +6312,7 @@ export async function createSessionRuntime(
       },
     };
   } catch (error) {
+    invalidateAdapterRunObservations();
     blueprintDesignListeners.clear();
     await disposeBlueprintDesigner?.();
     await disposeSkillAuthor?.();
