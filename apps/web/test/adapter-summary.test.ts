@@ -107,6 +107,7 @@ describe("adapter presentation", () => {
     expect(lifecycleOperationLabel("enable")).toBe("启用中");
     expect(lifecycleOperationLabel("disable")).toBe("停用中");
     expect(lifecycleOperationLabel("uninstall")).toBe("卸载中");
+    expect(lifecycleOperationLabel("upgrade")).toBe("升级中");
     expect(lifecycleOperationLabel("retry")).toBe("重试中");
     expect(lifecycleOperationLabel(undefined)).toBe("处理中");
     expect(lifecycleOperationLabel("other")).toBe("处理中");

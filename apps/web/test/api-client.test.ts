@@ -55,6 +55,7 @@ describe("api client", () => {
 
     await api.installAdapter("ludens.gridworld");
     await api.enableAdapter("ludens.gridworld", { idempotencyKey: "same-key" });
+    await api.upgradeAdapter("ludens.gridworld", { idempotencyKey: "upgrade-key" });
     await api.retryAdapter("ludens.gridworld", { idempotencyKey: "same-key" });
     await api.planAdapter("ludens.gridworld");
 
@@ -66,16 +67,19 @@ describe("api client", () => {
       "POST",
       "POST",
       "POST",
+      "POST",
     ]);
     expect(headers.map((header) => header["idempotency-key"])).toEqual([
       "key-1",
       "same-key",
+      "upgrade-key",
       "same-key",
       "key-2",
     ]);
     expect(calls.map((call) => call.url)).toEqual([
       "/api/v1/adapters/ludens.gridworld/install",
       "/api/v1/adapters/ludens.gridworld/enable",
+      "/api/v1/adapters/ludens.gridworld/upgrade",
       "/api/v1/adapters/ludens.gridworld/retry",
       "/api/v1/adapters/ludens.gridworld/plan",
     ]);

@@ -44,6 +44,7 @@ const OPERATIONS: Readonly<Record<string, { readonly zh: string; readonly en: st
   enable: { zh: "启用中", en: "Enabling" },
   disable: { zh: "停用中", en: "Disabling" },
   uninstall: { zh: "卸载中", en: "Uninstalling" },
+  upgrade: { zh: "升级中", en: "Upgrading" },
   retry: { zh: "重试中", en: "Retrying" },
 };
 

@@ -671,6 +671,7 @@ export function sampleBodyFor(url: string, method: string): unknown {
     path.endsWith("/enable") ||
     path.endsWith("/disable") ||
     path.endsWith("/uninstall") ||
+    path.endsWith("/upgrade") ||
     path.endsWith("/retry")
   ) {
     return operationSample;

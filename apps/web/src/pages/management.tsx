@@ -81,7 +81,7 @@ function Loading({ label }: { label: string }) {
   );
 }
 
-type AdapterDialog = "plan" | "enable" | "disable" | "uninstall" | "retry";
+type AdapterDialog = "plan" | "enable" | "disable" | "uninstall" | "upgrade" | "retry";
 
 function LifecycleResult({
   event,
@@ -397,7 +397,7 @@ export function AdaptersPage({
   }, [selectedSlotIdentity]);
 
   const startLifecycle = async (
-    kind: "install" | "enable" | "disable" | "uninstall" | "retry"
+    kind: "install" | "enable" | "disable" | "uninstall" | "upgrade" | "retry"
   ) => {
     if (selectedId === undefined) return;
     setDialog(null);
@@ -418,7 +418,9 @@ export function AdaptersPage({
             ? () => api.disableAdapter(selectedId, options)
             : kind === "uninstall"
               ? () => api.uninstallAdapter(selectedId, options)
-              : () => api.retryAdapter(selectedId, options);
+              : kind === "upgrade"
+                ? () => api.upgradeAdapter(selectedId, options)
+                : () => api.retryAdapter(selectedId, options);
     const result = await lifecycle.run(task);
     if (result !== undefined) {
       writeKey.current = undefined;
@@ -817,7 +819,15 @@ export function AdaptersPage({
                               {tr(`${item.boundSessionCount} 个 Session`, `${item.boundSessionCount} session(s)`)}
                             </span>
                           )}
-                          {item.upgradeAvailable && <div className={styles.secondary}><Badge tone="warning">{tr("有新版本（只读提示）", "Update available (read-only)")}</Badge></div>}
+                          {item.upgradeAvailable && (
+                            <div className={styles.secondary}>
+                              <Badge tone="warning">
+                                {item.state === "enabled"
+                                  ? tr("有更新（请先停用再升级）", "Update available (disable to upgrade)")
+                                  : tr("有更新（可升级）", "Update available")}
+                              </Badge>
+                            </div>
+                          )}
                         </td>
                         <td><Badge dot tone={presentation.tone}>{presentation.label}</Badge></td>
                       </tr>
@@ -944,6 +954,14 @@ export function AdaptersPage({
               {tr("部署闸门：", "Deployment gate: ")}{gateState ?? tr("未知", "Unknown")}
               {gateActiveRuns > 0 ? tr(` · 活动 Run ${gateActiveRuns}`, ` · Active runs: ${gateActiveRuns}`) : ""}
             </p>
+            {selectedEntry.state === "enabled" && selectedEntry.upgradeAvailable && (
+              <p className="note" role="status">
+                {tr(
+                  "目录中的适配器文件或清单摘要已更新。请先停用该包，再执行升级与重新启用（无需卸载或重置已停止的 Session）。",
+                  "The catalog files or manifest digest changed. Disable this package first, then run Upgrade and re-Enable (no need to uninstall or reset stopped sessions)."
+                )}
+              </p>
+            )}
             <div className="toolbar">
               <button className="button" type="button" onClick={() => void runPlan()} disabled={planning.busy}>
                 {tr("预检", "Pre-check")}
@@ -955,7 +973,31 @@ export function AdaptersPage({
               )}
               {selectedEntry.state === "installed" && (
                 <>
-                  <button className="button primary" type="button" onClick={() => setDialog("enable")}>{tr("启用…", "Enable…")}</button>
+                  {selectedEntry.upgradeAvailable ? (
+                    <>
+                      <button
+                        className="button primary"
+                        type="button"
+                        disabled={lifecycle.busy}
+                        onClick={() => setDialog("upgrade")}
+                      >
+                        {tr("升级…", "Upgrade…")}
+                      </button>
+                      <button
+                        className="button"
+                        type="button"
+                        disabled
+                        title={tr(
+                          "目录内容已变更，请先执行升级再启用",
+                          "Catalog content changed; upgrade before enabling"
+                        )}
+                      >
+                        {tr("启用…", "Enable…")}
+                      </button>
+                    </>
+                  ) : (
+                    <button className="button primary" type="button" onClick={() => setDialog("enable")}>{tr("启用…", "Enable…")}</button>
+                  )}
                   <button className="button danger" type="button" disabled={detailView === null} onClick={() => setDialog("uninstall")}>{tr("卸载…", "Uninstall…")}</button>
                 </>
               )}
@@ -1094,6 +1136,56 @@ export function AdaptersPage({
             </p>
           )}
           <p className="note">{tr("卸载要求包已停用，且没有未关闭的 Session 引用它。派生 skill 仍保留，但其依赖可能不可用。", "Uninstalling requires the package to be disabled with no active sessions referencing it. Derived skills are retained, but their dependencies may become unavailable.")}</p>
+        </Modal>
+      )}
+      {dialog === "upgrade" && selectedEntry !== undefined && (
+        <Modal
+          title={tr(
+            `升级 ${selectedEntry.gameId} ${selectedEntry.packageVersion}？`,
+            `Upgrade ${selectedEntry.gameId} ${selectedEntry.packageVersion}?`
+          )}
+          closeLabel={tr("关闭", "Close")}
+          onClose={() => setDialog(null)}
+          footer={
+            <button
+              className="button primary"
+              type="button"
+              disabled={lifecycle.busy}
+              onClick={() => void startLifecycle("upgrade")}
+            >
+              {tr("确认升级", "Confirm Upgrade")}
+            </button>
+          }
+        >
+          <p className="muted">
+            {tr(
+              "升级将重新导入知识文档、注册并验证更新后的基础 skill，并停用不再被引用的旧版 skill 发布。升级完成后包保持“已安装”状态，需重新确认启用才会写入允许列表。",
+              "Upgrading re-imports knowledge docs, registers and validates updated base skills, and disables superseded releases not referenced by other versions. The package remains Installed afterwards and requires explicit Enable to approve the new digests."
+            )}
+          </p>
+          {inUse.length > 0 ? (
+            <p>
+              {tr("以下运行中的 Session 正在使用该包：", "The following active sessions are using this package: ")}
+              {inUse.map((key) => (
+                <a key={key} className={styles.rowLink} href={`#/sessions/${encodeURIComponent(key)}`}>{key}</a>
+              ))}
+              {tr("。服务端会以 ", ". The server will reject upgrading with ")}
+              <code>sessions_active</code>
+              {tr(" 拒绝升级。", ".")}
+            </p>
+          ) : (
+            <p>
+              {tr(
+                "当前没有运行中的 Session 引用该包（已停止的 Session 不会阻止就地升级）。",
+                "No active sessions reference this package (stopped sessions do not block in-place upgrade)."
+              )}
+            </p>
+          )}
+          <dl className={styles.facts}>
+            {enableConfirmation(selectedEntry).map((row) => (
+              <div key={row.label}><dt>{row.label}</dt><dd className="mono">{row.value}</dd></div>
+            ))}
+          </dl>
         </Modal>
       )}
       {dialog === "retry" && selectedEntry !== undefined && (

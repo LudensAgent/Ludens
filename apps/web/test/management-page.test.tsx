@@ -196,6 +196,84 @@ describe("adapter management page", () => {
     expect(container.textContent).toContain("退出新 Session 的可见集合");
     expect(container.textContent).toContain("受影响的派生 skill：2 个");
   });
+
+  it("offers in-place upgrade for an installed package when catalog digests changed", async () => {
+    const upgradeEntry = {
+      ...catalogEntry,
+      state: "installed",
+      upgradeAvailable: true,
+    };
+    const upgradeDetail = {
+      ...detail,
+      catalog: upgradeEntry,
+    };
+    const posted: string[] = [];
+    renderWith(<AdaptersPage />, (path, _url, init) => {
+      if (path.endsWith("/health")) return json(healthSample);
+      if (path.endsWith("/stream-ticket")) {
+        return json({ ticket: "t", expiresAt: 1, sessions: [] });
+      }
+      if (path.endsWith("/adapters")) return json({ items: [upgradeEntry] });
+      if (path.endsWith("/adapters/ludens.gridworld/upgrade") && init.method === "POST") {
+        posted.push(path);
+        return new Response(
+          JSON.stringify({ operationId: "op-upgrade-1", status: "running" }),
+          { status: 202, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (path.includes("/adapters/ludens.gridworld")) return json(upgradeDetail);
+      return json({ items: [] });
+    });
+    await flush();
+    await flush();
+
+    expect(container.textContent).toContain("有更新（可升级）");
+    const buttons = [...container.querySelectorAll("button")];
+    const upgrade = buttons.find((button) => button.textContent?.includes("升级…"));
+    const enable = buttons.find((button) => button.textContent?.includes("启用…"));
+    expect(upgrade).toBeDefined();
+    expect(enable?.disabled).toBe(true);
+
+    act(() => upgrade!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await flush();
+
+    expect(container.textContent).toContain("确认升级");
+    const confirm = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent === "确认升级"
+    );
+    expect(confirm).toBeDefined();
+    act(() => confirm!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await flush();
+
+    expect(posted).toEqual(["/api/v1/adapters/ludens.gridworld/upgrade"]);
+  });
+
+  it("prompts to disable before upgrading an enabled package with catalog changes", async () => {
+    const enabledUpgradeEntry = {
+      ...catalogEntry,
+      state: "enabled",
+      upgradeAvailable: true,
+    };
+    const enabledUpgradeDetail = {
+      ...detail,
+      record: { ...detail.record, state: "enabled" },
+      catalog: enabledUpgradeEntry,
+    };
+    renderWith(<AdaptersPage />, (path) => {
+      if (path.endsWith("/health")) return json(healthSample);
+      if (path.endsWith("/stream-ticket")) {
+        return json({ ticket: "t", expiresAt: 1, sessions: [] });
+      }
+      if (path.endsWith("/adapters")) return json({ items: [enabledUpgradeEntry] });
+      if (path.includes("/adapters/ludens.gridworld")) return json(enabledUpgradeDetail);
+      return json({ items: [] });
+    });
+    await flush();
+    await flush();
+
+    expect(container.textContent).toContain("有更新（请先停用再升级）");
+    expect(container.textContent).toContain("请先停用该包");
+  });
 });
 
 describe("model management page", () => {

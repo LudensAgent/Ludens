@@ -35,13 +35,14 @@ async function catalogState(harness: AppHarness): Promise<string> {
 
 async function runAction(
   harness: AppHarness,
-  action: string
+  action: string,
+  idempotencyKey = `${action}-key`
 ): Promise<LifecycleResult> {
   const response = await postJson(
     harness.url,
     `/api/v1/adapters/${PACKAGE_ID}/${action}`,
     {},
-    `${action}-key`
+    idempotencyKey
   );
   assert.equal(response.status, 202);
   const body = (await response.json()) as { operationId: string };
@@ -261,6 +262,37 @@ describe("adapter package routes", { timeout: 30_000 }, () => {
       if (!blocked.ok) {
         assert.equal(blocked.code, "sessions_active");
       }
+
+      // Stopped session state must NOT block in-place upgrade.
+      await harness.app.states.create({
+        sessionKey: "session-1",
+        phase: "stopped",
+        profileId: "alpha",
+        profileRevision: 1,
+        packageId: PACKAGE_ID,
+        worldKey: "world-1",
+        memoryPartition: {
+          kind: "world",
+          profileId: "alpha",
+          worldKey: "world-1",
+        },
+        world: {
+          worldKey: "world-1",
+          worldId: "world-1",
+          generation: "gen-1",
+        },
+        createdAt: 1,
+        updatedAt: 1,
+        pausedIntervals: [],
+        offlineIntervals: [],
+        briefDelivered: false,
+      });
+      const upgraded = await runAction(harness, "upgrade");
+      assert.equal(upgraded.ok, true, JSON.stringify(upgraded));
+      assert.equal(await catalogState(harness), "installed");
+      const reenabled = await runAction(harness, "enable", "enable-after-upgrade-key");
+      assert.equal(reenabled.ok, true, JSON.stringify(reenabled));
+      assert.equal(await catalogState(harness), "enabled");
     } finally {
       await stopApp(harness);
     }

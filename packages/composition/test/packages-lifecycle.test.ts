@@ -35,7 +35,10 @@ import type { SkillRegistry } from "@ludensagent/capabilities/registry";
 import {
   REFERENCE,
   editManifest,
+  list,
+  readJson,
   record,
+  rehash,
   tempPackage,
   writeJson,
 } from "./packages-fixtures.ts";
@@ -2158,7 +2161,365 @@ describe("package lifecycle", () => {
       await fx.cleanup();
     }
   });
+
+  it("upgrades an installed package in place when only stopped sessions exist and preserves approval gates", async () => {
+    const fx = await fixture();
+    const bumped = await sameVersionBumpedSkillPackage("1.1.0");
+    try {
+      await installGridworld(fx.lifecycle);
+      const firstEnable = await fx.lifecycle.enable(PACKAGE_ID, OPERATOR);
+      assert.equal(firstEnable.ok, true, JSON.stringify(firstEnable));
+
+      const oldRecord = fx.stateStore.read().packages[PACKAGE_ID]!;
+      const oldMoveRef = oldRecord.baseRegistrations.find(
+        (entry) => entry.skillRef.skillId === "grid.move_step"
+      )!.skillRef;
+
+      // Simulate restarting with an updated catalog build of the same packageVersion.
+      let activeRunningSession = true;
+      const hasStoppedSession = true;
+      const nextStore = createPackageStateStore({
+        path: join(fx.dataDir, "deployment", "packages.json"),
+        clock: () => NOW,
+      });
+      await nextStore.open();
+      const nextCatalog = await createAdapterCatalog([bumped.module]);
+      const nextLifecycle = createPackageLifecycle({
+        catalog: nextCatalog,
+        stateStore: nextStore,
+        stores: {
+          registry: fx.stores.registry,
+          knowledge: fx.stores.knowledge,
+        },
+        providerIdFor: () => PACKAGE_ID,
+        isPackageInUse: (_pkg, _ver, opts) =>
+          opts?.includeStopped === true
+            ? activeRunningSession || hasStoppedSession
+            : activeRunningSession,
+        clock: () => EPOCH + 1000,
+        now: () => NOW,
+      });
+
+      const listedBefore = await nextLifecycle.listCatalog();
+      assert.equal(listedBefore[0]?.state, "enabled");
+      assert.equal(listedBefore[0]?.upgradeAvailable, true);
+
+      // Cannot upgrade directly while enabled — operator must disable first.
+      const upgradeWhileEnabled = await nextLifecycle.upgrade(
+        PACKAGE_ID,
+        OPERATOR
+      );
+      assert.equal(upgradeWhileEnabled.ok, false);
+      if (!upgradeWhileEnabled.ok) {
+        assert.equal(upgradeWhileEnabled.code, "invalid_state");
+      }
+
+      // Stop running session so disable succeeds; stopped session remains.
+      activeRunningSession = false;
+      const disabled = await nextLifecycle.disable(PACKAGE_ID, OPERATOR);
+      assert.equal(disabled.ok, true, JSON.stringify(disabled));
+
+      // Security gate: enable before upgrade must still fail with digest_mismatch.
+      const enableBeforeUpgrade = await nextLifecycle.enable(
+        PACKAGE_ID,
+        OPERATOR
+      );
+      assert.equal(enableBeforeUpgrade.ok, false);
+      if (!enableBeforeUpgrade.ok) {
+        assert.equal(enableBeforeUpgrade.code, "digest_mismatch");
+      }
+
+      // Uninstall remains blocked by the stopped session.
+      const blockedUninstall = await nextLifecycle.uninstall(
+        PACKAGE_ID,
+        OPERATOR
+      );
+      assert.equal(blockedUninstall.ok, false);
+      if (!blockedUninstall.ok) {
+        assert.equal(blockedUninstall.code, "sessions_active");
+      }
+
+      // Active running session must still block in-place upgrade without mutating state.
+      activeRunningSession = true;
+      const blockedUpgrade = await nextLifecycle.upgrade(PACKAGE_ID, OPERATOR);
+      assert.equal(blockedUpgrade.ok, false);
+      if (!blockedUpgrade.ok) {
+        assert.equal(blockedUpgrade.code, "sessions_active");
+      }
+      assert.equal(
+        nextStore.read().packages[PACKAGE_ID]?.moduleDigest,
+        oldRecord.moduleDigest
+      );
+
+      // With only stopped sessions, in-place upgrade succeeds and disables superseded release.
+      activeRunningSession = false;
+      const upgraded = await nextLifecycle.upgrade(PACKAGE_ID, OPERATOR);
+      assert.equal(upgraded.ok, true, JSON.stringify(upgraded));
+      if (upgraded.ok) {
+        assert.equal(upgraded.record.state, "installed");
+        assert.equal(upgraded.record.allowlist, undefined);
+        assert.equal(
+          upgraded.record.moduleDigest,
+          nextCatalog.get(PACKAGE_ID)?.moduleDigest
+        );
+        assert.equal(
+          upgraded.record.manifestDigest,
+          nextCatalog.get(PACKAGE_ID)?.manifestDigest
+        );
+        assert.ok(
+          upgraded.record.steps.some(
+            (step) => step.step === "disable_releases" && step.status === "done"
+          )
+        );
+        assert.ok(
+          upgraded.record.history.some(
+            (entry) => entry.action === "upgrade_started"
+          )
+        );
+        assert.ok(
+          upgraded.record.history.some(
+            (entry) =>
+              entry.action === "upgrade" && entry.result === "installed"
+          )
+        );
+        const newMove = upgraded.record.baseRegistrations.find(
+          (entry) => entry.skillRef.skillId === "grid.move_step"
+        );
+        assert.equal(newMove?.skillRef.version, "1.1.0");
+        assert.equal(newMove?.releaseStatus, "active");
+      }
+
+      // Old superseded release is disabled while new version and unchanged skills stay active.
+      const readCtx = {
+        actorId: "operator",
+        source: "test",
+        permissions: ["registry.read" as const],
+      };
+      const oldView = await fx.stores.registry.getExact(oldMoveRef, readCtx);
+      assert.equal(oldView.releases[0]?.status, "disabled");
+      const newRecord = nextStore.read().packages[PACKAGE_ID]!;
+      const newMoveRef = newRecord.baseRegistrations.find(
+        (entry) => entry.skillRef.skillId === "grid.move_step"
+      )!.skillRef;
+      const newView = await fx.stores.registry.getExact(newMoveRef, readCtx);
+      assert.equal(newView.releases[0]?.status, "active");
+      assert.equal(await releaseStatus(fx.stores, "grid.pick"), "active");
+
+      // Knowledge was updated in place.
+      const foundKnowledge = await fx.stores.knowledge.search(
+        { query: "upgraded-knowledge-marker" },
+        { scope: { type: "global" } }
+      );
+      assert.ok(foundKnowledge.items.length > 0);
+
+      // Explicit operator enable approves new digests and activation succeeds.
+      const enabledAfter = await nextLifecycle.enable(PACKAGE_ID, OPERATOR);
+      assert.equal(enabledAfter.ok, true, JSON.stringify(enabledAfter));
+      if (enabledAfter.ok) {
+        assert.equal(
+          enabledAfter.record.allowlist?.digest,
+          nextCatalog.get(PACKAGE_ID)?.moduleDigest
+        );
+      }
+      const activated = await nextLifecycle.resolveActivation({
+        packageId: PACKAGE_ID,
+        packageVersion: "1.0.0",
+        adapterId: "gridworld",
+        runtimeVersion: "0.1.0",
+      });
+      assert.equal(activated.ok, true, JSON.stringify(activated));
+    } finally {
+      await rm(bumped.dir, { recursive: true, force: true });
+      await fx.cleanup();
+    }
+  });
+
+  it("resumes a failed in-place upgrade via retry without losing upgrade semantics", async () => {
+    const fx = await fixture();
+    const bumped = await sameVersionBumpedSkillPackage("1.1.0");
+    try {
+      await installGridworld(fx.lifecycle);
+      const oldMoveRef = fx.stateStore
+        .read()
+        .packages[PACKAGE_ID]!.baseRegistrations.find(
+          (entry) => entry.skillRef.skillId === "grid.move_step"
+        )!.skillRef;
+
+      const nextControls: Controls = { failRegister: true };
+      const nextStore = createPackageStateStore({
+        path: join(fx.dataDir, "deployment", "packages.json"),
+        clock: () => NOW,
+      });
+      await nextStore.open();
+      const nextCatalog = await createAdapterCatalog([bumped.module]);
+      const nextLifecycle = createPackageLifecycle({
+        catalog: nextCatalog,
+        stateStore: nextStore,
+        stores: {
+          registry: registryWithFailures(fx.stores.registry, nextControls),
+          knowledge: fx.stores.knowledge,
+        },
+        providerIdFor: () => PACKAGE_ID,
+        clock: () => EPOCH + 2000,
+        now: () => NOW,
+      });
+
+      const failed = await nextLifecycle.upgrade(PACKAGE_ID, OPERATOR);
+      assert.equal(failed.ok, false);
+      if (!failed.ok) {
+        assert.equal(failed.code, "registry_unavailable");
+        assert.equal(failed.step, "register");
+        assert.equal(failed.record?.state, "install_failed");
+        assert.ok(
+          failed.record?.history.some(
+            (entry) => entry.action === "upgrade_failed"
+          )
+        );
+      }
+
+      nextControls.failRegister = false;
+      const retried = await nextLifecycle.retry(PACKAGE_ID, OPERATOR);
+      assert.equal(retried.ok, true, JSON.stringify(retried));
+      if (retried.ok) {
+        assert.equal(retried.record.state, "installed");
+        const latestKnowledge = retried.record.steps
+          .filter((step) => step.step === "knowledge")
+          .at(-1);
+        assert.equal(latestKnowledge?.status, "skipped");
+        assert.ok(
+          retried.record.baseRegistrations.some(
+            (entry) =>
+              entry.skillRef.skillId === "grid.move_step" &&
+              entry.skillRef.version === "1.1.0"
+          )
+        );
+      }
+      const oldView = await fx.stores.registry.getExact(oldMoveRef, {
+        actorId: "operator",
+        source: "test",
+        permissions: ["registry.read"],
+      });
+      assert.equal(oldView.releases[0]?.status, "disabled");
+    } finally {
+      await rm(bumped.dir, { recursive: true, force: true });
+      await fx.cleanup();
+    }
+  });
+
+  it("preserves shared base releases referenced by a sibling version during in-place upgrade", async () => {
+    const sibling = await tempPackage(
+      async (dir) => {
+        await editManifest(dir, (manifest) => {
+          manifest.packageVersion = "2.0.0";
+          record(manifest.adapter).runtimeVersion = "2.0.0";
+        });
+      },
+      {
+        descriptor: {
+          ...REFERENCE.descriptor,
+          runtimeVersion: "2.0.0",
+        },
+      }
+    );
+    const bumpedV1 = await sameVersionBumpedSkillPackage("1.1.0");
+    const fx = await fixture({ modules: [REFERENCE, sibling.module] });
+    try {
+      const inst1 = await fx.lifecycle.install(PACKAGE_ID, OPERATOR, "1.0.0");
+      assert.equal(inst1.ok, true, JSON.stringify(inst1));
+      const inst2 = await fx.lifecycle.install(PACKAGE_ID, OPERATOR, "2.0.0");
+      assert.equal(inst2.ok, true, JSON.stringify(inst2));
+      const en2 = await fx.lifecycle.enable(PACKAGE_ID, OPERATOR, "2.0.0");
+      assert.equal(en2.ok, true, JSON.stringify(en2));
+
+      const sharedMoveRef = fx.stateStore
+        .read()
+        .packages[PACKAGE_ID]!.baseRegistrations.find(
+          (entry) => entry.skillRef.skillId === "grid.move_step"
+        )!.skillRef;
+
+      const nextStore = createPackageStateStore({
+        path: join(fx.dataDir, "deployment", "packages.json"),
+        clock: () => NOW,
+      });
+      await nextStore.open();
+      const nextCatalog = await createAdapterCatalog([
+        bumpedV1.module,
+        sibling.module,
+      ]);
+      const nextLifecycle = createPackageLifecycle({
+        catalog: nextCatalog,
+        stateStore: nextStore,
+        stores: {
+          registry: fx.stores.registry,
+          knowledge: fx.stores.knowledge,
+        },
+        providerIdFor: () => PACKAGE_ID,
+        clock: () => EPOCH + 3000,
+        now: () => NOW,
+      });
+
+      const upgraded = await nextLifecycle.upgrade(
+        PACKAGE_ID,
+        OPERATOR,
+        "1.0.0"
+      );
+      assert.equal(upgraded.ok, true, JSON.stringify(upgraded));
+
+      const sharedView = await fx.stores.registry.getExact(sharedMoveRef, {
+        actorId: "operator",
+        source: "test",
+        permissions: ["registry.read"],
+      });
+      assert.equal(
+        sharedView.releases[0]?.status,
+        "active",
+        "sibling 2.0.0 still references grid.move_step@1.0.0"
+      );
+    } finally {
+      await rm(sibling.dir, { recursive: true, force: true });
+      await rm(bumpedV1.dir, { recursive: true, force: true });
+      await fx.cleanup();
+    }
+  });
 });
+
+async function sameVersionBumpedSkillPackage(
+  bumpedVersion: string
+): Promise<{
+  readonly dir: string;
+  readonly module: GameAdapterModule;
+}> {
+  return tempPackage(async (dir) => {
+    const manifestPath = join(dir, "assets", "ludens.game.json");
+    const manifest = await readJson(manifestPath);
+    const assets = record(manifest.assets);
+    const base = list(record(assets.skills).base);
+    const moveEntry = record(
+      base.find((item) => record(item).skillId === "grid.move_step")
+    );
+    moveEntry.version = bumpedVersion;
+    const skillRelPath = String(moveEntry.path);
+    const skillPath = join(dir, "assets", skillRelPath);
+    const skillDef = await readJson(skillPath);
+    record(skillDef.definition).version = bumpedVersion;
+    await writeJson(skillPath, skillDef);
+
+    const knowledgeList = list(assets.knowledge);
+    const firstKnowledgeRelPath = String(record(knowledgeList[0]).path);
+    const knowledgePath = join(dir, "assets", firstKnowledgeRelPath);
+    const existingDoc = await readFile(knowledgePath, "utf8");
+    await writeFile(
+      knowledgePath,
+      `${existingDoc}\nupgraded-knowledge-marker\n`,
+      "utf8"
+    );
+
+    record(manifest.provenance).builtAt = "2026-11-20T04:00:00Z";
+    await writeJson(manifestPath, manifest);
+    await rehash(dir, skillRelPath);
+    await rehash(dir, firstKnowledgeRelPath);
+  });
+}
 
 async function richPackage(): Promise<{
   readonly dir: string;

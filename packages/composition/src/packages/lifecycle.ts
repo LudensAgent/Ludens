@@ -638,6 +638,33 @@ export function createPackageLifecycle(
     };
   };
 
+  const isSkillRefReferencedByOtherSlot = (
+    refKey: string,
+    excludingPackageId: string,
+    excludingVersion: string
+  ): boolean => {
+    const activeStates = new Set(["installing", "installed", "enabled"]);
+    for (const other of Object.values(stateStore.read().packages)) {
+      if (
+        other.packageId === excludingPackageId &&
+        other.packageVersion === excludingVersion
+      ) {
+        continue;
+      }
+      if (!activeStates.has(other.state)) {
+        continue;
+      }
+      if (
+        other.baseRegistrations.some(
+          (registration) => skillKey(registration.skillRef) === refKey
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const installWindow = async (
     packageId: string,
     actor: OperatorRef,
@@ -658,8 +685,29 @@ export function createPackageLifecycle(
     const isUpgrade =
       allowUpgrade &&
       existing !== undefined &&
-      (existing.state === "available" || existing.state === "install_failed");
-    const replaceInPlace = isUpgrade && packageVersion === undefined;
+      (existing.state === "available" ||
+        existing.state === "install_failed" ||
+        existing.state === "installed");
+    const replaceInPlace =
+      isUpgrade &&
+      (packageVersion === undefined ||
+        existing.packageVersion === plan.packageVersion);
+    const inUseUnchecked =
+      isUpgrade &&
+      existing.state === "installed" &&
+      options.isPackageInUse === undefined;
+    if (isUpgrade && existing.state === "installed") {
+      const inUse = await checkInUse(
+        packageId,
+        existing.packageVersion,
+        "precheck",
+        existing,
+        false
+      );
+      if (inUse !== undefined) {
+        return inUse;
+      }
+    }
     if (
       existing !== undefined &&
       !isUpgrade &&
@@ -697,13 +745,27 @@ export function createPackageLifecycle(
       },
     };
 
+    const sameDigestAsExisting =
+      existing !== undefined &&
+      existing.packageVersion === plan.packageVersion &&
+      existing.moduleDigest === plan.moduleDigest &&
+      existing.manifestDigest === plan.manifestDigest;
+    const resumingSameUpgrade =
+      isUpgrade &&
+      existing.state === "install_failed" &&
+      sameDigestAsExisting;
+    const priorRegistrations = existing?.baseRegistrations ?? [];
     const registrations = new Map<string, PackageBaseRegistrationRecord>();
-    if (!isUpgrade) {
-      for (const registration of existing?.baseRegistrations ?? []) {
+    if (!isUpgrade || resumingSameUpgrade) {
+      for (const registration of priorRegistrations) {
         registrations.set(skillKey(registration.skillRef), registration);
       }
     }
-    const priorForSteps = isUpgrade ? undefined : existing;
+    const priorForSteps =
+      isUpgrade && !resumingSameUpgrade ? undefined : existing;
+    const startAction = isUpgrade ? "upgrade_started" : "install_started";
+    const doneAction = isUpgrade ? "upgrade" : "install";
+    const failAction = isUpgrade ? "upgrade_failed" : "install_failed";
 
     let working: PackageRecord = {
       packageId,
@@ -721,11 +783,21 @@ export function createPackageLifecycle(
       history: [
         ...(existing?.history ?? []),
         {
-          action: "install_started",
+          action: startAction,
           at: now(),
           by: actor.actorId,
           result: "installing",
         },
+        ...(inUseUnchecked
+          ? [
+              {
+                action: "in_use_check",
+                at: now(),
+                by: actor.actorId,
+                result: "unavailable",
+              },
+            ]
+          : []),
       ],
     };
     await save(working, { replaceInPlace });
@@ -1124,6 +1196,102 @@ export function createPackageLifecycle(
         );
       }
 
+      if (isUpgrade) {
+        currentStep = "disable_releases";
+        const newSkillIds = new Set(
+          plan.baseSkills.map(
+            (skill) =>
+              `${skill.definition.namespace}|${skill.definition.skillId}`
+          )
+        );
+        const superseded = new Map<string, SkillRef>();
+        for (const prior of priorRegistrations) {
+          const refKey = skillKey(prior.skillRef);
+          if (!registrations.has(refKey)) {
+            superseded.set(refKey, prior.skillRef);
+          }
+        }
+        if (plan.baseSkills.length > 0) {
+          const existingSummaries = await registry.listAuthorized(
+            {
+              namespaces: [plan.manifest.skillNamespace],
+              includeCandidates: false,
+            },
+            readerContext(plan.manifest.skillNamespace)
+          );
+          for (const summary of existingSummaries) {
+            if (summary.kind !== "base") {
+              continue;
+            }
+            if (!newSkillIds.has(`${summary.namespace}|${summary.skillId}`)) {
+              continue;
+            }
+            const ref: SkillRef = {
+              namespace: summary.namespace,
+              skillId: summary.skillId,
+              version: summary.version,
+              contentHash: summary.contentHash,
+            };
+            const refKey = skillKey(ref);
+            if (!registrations.has(refKey)) {
+              superseded.set(refKey, ref);
+            }
+          }
+        }
+        let disabledSuperseded = 0;
+        for (const [refKey, ref] of superseded) {
+          if (
+            isSkillRefReferencedByOtherSlot(
+              refKey,
+              packageId,
+              plan.packageVersion
+            )
+          ) {
+            continue;
+          }
+          const view = await readExact(ref);
+          if (view === null) {
+            continue;
+          }
+          if (
+            view.baseRegistration !== null &&
+            view.baseRegistration.providerId !== providerId
+          ) {
+            continue;
+          }
+          const active = view.releases.filter(
+            (release) =>
+              release.status === "active" || release.status === "deprecated"
+          );
+          if (active.length === 0) {
+            continue;
+          }
+          await registry.disable(
+            {
+              ref,
+              reason: "package_upgraded",
+              mutationId: mutationId(
+                packageId,
+                mutationVersion,
+                "disable",
+                `${ref.skillId}@${ref.version}`,
+                stepAttempt(working, "disable_releases")
+              ),
+              expectedRevision: view.aggregateRevision,
+            },
+            contextFor(ref.namespace, ["registry.read", "registry.lifecycle"])
+          );
+          disabledSuperseded += 1;
+        }
+        if (disabledSuperseded > 0) {
+          await recordStep(
+            "disable_releases",
+            "done",
+            `${disabledSuperseded} superseded release(s)`
+          );
+        }
+      }
+
       working = {
         ...working,
         state: "installed",
@@ -1135,7 +1303,7 @@ export function createPackageLifecycle(
         history: [
           ...working.history,
           {
-            action: "install",
+            action: doneAction,
             at: now(),
             by: actor.actorId,
             result: "installed",
@@ -1162,7 +1330,7 @@ export function createPackageLifecycle(
         history: [
           ...working.history,
           {
-            action: "install_failed",
+            action: failAction,
             at: now(),
             by: actor.actorId,
             result: mapped.code,
@@ -1200,7 +1368,11 @@ export function createPackageLifecycle(
     serialize(async () => {
       const record = recordOf(packageId, packageVersion);
       const state = record?.state ?? "available";
-      if (state !== "available" && state !== "install_failed") {
+      if (
+        state !== "available" &&
+        state !== "install_failed" &&
+        state !== "installed"
+      ) {
         return failure("invalid_state", "precheck", record ?? null);
       }
       return runGated(
@@ -1209,33 +1381,6 @@ export function createPackageLifecycle(
         () => recordOf(packageId, packageVersion) ?? null
       );
     });
-
-  const isSkillRefReferencedByOtherSlot = (
-    refKey: string,
-    excludingPackageId: string,
-    excludingVersion: string
-  ): boolean => {
-    const activeStates = new Set(["installing", "installed", "enabled"]);
-    for (const other of Object.values(stateStore.read().packages)) {
-      if (
-        other.packageId === excludingPackageId &&
-        other.packageVersion === excludingVersion
-      ) {
-        continue;
-      }
-      if (!activeStates.has(other.state)) {
-        continue;
-      }
-      if (
-        other.baseRegistrations.some(
-          (registration) => skillKey(registration.skillRef) === refKey
-        )
-      ) {
-        return true;
-      }
-    }
-    return false;
-  };
 
   const uninstallWindow = async (
     packageId: string,
@@ -1565,6 +1710,19 @@ export function createPackageLifecycle(
       );
     });
 
+  const isFailedUpgrade = (record: PackageRecord): boolean => {
+    for (let index = record.history.length - 1; index >= 0; index -= 1) {
+      const action = record.history[index]!.action;
+      if (action === "upgrade_started" || action === "upgrade_failed") {
+        return true;
+      }
+      if (action === "install_started" || action === "install_failed") {
+        return false;
+      }
+    }
+    return false;
+  };
+
   const retry = (
     packageId: string,
     actor: OperatorRef,
@@ -1575,7 +1733,9 @@ export function createPackageLifecycle(
       return Promise.resolve(failure("not_found", undefined, null));
     }
     if (record.state === "install_failed") {
-      return install(packageId, actor, packageVersion);
+      return isFailedUpgrade(record)
+        ? upgrade(packageId, actor, packageVersion)
+        : install(packageId, actor, packageVersion);
     }
     if (record.state === "uninstall_failed") {
       return uninstall(packageId, actor, packageVersion);

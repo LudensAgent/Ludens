@@ -243,6 +243,10 @@ export interface ApiClient {
     packageId: string,
     options?: WriteOptions & { readonly version?: string }
   ): Promise<AdapterOperationAccepted>;
+  upgradeAdapter(
+    packageId: string,
+    options?: WriteOptions & { readonly version?: string }
+  ): Promise<AdapterOperationAccepted>;
   retryAdapter(
     packageId: string,
     options?: WriteOptions & { readonly version?: string }
@@ -624,7 +628,7 @@ function defaultIdempotencyKey(): string {
 
 function adapterLifecyclePath(
   packageId: string,
-  action: "install" | "enable" | "disable" | "uninstall" | "retry",
+  action: "install" | "enable" | "disable" | "uninstall" | "upgrade" | "retry",
   version?: string
 ): string {
   const base = `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}`;
@@ -812,6 +816,14 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
       return request<AdapterOperationAccepted>(
         "POST",
         adapterLifecyclePath(packageId, "uninstall", options?.version),
+        parseOperationAccepted,
+        writeOptions(options)
+      );
+    },
+    upgradeAdapter(packageId, options) {
+      return request<AdapterOperationAccepted>(
+        "POST",
+        adapterLifecyclePath(packageId, "upgrade", options?.version),
         parseOperationAccepted,
         writeOptions(options)
       );
