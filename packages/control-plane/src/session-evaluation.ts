@@ -230,7 +230,8 @@ async function readSessionInvocations(
   const metricsPath = join(dir, "skill-metrics", "invocations.jsonl");
   try {
     const raw = await readFile(metricsPath, "utf8");
-    const records: EvaluationInvocationFact[] = [];
+    const byId = new Map<string, EvaluationInvocationFact>();
+    const unkeyed: EvaluationInvocationFact[] = [];
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (trimmed.length === 0) continue;
@@ -240,7 +241,7 @@ async function readSessionInvocations(
           typeof parsed["skillId"] === "string" &&
           typeof parsed["status"] === "string"
         ) {
-          records.push({
+          const fact: EvaluationInvocationFact = {
             skillId: parsed["skillId"],
             ...(typeof parsed["kind"] === "string" ? { kind: parsed["kind"] } : {}),
             status: parsed["status"],
@@ -250,13 +251,20 @@ async function readSessionInvocations(
             ...(typeof parsed["summary"] === "string"
               ? { summary: parsed["summary"] }
               : {}),
-          });
+          };
+          const recordId = parsed["id"];
+          if (typeof recordId === "string" && recordId.length > 0) {
+            if (byId.has(recordId)) byId.delete(recordId);
+            byId.set(recordId, fact);
+          } else {
+            unkeyed.push(fact);
+          }
         }
       } catch {
         // Ignore malformed lines.
       }
     }
-    return records;
+    return [...byId.values(), ...unkeyed];
   } catch (error) {
     if (!isMissingFileError(error)) {
       return [];

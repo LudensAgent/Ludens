@@ -133,6 +133,11 @@ export interface MaterialOutcomeContext {
   readonly turnId?: string;
   readonly source?: SkillMetricSource;
   readonly rejected?: { readonly code: string; readonly reason: string };
+  /**
+   * True when recording completed intermediate steps of an in-flight
+   * multi-step execution (such as a sequence) before root completion.
+   */
+  readonly incremental?: boolean;
 }
 
 export interface SkillMetricsRecorderOptions {
@@ -358,7 +363,22 @@ export function extractMaterialSkillRecords(
     ];
   }
 
-  if (
+  const incremental = context?.incremental === true;
+  if (incremental) {
+    const rootNode = material.description.nodes.find(
+      (node) =>
+        node.ref.namespace === report.root.namespace &&
+        node.ref.skillId === report.root.skillId &&
+        node.ref.version === report.root.version &&
+        node.ref.contentHash === report.root.contentHash
+    );
+    const rootIsDerived =
+      report.root.namespace === "ludens.sequence" ||
+      rootNode?.kind === "derived";
+    if (report.status !== "running" || !rootIsDerived || report.calls.length === 0) {
+      return [];
+    }
+  } else if (
     report.status !== "completed" &&
     report.status !== "failed" &&
     report.status !== "cancelled" &&
@@ -367,7 +387,7 @@ export function extractMaterialSkillRecords(
     return [];
   }
 
-  if (report.calls.length === 0) {
+  if (report.status !== "running" && report.calls.length === 0) {
     const target = resolveRootTarget(material);
     const status: SkillMetricStatus =
       report.status === "failed" && material.program.phase === "admitted"
@@ -400,6 +420,7 @@ export function extractMaterialSkillRecords(
   const out: SkillMetricRecord[] = [];
   const rootTarget = resolveRootTarget(material);
   if (
+    report.status !== "running" &&
     rootTarget.kind === "derived" &&
     report.root.namespace !== "ludens.sequence"
   ) {
@@ -427,7 +448,7 @@ export function extractMaterialSkillRecords(
   }
 
   const singleCallDuration =
-    report.calls.length === 1 ? totalDurationMs : undefined;
+    !incremental && report.calls.length === 1 ? totalDurationMs : undefined;
 
   for (let index = 0; index < report.calls.length; index += 1) {
     const call = report.calls[index]!;
@@ -443,7 +464,7 @@ export function extractMaterialSkillRecords(
         : mapped;
     const isProblem =
       status === "failed" || status === "rejected" || status === "unknown";
-    const isLast = index === report.calls.length - 1;
+    const isLast = !incremental && index === report.calls.length - 1;
     const errorCode = isProblem
       ? callOut?.error?.code ??
         (isLast ? report.error?.code : undefined) ??
@@ -1095,6 +1116,29 @@ export function createSkillMetricsRecorder(
   const filePath = resolve(metricsFilePath(options.dataDir, options.sessionKey));
   let dirCreated = false;
   let writeTail: Promise<void> = Promise.resolve();
+  // Remember emitted `(recordId -> status)` so incremental step recording does
+  // not duplicate lines on terminal flush while allowing `unknown` updates.
+  const MAX_RECORDED_STATES = 4_096;
+  const recordedStates = new Map<string, SkillMetricStatus>();
+  const selectFreshRecords = (
+    entries: readonly SkillMetricRecord[]
+  ): SkillMetricRecord[] => {
+    const fresh: SkillMetricRecord[] = [];
+    for (const entry of entries) {
+      if (recordedStates.get(entry.id) === entry.status) {
+        continue;
+      }
+      if (recordedStates.has(entry.id)) {
+        recordedStates.delete(entry.id);
+      } else if (recordedStates.size >= MAX_RECORDED_STATES) {
+        const oldest = recordedStates.keys().next().value;
+        if (oldest !== undefined) recordedStates.delete(oldest);
+      }
+      recordedStates.set(entry.id, entry.status);
+      fresh.push(entry);
+    }
+    return fresh;
+  };
 
   const enqueueLines = (entries: readonly SkillMetricRecord[]): void => {
     if (entries.length === 0) return;
@@ -1194,7 +1238,8 @@ export function createSkillMetricsRecorder(
     recordMaterial(material, context) {
       try {
         const extracted = extractMaterialSkillRecords(material, context);
-        enqueueLines(extracted);
+        const fresh = selectFreshRecords(extracted);
+        enqueueLines(fresh);
       } catch {
         // Observability never throws into execution flows.
       }

@@ -4527,6 +4527,44 @@ export async function createSessionRuntime(
         drained?: readonly ContextSignal[];
       }
     | undefined;
+  const recordIncrementalExecution = (executionId: string): void => {
+    const metrics = input.skillMetrics;
+    const sessionId = activeSessionIdForTail;
+    if (metrics === undefined || sessionId === undefined) return;
+    if (recordedMetricExecutions.get(executionId) === "terminal") return;
+
+    const pending = pendingMetricReads.get(executionId);
+    const task = (pending ?? Promise.resolve())
+      .then(async () => {
+        if (recordedMetricExecutions.get(executionId) === "terminal") return;
+        const material = await input.stores.materialStore.findByExecutionId(executionId);
+        if (
+          material === null ||
+          material.sessionId !== sessionId ||
+          material.report.status !== "running" ||
+          material.report.calls.length === 0
+        ) {
+          return;
+        }
+        const queuedOrigin = queuedExecSource.get(executionId);
+        metrics.recordMaterial(material, {
+          executionId,
+          coreSessionId: material.sessionId,
+          incremental: true,
+          ...(queuedOrigin?.runId === undefined
+            ? {}
+            : { runId: queuedOrigin.runId }),
+          ...(queuedOrigin?.turnId === undefined
+            ? {}
+            : { turnId: queuedOrigin.turnId }),
+        });
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (pendingMetricReads.get(executionId) === task) pendingMetricReads.delete(executionId);
+      });
+    pendingMetricReads.set(executionId, task);
+  };
   const recordTerminalExecution = (executionId: string): Promise<void> | undefined => {
     invalidateAdapterRunObservations();
     const metrics = input.skillMetrics;
@@ -6091,6 +6129,15 @@ export async function createSessionRuntime(
       };
     };
     const stopStandingOrderResults = input.stores.l4.subscribe((event) => {
+      if (
+        event.type === "progress" &&
+        event.status === "running" &&
+        event.progress === undefined &&
+        input.skillMetrics !== undefined
+      ) {
+        recordIncrementalExecution(event.executionId);
+        return;
+      }
       const settledUnknown =
         event.type === "important_event" && event.status === "unknown";
       if (

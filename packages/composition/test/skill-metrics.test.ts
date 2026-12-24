@@ -1978,4 +1978,338 @@ describe("SessionService debug.skillMetrics end-to-end gating and isolation", ()
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("records completed sequence steps incrementally without duplicating lines on terminal flush", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-skill-metrics-inc-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const recorder = createSkillMetricsRecorder({
+      dataDir: dir,
+      sessionKey: "s-inc",
+      clock: () => NOW,
+    });
+    const step0Ref = skillRef("gw", "governance.pick");
+    const step1Ref = skillRef("gw", "clock.advance");
+    const step0Call = {
+      path: "root/steps[0]",
+      callId: "pick",
+      ref: step0Ref,
+      kind: "base" as const,
+      status: "completed" as const,
+      summary: "picked choice_a",
+      observedAt: 120,
+      evidence: [],
+      consumedEffects: [],
+    };
+    const step1UnknownCall = {
+      path: "root/steps[1]",
+      callId: "adv",
+      ref: step1Ref,
+      kind: "base" as const,
+      status: "unknown" as const,
+      summary: "advance pending",
+      observedAt: 220,
+      evidence: [],
+      consumedEffects: [],
+    };
+    const step1DoneCall = {
+      ...step1UnknownCall,
+      status: "completed" as const,
+      summary: "advanced 180d",
+      observedAt: 320,
+    };
+
+    // 0. Running single-base root must NOT emit incrementally so terminal durationMs is preserved.
+    assert.deepEqual(
+      extractMaterialSkillRecords(
+        fakeMaterial({
+          materialRef: "mat_base",
+          executionId: "exec_base",
+          runId: "run_base",
+          root: step0Ref,
+          rootKind: "base",
+          status: "running",
+          startedAt: 100,
+          calls: [{ ...step0Call, path: "root", callId: "root" }],
+        }),
+        { executionId: "exec_base", incremental: true }
+      ),
+      []
+    );
+
+    // 1. Mid-sequence progress after step 0 completes writes step 0 immediately.
+    recorder.recordMaterial(
+      fakeMaterial({
+        materialRef: "mat_inc",
+        executionId: "exec_inc",
+        runId: "run_inc",
+        root: skillRef("ludens.sequence", "seq-inc"),
+        rootKind: "derived",
+        status: "running",
+        startedAt: 100,
+        calls: [step0Call],
+      }),
+      { executionId: "exec_inc", incremental: true }
+    );
+    await recorder.flush();
+    const metricsPath = join(dir, "sessions", "s-inc", "skill-metrics", "invocations.jsonl");
+    const afterStep0 = (await readFile(metricsPath, "utf8")).trimEnd().split("\n").map((l) => JSON.parse(l));
+    assert.equal(afterStep0.length, 1);
+    assert.equal(afterStep0[0].id, "exec_inc:call:root/steps[0]");
+    assert.equal(afterStep0[0].skillId, "governance.pick");
+    assert.equal(afterStep0[0].status, "completed");
+
+    // 2. Repeated incremental flush of same step 0 writes zero duplicate lines.
+    recorder.recordMaterial(
+      fakeMaterial({
+        materialRef: "mat_inc",
+        executionId: "exec_inc",
+        runId: "run_inc",
+        root: skillRef("ludens.sequence", "seq-inc"),
+        rootKind: "derived",
+        status: "running",
+        startedAt: 100,
+        calls: [step0Call],
+      }),
+      { executionId: "exec_inc", incremental: true }
+    );
+    // 3. Step 1 lands as unknown, then reconciles to completed at terminal.
+    recorder.recordMaterial(
+      fakeMaterial({
+        materialRef: "mat_inc",
+        executionId: "exec_inc",
+        runId: "run_inc",
+        root: skillRef("ludens.sequence", "seq-inc"),
+        rootKind: "derived",
+        status: "unknown",
+        startedAt: 100,
+        calls: [step0Call, step1UnknownCall],
+      }),
+      { executionId: "exec_inc" }
+    );
+    recorder.recordMaterial(
+      fakeMaterial({
+        materialRef: "mat_inc",
+        executionId: "exec_inc",
+        runId: "run_inc",
+        root: skillRef("ludens.sequence", "seq-inc"),
+        rootKind: "derived",
+        status: "completed",
+        startedAt: 100,
+        endedAt: 320,
+        calls: [step0Call, step1DoneCall],
+      }),
+      { executionId: "exec_inc" }
+    );
+    await recorder.flush();
+
+    const lines = (await readFile(metricsPath, "utf8")).trimEnd().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(
+      lines.map((l) => `${l.id}:${l.status}`),
+      [
+        "exec_inc:call:root/steps[0]:completed",
+        "exec_inc:call:root/steps[1]:unknown",
+        "exec_inc:call:root/steps[1]:completed",
+      ]
+    );
+    const snapshot = await recorder.query();
+    assert.equal(snapshot.totalRecorded, 2);
+    assert.equal(snapshot.summary.completed, 2);
+    assert.equal(snapshot.summary.unknown, 0);
+  });
+
+  it("persists completed sequence steps incrementally via SessionRuntime before trailing step finishes", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-skill-metrics-seq-e2e-"));
+    const dataDir = join(dir, "data");
+    const stores = await createDeploymentStores({ dataDir });
+    const catalog = await createAdapterCatalog([REFERENCE]);
+    const stateStore = createPackageStateStore({
+      path: join(dataDir, "deployment", "packages.json"),
+    });
+    await stateStore.open();
+    const lifecycle = createPackageLifecycle({
+      catalog,
+      stateStore,
+      stores: { registry: stores.registry, knowledge: stores.knowledge },
+      providerIdFor: () => "ludens.gridworld",
+    });
+    const operator = { actorId: "operator", source: "test" } as const;
+    assert.equal((await lifecycle.install("ludens.gridworld", operator)).ok, true);
+    assert.equal((await lifecycle.enable("ludens.gridworld", operator)).ok, true);
+
+    const profiles = createProfileStore({ dataDir });
+    await profiles.create({
+      profileId: "alpha",
+      displayName: "Alpha",
+      persona: "Careful explorer.",
+      models: {
+        provider: { providerId: "fake" },
+        fast: "fast-model",
+        deliberate: "deliberate-model",
+      },
+      memoryScope: "per_world",
+    });
+
+    let execCount = 0;
+    let markStep2Entered!: () => void;
+    const step2Entered = new Promise<void>((resolve) => {
+      markStep2Entered = resolve;
+    });
+    let releaseStep2!: () => void;
+    const step2Gate = new Promise<void>((resolve) => {
+      releaseStep2 = resolve;
+    });
+
+    const scriptedQueue: ModelResponse[] = [
+      {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "tc_seq_inc",
+            name: "skill__sequence",
+            arguments: {
+              steps: [
+                { id: "first", skill: "grid.move_step", inputs: { target: "east" } },
+                { id: "second", skill: "grid.move_step", inputs: { target: "west" } },
+              ],
+            },
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      {
+        finishReason: "stop",
+        content: "done",
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+    ];
+    const model: ModelProvider = {
+      id: "fake",
+      async generate() {
+        return (
+          scriptedQueue.shift() ?? {
+            finishReason: "stop",
+            content: "done",
+            metadata: { providerId: "fake", model: "fast-model" },
+          }
+        );
+      },
+    };
+
+    const now = { value: 20_000 };
+    const service = createSessionService({
+      dataDir,
+      stores,
+      profiles,
+      specs: createSessionSpecStore({ dataDir }),
+      states: createSessionStateStore({ dataDir }),
+      catalog,
+      lifecycle,
+      modelFor: () => model,
+      hostFactory: async ({ module, host: hostInput }) => {
+        const created = await module.createHost(hostInput);
+        const rawOpenLease = created.openLease.bind(created);
+        return new Proxy(created, {
+          get(target, prop, receiver) {
+            if (prop !== "openLease") {
+              const value: unknown = Reflect.get(target, prop, receiver);
+              return typeof value === "function" ? value.bind(target) : value;
+            }
+            return (binding: Parameters<typeof rawOpenLease>[0]) => {
+              const lease = rawOpenLease(binding);
+              const rawGetBase = lease.skillAdapterPort.getBaseImplementation.bind(
+                lease.skillAdapterPort
+              );
+              return {
+                ...lease,
+                skillAdapterPort: {
+                  ...lease.skillAdapterPort,
+                  async getBaseImplementation(identity: Parameters<typeof rawGetBase>[0]) {
+                    const impl = await rawGetBase(identity);
+                    if (impl === null) return null;
+                    return {
+                      ...impl,
+                      async invoke(req: Parameters<typeof impl.invoke>[0]) {
+                        execCount += 1;
+                        if (execCount === 2) {
+                          markStep2Entered();
+                          await step2Gate;
+                        }
+                        return impl.invoke(req);
+                      },
+                    };
+                  },
+                },
+              };
+            };
+          },
+        });
+      },
+      worldIdentityFor: ({ worldKey }) => ({
+        worldKey,
+        worldId: worldKey,
+        generation: "gen-1",
+      }),
+      clock: () => {
+        now.value += 10;
+        return now.value;
+      },
+      pauseTimeoutMs: 500,
+    });
+    t.after(async () => {
+      releaseStep2();
+      await service.close();
+      await stores.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    await service.createSession({
+      sessionKey: "s-seq",
+      profileId: "alpha",
+      profileRevision: 1,
+      packageId: "ludens.gridworld",
+      connection: { seed: 0, tokenCount: 1 },
+      worldKey: "w-seq",
+      limits: {},
+      grants: { allowedNamespaces: ["gridworld"] },
+      driver: {},
+      debug: { skillMetrics: true },
+    });
+    await service.start("s-seq");
+    const port = await service.driverPort("s-seq");
+    assert.ok(port);
+
+    const runPromise = port.runtime.run({
+      sessionId: port.sessionId,
+      trigger: { type: "scheduled", reason: "incremental_sequence" },
+    });
+    await step2Entered;
+    await service.flushSkillMetrics?.("s-seq");
+
+    const metricsPath = join(dataDir, "sessions", "s-seq", "skill-metrics", "invocations.jsonl");
+    const midLines = (await readFile(metricsPath, "utf8"))
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line) as SkillMetricRecord);
+    assert.equal(midLines.length, 1, "step 0 must already be persisted while step 1 is still running");
+    assert.equal(midLines[0]?.skillId, "grid.move_step");
+    assert.equal(midLines[0]?.stepCallId, "first");
+    assert.equal(midLines[0]?.status, "completed");
+
+    releaseStep2();
+    await runPromise;
+    await service.flushSkillMetrics?.("s-seq");
+
+    const finalLines = (await readFile(metricsPath, "utf8"))
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line) as SkillMetricRecord);
+    assert.equal(finalLines.length, 2, "terminal flush must not duplicate step 0");
+    assert.deepEqual(
+      finalLines.map((row) => [row.stepCallId, row.skillId, row.status]),
+      [
+        ["first", "grid.move_step", "completed"],
+        ["second", "grid.move_step", "completed"],
+      ]
+    );
+  });
 });

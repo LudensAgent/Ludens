@@ -942,3 +942,64 @@ test("SessionEvaluationManager skips pre-session and already-evaluated saves on 
     ["live_memory:live:country:0", "save_file:autosave_2200.07.01.sav"]
   );
 });
+
+test("readSessionInvocations deduplicates reconciled skill-metrics records by id (last-write-wins)", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-eval-dedup-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const metricsDir = join(dataDir, "sessions", "dedup", "skill-metrics");
+  await mkdir(metricsDir, { recursive: true });
+  await writeFile(
+    join(metricsDir, "invocations.jsonl"),
+    [
+      JSON.stringify({ id: "exec_1:call:root/steps[0]", skillId: "gov.pick", kind: "base", status: "completed", summary: "ok" }),
+      JSON.stringify({ id: "exec_1:call:root/steps[1]", skillId: "clock.advance", kind: "base", status: "unknown", summary: "pending" }),
+      JSON.stringify({ id: "exec_1:call:root/steps[0]", skillId: "gov.pick", kind: "base", status: "completed", summary: "ok" }),
+      JSON.stringify({ id: "exec_1:call:root/steps[1]", skillId: "clock.advance", kind: "base", status: "completed", summary: "done" }),
+      JSON.stringify({ skillId: "legacy.unkeyed", kind: "base", status: "completed" }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  let seenInvocations: readonly { skillId: string; status: string; summary?: string }[] = [];
+  const spec: AdapterEvaluationSpec = {
+    evaluatorId: "test.eval.v1",
+    displayName: "Test Eval",
+    supportedSources: ["live_memory"],
+    async evaluate(input) {
+      seenInvocations = input.invocations;
+      return makeReport({
+        evaluatedAt: 1000,
+        gameTimeLabel: "T1",
+        gameTimeNumeric: 1,
+        sourceKind: "live_memory",
+        sourceRef: "live",
+        provenance: "viewer_scoped",
+        overall: { score: 80, maxScore: 100, label: "Score" },
+      });
+    },
+  };
+  const mgr = createSessionEvaluationManager({
+    dataDir,
+    catalog: makeFakeCatalog(spec),
+    service: {
+      get: async () => makeSessionState("dedup"),
+      spec: async () => ({ connection: {} }) as Awaited<ReturnType<Parameters<typeof createSessionEvaluationManager>[0]["service"]["spec"]>>,
+      adapterHost: () => ({}) as GameAdapterHost,
+    },
+    stores: {
+      sessionStorage: { read: async () => [] },
+      journal: { get: async () => null },
+    } as unknown as Parameters<typeof createSessionEvaluationManager>[0]["stores"],
+  });
+  t.after(() => mgr.close());
+
+  await mgr.evaluateNow("dedup", { mode: "live_memory" });
+  assert.deepEqual(
+    seenInvocations.map((row) => `${row.skillId}:${row.status}:${row.summary ?? ""}`),
+    [
+      "gov.pick:completed:ok",
+      "clock.advance:completed:done",
+      "legacy.unkeyed:completed:",
+    ]
+  );
+});
