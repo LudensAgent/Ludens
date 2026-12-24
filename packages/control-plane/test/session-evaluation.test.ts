@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -728,4 +728,217 @@ test("Control plane HTTP evaluation routes validate uploads, redact base64 from 
   assert.equal(delRes.status, 200);
   const afterDel = await fetch(`${harness.url}/api/v1/sessions/eval-sess/evaluation`, { headers: AUTH });
   assert.equal(afterDel.status, 404);
+});
+
+test("SessionEvaluationManager skips pre-session and already-evaluated saves on startup and falls back to live_memory on rejected saves", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-eval-stale-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+
+  const sessionCreatedAt = 1_750_000_100_000;
+  const savesDir = join(dataDir, "saves");
+  await mkdir(savesDir, { recursive: true });
+
+  const oldSavePath = join(savesDir, "autosave_2410.04.26.sav");
+  const freshSavePath = join(savesDir, "autosave_2200.07.01.sav");
+  const foreignSavePath = join(savesDir, "foreign_2410.sav");
+  await writeFile(oldSavePath, "old-campaign");
+  await writeFile(freshSavePath, "new-campaign");
+  await writeFile(foreignSavePath, "foreign-campaign");
+  await utimes(oldSavePath, new Date(sessionCreatedAt - 60_000), new Date(sessionCreatedAt - 60_000));
+  await utimes(freshSavePath, new Date(sessionCreatedAt + 10_000), new Date(sessionCreatedAt + 10_000));
+  await utimes(foreignSavePath, new Date(sessionCreatedAt + 5_000), new Date(sessionCreatedAt + 5_000));
+
+  const emptyStores = {
+    sessionStorage: { read: async () => [] } as unknown as Parameters<typeof createSessionEvaluationManager>[0]["stores"]["sessionStorage"],
+    journal: { get: async () => null } as unknown as Parameters<typeof createSessionEvaluationManager>[0]["stores"]["journal"],
+  };
+
+  // Case 1: Pre-session save is skipped without invoking save_file; live_memory runs,
+  // and a later post-session save is evaluated normally.
+  let currentProbe: { sourceRef: string; stamp: string; path: string } = {
+    sourceRef: "autosave_2410.04.26.sav",
+    stamp: "old:12",
+    path: oldSavePath,
+  };
+  let now = sessionCreatedAt + 15_000;
+  const calls1: string[] = [];
+  const spec1: AdapterEvaluationSpec = {
+    evaluatorId: "stale.v1",
+    displayName: "Stale Guard Eval",
+    supportedSources: ["save_file", "live_memory"],
+    probeLatestSave: async () => currentProbe,
+    evaluate: async (input) => {
+      calls1.push(`${input.mode}:${currentProbe.sourceRef}`);
+      return makeReport({
+        evaluatedAt: now,
+        gameTimeLabel: input.mode === "save_file" ? "2200.07.01" : "2200.01.29",
+        gameTimeNumeric: input.mode === "save_file" ? 0.5 : 0.1,
+        sourceKind: input.mode === "save_file" ? "save_file" : "live_memory",
+        sourceRef: input.mode === "save_file" ? currentProbe.sourceRef : "live:country:0",
+        provenance: input.mode === "save_file" ? "omniscient_save" : "viewer_scoped",
+        overall: { score: input.mode === "save_file" ? 68 : 61, maxScore: 100, label: "SPI" },
+      });
+    },
+  };
+
+  const mgr1 = createSessionEvaluationManager({
+    dataDir,
+    catalog: makeFakeCatalog(spec1),
+    clock: () => now,
+    pollIntervalMs: 15,
+    liveIntervalMs: 500,
+    service: {
+      get: async () => ({ ...makeSessionState("fresh"), createdAt: sessionCreatedAt }),
+      spec: async () => ({ connection: {} }) as Awaited<ReturnType<Parameters<typeof createSessionEvaluationManager>[0]["service"]["spec"]>>,
+      adapterHost: () => ({}) as GameAdapterHost,
+    },
+    stores: emptyStores,
+  });
+  t.after(() => mgr1.close());
+
+  mgr1.startWatching("fresh");
+  await t.waitFor(() => assert.ok(calls1.includes("live_memory:autosave_2410.04.26.sav")), { timeout: 1_500 });
+  assert.equal(
+    calls1.some((entry) => entry.startsWith("save_file:")),
+    false,
+    "pre-session save must not trigger save_file evaluation"
+  );
+
+  // Post-session save arrives -> evaluated cleanly.
+  currentProbe = {
+    sourceRef: "autosave_2200.07.01.sav",
+    stamp: "fresh:12",
+    path: freshSavePath,
+  };
+  now += 2_000;
+  await t.waitFor(() => assert.ok(calls1.includes("save_file:autosave_2200.07.01.sav")), { timeout: 1_500 });
+  mgr1.stopWatching("fresh");
+
+  // Append a later live_memory evaluation so history tail is live_memory, not save_file.
+  now += 5_000;
+  await mgr1.evaluateNow("fresh", { mode: "live_memory" });
+  const beforeRestart = await mgr1.read("fresh");
+  assert.deepEqual(
+    beforeRestart.history.map((p) => `${p.sourceKind}:${p.sourceRef}`),
+    [
+      "live_memory:live:country:0",
+      "save_file:autosave_2200.07.01.sav",
+      "live_memory:live:country:0",
+    ]
+  );
+
+  // Case 2: Restarting the manager with the same post-session save still on disk must not
+  // re-evaluate that already-evaluated save out of order.
+  const calls2: string[] = [];
+  now += 10_000;
+  const spec2: AdapterEvaluationSpec = {
+    ...spec1,
+    evaluate: async (input) => {
+      calls2.push(input.mode);
+      return makeReport({
+        evaluatedAt: now,
+        gameTimeLabel: input.mode === "save_file" ? "2200.07.01" : "2200.10.01",
+        gameTimeNumeric: input.mode === "save_file" ? 0.5 : 0.8,
+        sourceKind: input.mode === "save_file" ? "save_file" : "live_memory",
+        sourceRef: input.mode === "save_file" ? currentProbe.sourceRef : "live:country:0",
+        provenance: input.mode === "save_file" ? "omniscient_save" : "viewer_scoped",
+        overall: { score: input.mode === "save_file" ? 68 : 63, maxScore: 100, label: "SPI" },
+      });
+    },
+  };
+  const mgr2 = createSessionEvaluationManager({
+    dataDir,
+    catalog: makeFakeCatalog(spec2),
+    clock: () => now,
+    pollIntervalMs: 15,
+    liveIntervalMs: 500,
+    service: {
+      get: async () => ({ ...makeSessionState("fresh"), createdAt: sessionCreatedAt }),
+      spec: async () => ({ connection: {} }) as Awaited<ReturnType<Parameters<typeof createSessionEvaluationManager>[0]["service"]["spec"]>>,
+      adapterHost: () => ({}) as GameAdapterHost,
+    },
+    stores: emptyStores,
+  });
+  t.after(() => mgr2.close());
+
+  mgr2.startWatching("fresh");
+  await t.waitFor(() => assert.ok(calls2.includes("live_memory")), { timeout: 1_500 });
+  mgr2.stopWatching("fresh");
+  assert.equal(
+    calls2.includes("save_file"),
+    false,
+    "already-evaluated save on restart must not be re-evaluated"
+  );
+
+  // Case 3: When a post-session save fails validation (e.g., campaign date mismatch),
+  // pollSession suppresses repeat retries of the same stamp and falls through to live_memory.
+  let probe3: { sourceRef: string; stamp: string; path: string } = {
+    sourceRef: "foreign_2410.sav",
+    stamp: "foreign:16",
+    path: foreignSavePath,
+  };
+  let saveAttempts3 = 0;
+  let liveAttempts3 = 0;
+  let clock3 = sessionCreatedAt + 20_000;
+  const spec3: AdapterEvaluationSpec = {
+    evaluatorId: "fallback.v1",
+    displayName: "Fallback Eval",
+    supportedSources: ["save_file", "live_memory"],
+    probeLatestSave: async () => probe3,
+    evaluate: async (input) => {
+      if (input.mode === "save_file") {
+        saveAttempts3 += 1;
+        if (probe3.sourceRef === "foreign_2410.sav") {
+          throw new Error("Discovered save does not match live game date");
+        }
+      } else {
+        liveAttempts3 += 1;
+      }
+      return makeReport({
+        evaluatedAt: clock3,
+        gameTimeLabel: input.mode === "save_file" ? "2200.07.01" : "2200.02.01",
+        gameTimeNumeric: input.mode === "save_file" ? 0.5 : 0.1,
+        sourceKind: input.mode === "save_file" ? "save_file" : "live_memory",
+        sourceRef: input.mode === "save_file" ? probe3.sourceRef : "live:country:0",
+        provenance: input.mode === "save_file" ? "omniscient_save" : "viewer_scoped",
+        overall: { score: input.mode === "save_file" ? 72 : 60, maxScore: 100, label: "SPI" },
+      });
+    },
+  };
+  const mgr3 = createSessionEvaluationManager({
+    dataDir,
+    catalog: makeFakeCatalog(spec3),
+    clock: () => clock3,
+    pollIntervalMs: 15,
+    liveIntervalMs: 500,
+    service: {
+      get: async () => ({ ...makeSessionState("mismatch"), createdAt: sessionCreatedAt }),
+      spec: async () => ({ connection: {} }) as Awaited<ReturnType<Parameters<typeof createSessionEvaluationManager>[0]["service"]["spec"]>>,
+      adapterHost: () => ({}) as GameAdapterHost,
+    },
+    stores: emptyStores,
+  });
+  t.after(() => mgr3.close());
+
+  mgr3.startWatching("mismatch");
+  await t.waitFor(() => assert.ok(liveAttempts3 >= 1), { timeout: 1_500 });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(saveAttempts3, 1, "rejected save stamp must not spin on every poll");
+
+  // Once a genuinely new save stamp arrives (even if probe.path vanished between probe and stat),
+  // save_file runs again and succeeds.
+  probe3 = {
+    sourceRef: "autosave_2200.07.01.sav",
+    stamp: "valid:12",
+    path: join(savesDir, "vanished_2200.07.01.sav"),
+  };
+  clock3 += 5_000;
+  await t.waitFor(() => assert.equal(saveAttempts3, 2), { timeout: 1_500 });
+  mgr3.stopWatching("mismatch");
+
+  const mismatchView = await mgr3.read("mismatch");
+  assert.deepEqual(
+    mismatchView.history.map((p) => `${p.sourceKind}:${p.sourceRef}`),
+    ["live_memory:live:country:0", "save_file:autosave_2200.07.01.sav"]
+  );
 });

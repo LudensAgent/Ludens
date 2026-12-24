@@ -12,7 +12,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, extname, join, resolve } from "node:path";
 
 import {
@@ -40,6 +40,8 @@ export const MAX_EVALUATION_UPLOAD_BYTES = 24 * 1024 * 1024;
 export const MAX_EVALUATION_HISTORY_POINTS = 500;
 const DEFAULT_POLL_INTERVAL_MS = 30_000;
 const DEFAULT_LIVE_INTERVAL_MS = 60_000;
+/** Grace window (ms) tolerating coarse filesystem mtime granularity against `session.createdAt`. */
+const PRE_SESSION_SAVE_GRACE_MS = 2_000;
 
 export interface SessionEvaluationRunInput {
   readonly mode?: EvaluationMode;
@@ -109,6 +111,30 @@ function sameHistoryPoint(
 function sessionEvalDir(dataDir: string, sessionKey: string): string {
   assertSafePathSegment(sessionKey, "sessionKey");
   return join(resolve(dataDir, "sessions"), sessionKey);
+}
+
+async function readProbeMtimeMs(path: string | undefined): Promise<number | undefined> {
+  if (path === undefined) return undefined;
+  try {
+    const info = await stat(path);
+    return Number.isFinite(info.mtimeMs) ? info.mtimeMs : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function hasEvaluatedSaveAtOrAfter(
+  dir: string,
+  sourceRef: string,
+  mtimeMs: number
+): Promise<boolean> {
+  const history = await readHistoryPoints(dir);
+  return history.some(
+    (point) =>
+      point.sourceKind === "save_file" &&
+      point.sourceRef === sourceRef &&
+      point.evaluatedAt >= mtimeMs
+  );
 }
 
 async function readLatestReport(
@@ -467,16 +493,44 @@ export function createSessionEvaluationManager(
     const watcher = watchers.get(sessionKey);
     if (closed || watcher === undefined || inFlight.has(sessionKey)) return;
     try {
-      const { specRecord, evaluationSpec } =
+      const { state, specRecord, evaluationSpec } =
         await resolveAdapterEvaluation(sessionKey);
-      if (closed || !watchers.has(sessionKey) || evaluationSpec === undefined) return;
+      if (closed || watchers.get(sessionKey) !== watcher || evaluationSpec === undefined) return;
       if (evaluationSpec.probeLatestSave !== undefined) {
         const probe = await evaluationSpec.probeLatestSave(specRecord?.connection);
-        if (closed || !watchers.has(sessionKey)) return;
+        if (closed || watchers.get(sessionKey) !== watcher) return;
         if (probe !== undefined && probe.stamp !== watcher.lastSaveStamp) {
-          await runEvaluation(sessionKey, { mode: "save_file" });
-          watcher.lastSaveStamp = probe.stamp;
-          return;
+          const mtimeMs = await readProbeMtimeMs(probe.path);
+          if (closed || watchers.get(sessionKey) !== watcher) return;
+          const isPreSession =
+            mtimeMs !== undefined &&
+            mtimeMs < state.createdAt - PRE_SESSION_SAVE_GRACE_MS;
+          const alreadyEvaluatedOnRestart =
+            !isPreSession &&
+            watcher.lastSaveStamp === undefined &&
+            mtimeMs !== undefined &&
+            (await hasEvaluatedSaveAtOrAfter(
+              sessionEvalDir(options.dataDir, sessionKey),
+              probe.sourceRef,
+              mtimeMs
+            ));
+          if (closed || watchers.get(sessionKey) !== watcher) return;
+          if (isPreSession || alreadyEvaluatedOnRestart) {
+            watcher.lastSaveStamp = probe.stamp;
+          } else {
+            try {
+              await runEvaluation(sessionKey, { mode: "save_file" });
+              if (!closed && watchers.get(sessionKey) === watcher) {
+                watcher.lastSaveStamp = probe.stamp;
+              }
+              return;
+            } catch {
+              if (closed || watchers.get(sessionKey) !== watcher) return;
+              watcher.lastSaveStamp = probe.stamp;
+              // Fall through so live_memory sampling still proceeds when a
+              // discovered save fails validation (e.g., foreign campaign).
+            }
+          }
         }
       }
       const now = clock();
