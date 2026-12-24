@@ -175,8 +175,13 @@ export interface ControlPlaneApp {
   readonly externalSignalChannels: ExternalSignalChannelRegistry;
   readonly tokenUsage: TokenUsageStore;
   readonly evaluation: SessionEvaluationManager;
-  /** Restores Sessions whose last phase was running/paused/degraded. */
-  recoverSessions(): Promise<
+  /**
+   * Reconciles Sessions whose last persisted phase was live (`running`,
+   * `paused`, `degraded`, `recovering`, `starting`, `stopping`).
+   * When `autoResume` is `false` (CLI `--no-recover`), stale live phases are
+   * truthfully reconciled to `stopped` without starting any runtime or driver.
+   */
+  recoverSessions(options?: { readonly autoResume?: boolean }): Promise<
     readonly {
       readonly sessionKey: string;
       readonly phase?: string;
@@ -795,7 +800,8 @@ export async function createControlPlaneApp(
       externalSignalChannels,
       tokenUsage,
       evaluation,
-      async recoverSessions() {
+      async recoverSessions(recoverOptions?: { readonly autoResume?: boolean }) {
+        const autoResume = recoverOptions?.autoResume !== false;
         const report: Array<{
           sessionKey: string;
           phase?: string;
@@ -805,7 +811,13 @@ export async function createControlPlaneApp(
           // A stop interrupted by process exit left a persisted `stopping`
           // phase with no live runtime. Completing it is the only truthful
           // recovery: the runtime is gone and the Session is not running.
-          if (record.phase === "stopping") {
+          const isStaleLivePhase =
+            record.phase === "running" ||
+            record.phase === "paused" ||
+            record.phase === "degraded" ||
+            record.phase === "recovering" ||
+            record.phase === "starting";
+          if (record.phase === "stopping" || (!autoResume && isStaleLivePhase)) {
             try {
               const state = await sessions.stop(record.sessionKey);
               runEvents.observeState(state, "recover");
@@ -822,13 +834,7 @@ export async function createControlPlaneApp(
             }
             continue;
           }
-          if (
-            record.phase !== "running" &&
-            record.phase !== "paused" &&
-            record.phase !== "degraded" &&
-            record.phase !== "recovering" &&
-            record.phase !== "starting"
-          ) {
+          if (!isStaleLivePhase) {
             continue;
           }
           try {

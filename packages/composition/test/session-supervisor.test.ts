@@ -438,6 +438,77 @@ describe("SessionSupervisor state machine", () => {
     );
     assert.equal(isNonRetryableSupervisionError(nonRetryable), true);
 
+    const packageErrorCases: readonly {
+      readonly label: string;
+      readonly error: unknown;
+      readonly expected: boolean;
+    }[] = [
+      {
+        label: "direct digest_mismatch",
+        error: Object.assign(new Error("package activation denied: digest_mismatch"), {
+          code: "digest_mismatch",
+        }),
+        expected: true,
+      },
+      {
+        label: "direct allowlist_denied",
+        error: Object.assign(new Error("package activation denied: allowlist_denied"), {
+          code: "allowlist_denied",
+        }),
+        expected: true,
+      },
+      {
+        label: "direct identity_mismatch",
+        error: Object.assign(new Error("package activation denied: identity_mismatch"), {
+          code: "identity_mismatch",
+        }),
+        expected: true,
+      },
+      {
+        label: "direct integrity_mismatch",
+        error: Object.assign(new Error("package activation denied: integrity_mismatch"), {
+          code: "integrity_mismatch",
+        }),
+        expected: true,
+      },
+      {
+        label: "restore_failed wrapping digest_mismatch cause",
+        error: new SessionServiceError(
+          "restore_failed",
+          "package activation denied: digest_mismatch",
+          {
+            cause: Object.assign(new Error("digest changed"), {
+              code: "digest_mismatch",
+            }),
+          }
+        ),
+        expected: true,
+      },
+      {
+        label: "transient restore_failed without non-retryable cause",
+        error: new SessionServiceError("restore_failed", "socket hangup", {
+          cause: new Error("ECONNRESET"),
+        }),
+        expected: false,
+      },
+      {
+        label: "cyclic error cause terminates safely",
+        error: (() => {
+          const err = new Error("cycle") as Error & { cause?: unknown };
+          err.cause = err;
+          return err;
+        })(),
+        expected: false,
+      },
+    ];
+    for (const tc of packageErrorCases) {
+      assert.equal(
+        isNonRetryableSupervisionError(tc.error),
+        tc.expected,
+        tc.label
+      );
+    }
+
     await supervisor.notifyError("s1", nonRetryable);
     assert.equal(supervisor.status("s1")?.state, "exhausted");
     assert.equal(supervisor.status("s1")?.nonRetryable, true);

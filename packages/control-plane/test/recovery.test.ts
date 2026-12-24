@@ -273,4 +273,89 @@ describe("startup recovery", { timeout: 30_000 }, () => {
       await rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  it("reconciles stale live phases to stopped when autoResume is false instead of leaving zombie running sessions", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-no-recover-"));
+    const { config } = await loadControlPlaneConfig({
+      dataDir,
+      port: 0,
+      readFile: async () => null,
+    });
+    let restarted:
+      | Awaited<ReturnType<typeof createControlPlaneApp>>
+      | undefined;
+    try {
+      const first = await createControlPlaneApp({
+        config,
+        modules: [createGridworldAdapterModule()],
+      });
+      try {
+        const spec = await createRunningSession(first);
+        await first.sessions.createSession({
+          ...spec,
+          sessionKey: "paused-1",
+          worldKey: "world-2",
+        });
+        await first.sessions.start("paused-1");
+        await first.sessions.pause("paused-1");
+        await first.sessions.createSession({
+          ...spec,
+          sessionKey: "created-1",
+          worldKey: "world-3",
+        });
+        await first.states.create({
+          sessionKey: "degraded-1",
+          phase: "degraded",
+          profileId: "alpha",
+          profileRevision: 1,
+          packageId: PACKAGE_ID,
+          worldKey: "world-4",
+          memoryPartition: {
+            kind: "world",
+            profileId: "alpha",
+            worldKey: "world-4",
+          },
+          world: {
+            worldKey: "world-4",
+            worldId: "world-4",
+            generation: "default",
+          },
+          createdAt: 2,
+          updatedAt: 2,
+          lastObservedAt: 2,
+          pausedIntervals: [],
+          offlineIntervals: [],
+          briefDelivered: true,
+        });
+      } finally {
+        await first.close();
+      }
+
+      restarted = await createControlPlaneApp({
+        config,
+        modules: [createGridworldAdapterModule()],
+      });
+      const report = await restarted.recoverSessions({ autoResume: false });
+      const byKey = new Map(report.map((entry) => [entry.sessionKey, entry]));
+      assert.deepEqual(
+        report.map((entry) => entry.sessionKey).sort(),
+        ["degraded-1", "paused-1", "s1"]
+      );
+
+      for (const key of ["s1", "paused-1", "degraded-1"]) {
+        assert.equal(byKey.get(key)?.phase, "stopped", key);
+        const state = await restarted.sessions.get(key);
+        assert.equal(state?.phase, "stopped", key);
+        assert.equal(restarted.driver.status(key), null, `${key} must not start driver`);
+        assert.ok(
+          (state?.offlineIntervals.length ?? 0) > 0,
+          `${key} must record an offline interval`
+        );
+      }
+      assert.equal((await restarted.sessions.get("created-1"))?.phase, "created");
+    } finally {
+      await restarted?.close().catch(() => undefined);
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

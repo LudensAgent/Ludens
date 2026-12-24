@@ -464,4 +464,71 @@ describe("startControlPlane", { timeout: 30_000 }, () => {
       await rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  it("reconciles stale running sessions to stopped when started with recover: false (--no-recover)", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-cli-norecover-"));
+    const { config } = await loadControlPlaneConfig({
+      dataDir,
+      port: 0,
+      readFile: async () => null,
+    });
+    const first = await createControlPlaneApp({
+      config,
+      modules: [createGridworldAdapterModule()],
+    });
+    try {
+      await first.states.create({
+        sessionKey: "stale-running",
+        phase: "running",
+        coreSessionId: "ses_prior",
+        profileId: "alpha",
+        profileRevision: 1,
+        packageId: "ludens.gridworld",
+        worldKey: "world-stale",
+        memoryPartition: {
+          kind: "world",
+          profileId: "alpha",
+          worldKey: "world-stale",
+        },
+        world: {
+          worldKey: "world-stale",
+          worldId: "world-stale",
+          generation: "default",
+        },
+        createdAt: 100,
+        updatedAt: 200,
+        lastObservedAt: 200,
+        pausedIntervals: [],
+        offlineIntervals: [],
+        briefDelivered: true,
+      });
+    } finally {
+      await first.close();
+    }
+    const lines: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    let running: Awaited<ReturnType<typeof startControlPlane>> | undefined;
+    try {
+      running = await startControlPlane({
+        dataDir,
+        catalogPath: CATALOG,
+        port: 0,
+        requireToken: false,
+        recover: false,
+      });
+      const state = await running.app.sessions.get("stale-running");
+      assert.equal(state?.phase, "stopped");
+      assert.equal(running.app.driver.status("stale-running"), null);
+      assert.ok(
+        lines.some((line) => line.includes("reconciled stale-running (stopped)"))
+      );
+    } finally {
+      console.log = originalLog;
+      await running?.close().catch(() => undefined);
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

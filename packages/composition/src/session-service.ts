@@ -281,8 +281,12 @@ export class SessionServiceError extends Error {
     | "run_active"
     | "restore_failed";
 
-  constructor(code: SessionServiceError["code"], message: string) {
-    super(message);
+  constructor(
+    code: SessionServiceError["code"],
+    message: string,
+    options?: ErrorOptions
+  ) {
+    super(message, options);
     this.name = "SessionServiceError";
     this.code = code;
   }
@@ -5703,7 +5707,8 @@ export function createSessionService(
         const failed = await recordFailure(recovering, error);
         throw new SessionServiceError(
           "restore_failed",
-          failed.lastError ?? "restore failed"
+          failed.lastError ?? "restore failed",
+          { cause: error }
         );
       }
       live.set(sessionKey, session);

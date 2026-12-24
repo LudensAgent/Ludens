@@ -141,6 +141,10 @@ const NON_RETRYABLE_ERROR_CODES: ReadonlySet<string> = new Set([
   "profile_revision_mismatch",
   "package_not_found",
   "package_not_enabled",
+  "digest_mismatch",
+  "allowlist_denied",
+  "identity_mismatch",
+  "integrity_mismatch",
   "connection_invalid",
   "invalid_configuration",
   "invalid_input",
@@ -178,8 +182,22 @@ function errorMessageOf(error: unknown): string {
 }
 
 export function isNonRetryableSupervisionError(error: unknown): boolean {
-  const code = errorCodeOf(error);
-  return code !== undefined && NON_RETRYABLE_ERROR_CODES.has(code);
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current !== undefined && current !== null; depth += 1) {
+    const code = errorCodeOf(current);
+    if (code !== undefined && NON_RETRYABLE_ERROR_CODES.has(code)) {
+      return true;
+    }
+    if (typeof current !== "object" || !("cause" in current)) {
+      break;
+    }
+    const next = (current as { readonly cause?: unknown }).cause;
+    if (next === current) {
+      break;
+    }
+    current = next;
+  }
+  return false;
 }
 
 function isUnrecoverableCoreSessionError(error: unknown): boolean {

@@ -573,18 +573,16 @@ export async function startControlPlane(
       listenUrl: () => boundUrl,
     });
     app = appInstance;
-    if (options.recover !== false) {
-      const report = await appInstance.recoverSessions();
-      for (const entry of report) {
-        if (entry.error === undefined) {
-          console.log(
-            `[ludens] recovered ${entry.sessionKey} (${entry.phase})`
-          );
-        } else {
-          console.error(
-            `[ludens] failed to recover ${entry.sessionKey}: ${entry.error}`
-          );
-        }
+    const autoResume = options.recover !== false;
+    const report = await appInstance.recoverSessions({ autoResume });
+    for (const entry of report) {
+      if (entry.error === undefined) {
+        const verb = autoResume ? "recovered" : "reconciled";
+        console.log(`[ludens] ${verb} ${entry.sessionKey} (${entry.phase})`);
+      } else {
+        console.error(
+          `[ludens] failed to recover ${entry.sessionKey}: ${entry.error}`
+        );
       }
     }
     server = createControlPlaneServer({
