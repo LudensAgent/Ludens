@@ -240,19 +240,59 @@ test("examples/games persona and profile templates validate with game-specific g
       assert.equal(retro?.thinkingGuidance, DEFAULT_RETROSPECTIVE_THINKING_GUIDANCE, `${game}: retrospective thinkingGuidance`);
       continue;
     }
-    assert.deepEqual(inspectSameModelCacheCompatibility(draft.models), [], game);
-    for (const [mode, profile, limits, focus] of [
-      ["fast", built.fast, "<=100 words, max 3 short sentences", /idle capacity.*slots.*caps.*wakeup/is],
-      ["deliberate", built.deliberate, "<=160 words, max 4 short sentences", /bottleneck.*prerequisites.*<=2 macro paths.*context__workspace/is],
-      ["retrospective", retro, "<=200 words, max 4 short sentences", /mutating game actions are paused.*retire stale constraints.*memory__record.*1–2/is],
+    assert.deepEqual(
+      inspectSameModelCacheCompatibility(draft.models).map(({ code }) => code),
+      ["reasoning_cache_split"],
+      `${game}: only retrospective effort should split the cache, with aligned history windows`
+    );
+    assert.deepEqual(
+      inspectSameModelCacheCompatibility({ ...draft.models, retrospectiveTemplate: undefined }),
+      [],
+      `${game}: fast and deliberate must remain cache-compatible`
+    );
+    for (const [mode, profile, effort, words, focus] of [
+      ["fast", built.fast, "high", 150, /blocker.*resource, slot, cap, and prior-failure prerequisites.*persist any new failure or constraint fact to context__workspace\/context__agenda.*schedule wakeup/s],
+      ["deliberate", built.deliberate, "high", 240, /monthly balance gap.*research\/fleet shortfall.*colony slots.*<=2 distinct macro paths.*context__workspace or context__agenda/s],
+      ["retrospective", retro, "max", 320, /Mutating actions are paused for macro review.*macro empire progress.*memories to retire.*workspace, agenda, or memory calls.*1-2 concise sentences/s],
     ] as const) {
       const label: string = `${game} ${mode}`;
-      assert.deepEqual(profile?.reasoning, { enabled: true, effort: "high" }, label);
+      const reasoning = { enabled: true, effort };
+      const key = `${mode}Template` as const;
+      assert.deepEqual(draft.models[key]?.reasoning, reasoning, `${label}: configured reasoning`);
+      assert.deepEqual(profile?.reasoning, reasoning, `${label}: resolved reasoning`);
+      assert.equal(profile?.context.maxHistoryMessages, 160, `${label}: history window`);
+      assert.equal(profile?.context.historyRetainMessages, 48, `${label}: retained history`);
       const guidance = profile?.thinkingGuidance;
-      assert.ok(guidance && guidance.length <= 450, label);
-      assert.ok(guidance.includes(limits), label);
-      assert.match(guidance, focus, label);
+      assert.equal(guidance, draft.models[key]?.thinkingGuidance, `${label}: configured guidance`);
+      assert.ok(guidance, `${label}: missing thinking guidance`);
+      assert.ok(
+        guidance.length <= MAX_THINKING_GUIDANCE_CHARS,
+        `${label}: length ${guidance.length} exceeds ${MAX_THINKING_GUIDANCE_CHARS}`
+      );
+      const limits = `<=${words} words, max 4 short sentences, plain prose`;
+      assert.ok(guidance.includes(limits), `${label}: missing ${limits}`);
+      assert.deepEqual(
+        guidance.match(/^Sentence \d+:/gm),
+        ["Sentence 1:", "Sentence 2:", "Sentence 3:", "Sentence 4:"],
+        `${label}: numbered sentences`
+      );
+      const stopAction = mode === "fast" ? "emit" : "call tools";
+      assert.equal(
+        guidance.split("\n").at(-1),
+        `STOP thinking after sentence 4 (<=${words} words) and ${stopAction} immediately.`,
+        `${label}: closing stop rule`
+      );
+      if (mode === "fast") {
+        assert.match(guidance, /never guess hidden rules or retry a rejected order with the same parameters/, `${label}: rejected orders`);
+        assert.doesNotMatch(guidance, /ABORT RULE/i, `${label}: premature abort`);
+      }
+      assert.match(guidance, focus, `${label}: Stellaris focus`);
       assert.doesNotMatch(guidance, /tool tier|wear|spatial geometry|pathing|survival|vitals|replaceActive/i, label);
+      assert.doesNotMatch(
+        guidance,
+        /(?:^|\n)\s*-\s*(?:State|Action|Next|Call|Cause|Options|Commit|Audit|Shift|Prune|Emit):/i,
+        `${label}: must not prescribe bullet-label scratchpad templates`
+      );
     }
   }
 });
