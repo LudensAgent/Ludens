@@ -856,7 +856,7 @@ test("stage switching enforces commitment gate, 3-suspended-stage cap, atomic pr
   await assert.rejects(
     store.select("ses_switch_test", stage3.workspaceId, {
       switchKind: "reprioritize",
-      switchReason: "x".repeat(241),
+      switchReason: "x".repeat(401),
     }),
     (error: unknown) =>
       error instanceof Error &&

@@ -8,7 +8,7 @@ import type {
 } from "@ludensagent/core/context-state/distillation-types.ts";
 
 export const CONTEXT_MANAGEMENT_PACKAGE_ID = "context-management";
-export const MAX_PLAN_TEXT_CHARS = 240;
+export const MAX_PLAN_TEXT_CHARS = 400;
 
 /** Published evidence coverage from the latest distillation commit. */
 export interface WorkingContextCoverage {

@@ -113,8 +113,8 @@ test("new declarations validate trimmed text, positive stage estimates, and proj
   const { store } = createTestStore();
   const original = await store.create({ sessionId: SESSION, horizon: "project", milestones: ["First"] });
   const invalid: [string, WorkingContextApproachInput][] = [
-    ["blank summary", { summary: " \t " }], ["long summary", { summary: "s".repeat(241) }],
-    ["blank revisit", { summary: "s", revisitWhen: " \n " }], ["long revisit", { summary: "s", revisitWhen: "r".repeat(241) }],
+    ["blank summary", { summary: " \t " }], ["long summary", { summary: "s".repeat(401) }],
+    ["blank revisit", { summary: "s", revisitWhen: " \n " }], ["long revisit", { summary: "s", revisitWhen: "r".repeat(401) }],
     ["zero stages", { summary: "s", expectedStages: 0 }], ["fractional stages", { summary: "s", expectedStages: 1.5 }],
     ["negative stages", { summary: "s", expectedStages: -2 }],
     ["empty target", { summary: "s", targetMilestoneId: "" }], ["unknown target", { summary: "s", targetMilestoneId: "ms_2" }],
@@ -124,8 +124,8 @@ test("new declarations validate trimmed text, positive stage estimates, and proj
     await expectWorkspaceError(store.update(updateOf(1, label, { setApproach: approach })), "invalid_request", `update ${label}`);
   }
   assert.deepEqual(await store.getActive(SESSION), original);
-  const summary = "s".repeat(240);
-  const revisitWhen = "r".repeat(240);
+  const summary = "s".repeat(400);
+  const revisitWhen = "r".repeat(400);
   const updated = await store.update(updateOf(1, "at-limit", {
     setApproach: { summary: ` ${summary} `, revisitWhen: `\t${revisitWhen} `, expectedStages: 1 },
   }));

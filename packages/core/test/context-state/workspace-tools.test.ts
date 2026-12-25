@@ -65,8 +65,8 @@ test("workspace tool declares, reaffirms, clears and replaces a project approach
   const schema = {
     type: "object", required: ["summary"], additionalProperties: false,
     properties: {
-      summary: { type: "string", minLength: 1, maxLength: 240 }, targetMilestoneId: { type: "string" },
-      expectedStages: { type: "integer", minimum: 1 }, revisitWhen: { type: "string", minLength: 1, maxLength: 240 },
+      summary: { type: "string", minLength: 1, maxLength: 400 }, targetMilestoneId: { type: "string" },
+      expectedStages: { type: "integer", minimum: 1 }, revisitWhen: { type: "string", minLength: 1, maxLength: 400 },
     },
   };
   assert.partialDeepStrictEqual(tool.parameters.properties, {
@@ -778,10 +778,10 @@ test("workspace tools declare session side effects and no permissions", () => {
     /close the workspace and create a new one/
   );
   assert.match(properties.checklistOps?.description ?? "", /No update op/i);
-  assert.equal(properties.currentMethod?.maxLength, 240);
-  assert.match(properties.currentMethod?.description ?? "", /240/);
-  assert.equal(properties.revisionReason?.maxLength, 240);
-  assert.equal(properties.switchReason?.maxLength, 240);
+  assert.equal(properties.currentMethod?.maxLength, 400);
+  assert.match(properties.currentMethod?.description ?? "", /400/);
+  assert.equal(properties.revisionReason?.maxLength, 400);
+  assert.equal(properties.switchReason?.maxLength, 400);
   assert.equal(tool.sideEffect, "session");
   assert.deepEqual(tool.permissions, []);
   assert.equal(tool.availability, "available");

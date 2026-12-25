@@ -424,7 +424,7 @@ test("project and stage writes require both appliesWhen and revisitWhen for ever
 
 test("validates constraint conditions on writes and rejects malformed persisted conditions", async () => {
   const { store, persistence } = createTestStore();
-  const limit = "a".repeat(240);
+  const limit = "a".repeat(400);
   const created = await store.create({
     sessionId: SESSION, constraints: [{ text: "Limit transfer", appliesWhen: ` ${limit} `, revisitWhen: limit }],
   });
@@ -438,7 +438,7 @@ test("validates constraint conditions on writes and rejects malformed persisted 
     for (const [reason, value, code] of [
       ["non-string", false, "invalid_request"], ["null", null, "invalid_request"],
       ["empty", "", "invalid_request"], ["whitespace", " \n ", "invalid_request"],
-      ["too long", "a".repeat(241), "budget_exceeded"],
+      ["too long", "a".repeat(401), "budget_exceeded"],
     ] as const) {
       const label = `${field}: ${reason}`;
       const constraint = { text: "Defer transfer", [field]: value };
