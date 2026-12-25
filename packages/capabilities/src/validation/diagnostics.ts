@@ -41,7 +41,7 @@ export interface SkillValidationDiagnostic {
   readonly relatedRefs?: readonly SkillRef[];
 }
 
-const MAX_DIAGNOSTIC_MESSAGE = 400;
+const MAX_DIAGNOSTIC_MESSAGE = 1024;
 
 function bounded(message: string): string {
   return message.length <= MAX_DIAGNOSTIC_MESSAGE

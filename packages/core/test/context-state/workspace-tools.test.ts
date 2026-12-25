@@ -669,6 +669,28 @@ test("the tool schema accepts a representative update", () => {
   assert.deepEqual(issues, []);
 });
 
+test("dropping an unfinished item explains where revisionReason belongs", async () => {
+  const { tool, store } = toolOf();
+  const workspace = await store.create({ sessionId: SESSION, checklist: ["First", "Second"] });
+  const drop = { op: "drop", id: "chk_2" };
+  for (const [label, operation, checklistOps, message] of [
+    ["missing reason", "update", [drop],
+      "dropping an unfinished checklist item requires revisionReason as a top-level field on context__workspace, not inside checklistOps[0]."],
+    ["misplaced reason", "update", [{ ...drop, revisionReason: "No longer needed" }],
+      "Found revisionReason inside checklistOps[0]. Pass revisionReason as a top-level field on context__workspace."],
+    ["misplaced reason on close", "close", [{ op: "mark_done", id: "chk_1" }, { ...drop, revisionReason: "" }],
+      "Found revisionReason inside checklistOps[1]. Pass revisionReason as a top-level field on context__workspace."],
+  ] as const) {
+    const input = { operation, workspaceId: workspace.workspaceId, expectedRevision: 1, checklistOps };
+    assert.deepEqual(validateToolArguments(tool.parameters, input), [], label);
+    const result = await tool.handler(input, contextOf(label));
+    assert.equal(result.status, "failed", label);
+    assert.equal(result.metadata?.errorCode, "invalid_request", label);
+    assert.equal(parsed(result).message, message, label);
+    assert.deepEqual(await store.get(SESSION, workspace.workspaceId), workspace, label);
+  }
+});
+
 test("update and close commit explicit stage changes together", async () => {
   const summary = "Measurements recorded";
   const evidence = "Reading was 12";

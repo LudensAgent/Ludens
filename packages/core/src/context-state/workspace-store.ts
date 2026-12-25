@@ -203,6 +203,14 @@ function invalidRequest(message: string): WorkingContextError {
   return new WorkingContextError("invalid_request", message);
 }
 
+export function assertChecklistDropReasonPlacement(op: object, index: number): void {
+  if (Object.hasOwn(op, "revisionReason")) {
+    throw invalidRequest(
+      `Found revisionReason inside checklistOps[${index}]. Pass revisionReason as a top-level field on ${CONTEXT_STATE_TOOL_NAMES.workspace}.`
+    );
+  }
+}
+
 function workspaceError(
   code: WorkingContextError["code"],
   message: string,
@@ -2986,7 +2994,7 @@ export function createWorkingContextStore(
           throw invalidRequest("checklistOps must be a non-empty array");
         }
         const items = workspace.checklist ?? [];
-        for (const op of input.checklistOps) {
+        for (const [index, op] of input.checklistOps.entries()) {
           if (!isRecord(op) || typeof op.op !== "string") {
             throw invalidRequest("invalid checklist operation");
           }
@@ -3082,6 +3090,7 @@ export function createWorkingContextStore(
               break;
             }
             case "drop": {
+              assertChecklistDropReasonPlacement(op, index);
               const target = items.find((item) => item.id === op.id);
               if (target === undefined) {
                 throw invalidRequest(`checklist item ${String(op.id)} does not exist`);
@@ -3089,7 +3098,7 @@ export function createWorkingContextStore(
               if (target.status !== "done" && target.status !== "dropped") {
                 if (!hasReason) {
                   throw invalidRequest(
-                    "dropping an unfinished checklist item requires revisionReason"
+                    `dropping an unfinished checklist item requires revisionReason as a top-level field on ${CONTEXT_STATE_TOOL_NAMES.workspace}, not inside checklistOps[${index}].`
                   );
                 }
                 workspace.unfinishedRevisions =

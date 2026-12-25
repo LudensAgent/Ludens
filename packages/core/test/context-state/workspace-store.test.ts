@@ -199,6 +199,7 @@ test("protects an active-only stage against invalid focus changes and unreasoned
     checklistOps: [{ op: "activate", id: "chk_1" }],
   }));
   const edit = updateOf(focused.revision, "revise");
+  const misplacedDrop = { op: "drop" as const, id: "chk_1", revisionReason: "No longer needed" };
   const cases = [
     ["unknown item", () => store.update({
       ...edit,
@@ -209,7 +210,14 @@ test("protects an active-only stage against invalid focus changes and unreasoned
     }), /activate note must be a non-empty string/],
     ["drop focus", () => store.update({
       ...edit, checklistOps: [{ op: "drop", id: "chk_1" }],
-    }), /requires revisionReason/],
+    }), /requires revisionReason as a top-level field on context__workspace, not inside checklistOps\[0\]/],
+    ["drop focus with nested reason", () => store.update({
+      ...edit, checklistOps: [misplacedDrop],
+    }), /Found revisionReason inside checklistOps\[0\].*top-level field on context__workspace/],
+    ["drop with both top-level and nested reasons", () => store.update({
+      ...edit, revisionReason: "Survey scope changed",
+      checklistOps: [{ op: "mark_blocked", id: "chk_1" }, misplacedDrop],
+    }), /Found revisionReason inside checklistOps\[1\].*top-level field on context__workspace/],
     ["change goal", () => store.update({ ...edit, goal: "Review" }), /requires revisionReason/],
     ["suspend via update", () => store.update({ ...edit, lifecycle: "suspended" }),
       /requires switchReason or revisionReason/],

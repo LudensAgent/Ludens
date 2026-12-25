@@ -65,13 +65,14 @@ function scope(overrides: Partial<DataFlowScope> = {}): DataFlowScope {
 }
 
 test("diagnostics bound long messages", () => {
-  const diagnosed = new SkillValidationFailure(
-    "invalid_ir",
-    "ir.root",
-    "x".repeat(500),
-  );
-  assert.equal(diagnosed.diagnostic().message.length, 400);
-  assert.equal(diagnosed.diagnostic().severity, "error");
+  for (const [length, expected] of [
+    [1024, "x".repeat(1024)],
+    [1025, `${"x".repeat(1021)}...`],
+  ] as const) {
+    const failure = new SkillValidationFailure("invalid_ir", "ir.root", "x".repeat(length));
+    assert.equal(failure.diagnostic().message, expected, `${length} characters`);
+    assert.equal(failure.diagnostic().severity, "error");
+  }
 });
 
 test("contract definitions validate exact refs and schemas", () => {

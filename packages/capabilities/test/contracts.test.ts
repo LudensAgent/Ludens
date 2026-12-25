@@ -11,6 +11,54 @@ import {
   type SkillKind,
   type SkillRef,
 } from "@ludensagent/capabilities/contracts";
+import { validateDataValue } from "@ludensagent/capabilities/validation/contracts";
+import { SkillValidationFailure } from "@ludensagent/capabilities/validation/diagnostics";
+import { describeSignature } from "@ludensagent/capabilities/validation/schema-description";
+
+test("enum mismatches list values up to the diagnostic limit while signatures and missing-field hints stay compact", () => {
+  const modeSchema = (values: readonly string[]) => ({
+    type: "object",
+    fields: { mode: { type: "string", enum: values } },
+  } as const);
+  const modes = modeSchema(Array.from({ length: 24 }, (_, i) => `v${i + 1}`));
+  const sections = modeSchema([
+    ...Array.from({ length: 32 }, (_, i) => `section_${String(i + 1).padStart(2, "0")}_alpha`),
+    "section_33_omega",
+  ]);
+  assert.equal(describeSignature(modes), 'mode: string {"v1"|"v2"|"v3"|"v4"|"v5"|"v6"|"v7"|"v8"|...}');
+
+  for (const [label, schema, input, message] of [
+    ["invalid mode", modes, { mode: "unknown" },
+      'must be one of: "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", ' +
+      '"v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24"'],
+    ["33 identifiers exceed 400 characters", sections, { mode: "unknown" },
+      'must be one of: "section_01_alpha", "section_02_alpha", "section_03_alpha", "section_04_alpha", ' +
+      '"section_05_alpha", "section_06_alpha", "section_07_alpha", "section_08_alpha", ' +
+      '"section_09_alpha", "section_10_alpha", "section_11_alpha", "section_12_alpha", ' +
+      '"section_13_alpha", "section_14_alpha", "section_15_alpha", "section_16_alpha", ' +
+      '"section_17_alpha", "section_18_alpha", "section_19_alpha", "section_20_alpha", ' +
+      '"section_21_alpha", "section_22_alpha", "section_23_alpha", "section_24_alpha", ' +
+      '"section_25_alpha", "section_26_alpha", "section_27_alpha", "section_28_alpha", ' +
+      '"section_29_alpha", "section_30_alpha", "section_31_alpha", "section_32_alpha", "section_33_omega"'],
+    ["oversized enum message", modeSchema(["x".repeat(1100)]), { mode: "unknown" },
+      `must be one of: "${"x".repeat(1004)}...`],
+    ["missing mode", modes, {},
+      'is required (expected {"v1"|"v2"|"v3"|"v4"|"v5"|...}); object expects {mode: {"v1"|"v2"|"v3"|"v4"|"v5"|...}}'],
+  ] as const) {
+    assert.throws(
+      () => validateDataValue(schema, input, "input"),
+      (error: unknown) => {
+        assert.ok(error instanceof SkillValidationFailure, label);
+        assert.equal(error.message, message, label);
+        assert.deepEqual(error.diagnostic(), {
+          code: "contract_mismatch", severity: "error", path: "input.mode", message,
+        }, label);
+        return true;
+      },
+      label,
+    );
+  }
+});
 
 interface BehaviorCase {
   readonly id: string;

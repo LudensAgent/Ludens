@@ -638,7 +638,7 @@ function validateScalarConstraints(
     throw failure(
       "contract_mismatch",
       path,
-      `must be one of: ${formatEnumValues(schema.enum, 16)}`,
+      `must be one of: ${formatEnumValues(schema.enum, MAX_ENUM_VALUES)}`,
     );
   }
   if (schema.type !== "number") {

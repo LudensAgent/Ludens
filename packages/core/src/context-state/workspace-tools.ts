@@ -29,7 +29,12 @@ import {
   type WorkingContextStore,
   type WorkingContextSwitchKind,
 } from "@ludensagent/core/context-state/workspace-types.ts";
-import { parseApproachInput, PROJECT_APPROACH_ONLY, validateWorkingContextClose } from "@ludensagent/core/context-state/workspace-store.ts";
+import {
+  assertChecklistDropReasonPlacement,
+  parseApproachInput,
+  PROJECT_APPROACH_ONLY,
+  validateWorkingContextClose,
+} from "@ludensagent/core/context-state/workspace-store.ts";
 import { WorkingContextError } from "@ludensagent/core/context-state/workspace-errors.ts";
 import { CONTEXT_STATE_TOOL_NAMES } from "@ludensagent/core/context-state/types.ts";
 import type { ToolPackageInput } from "@ludensagent/core/tool-packages/types.ts";
@@ -294,6 +299,7 @@ function optionalChecklistOps(
     if (op === "activate" || op === "mark_blocked" || op === "reopen" || op === "drop") {
       const id = requiredString(rec, "id");
       const note = optionalString(rec, "note");
+      if (op === "drop") assertChecklistDropReasonPlacement(rec, index);
       // Only the store can compare an echoed description with the current item.
       const text = op === "activate" ? optionalString(rec, "text") : undefined;
       return { op, id, ...(note === undefined ? {} : { note }), ...(text === undefined ? {} : { text }) };
