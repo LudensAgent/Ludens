@@ -49,6 +49,14 @@ import {
   type SkillFocusRefObservation,
 } from "@ludensagent/core/skill-execution/types.ts";
 
+// Leave room for the status, report header and cursor below the live
+// session's 16,384-character artifact projection threshold.
+const INLINE_REPORT_BYTES = 12_000;
+
+function nextPageHint(executionId: string, cursor: string): string {
+  return `Continue with ${SKILL_RESULT_TOOL_NAME}({ executionId: ${JSON.stringify(executionId)}, cursor: ${JSON.stringify(cursor)}, includeContinuation: true }).`;
+}
+
 function bounded(content: string): string {
   return content.length <= 2_000 ? content : `${content.slice(0, 1_997)}...`;
 }
@@ -375,7 +383,7 @@ type PrepareExecution = (
   request: ExecutionStartRequest,
   recordReplacement: (execution: ReplacedExecution) => void,
   signal?: AbortSignal,
-) => Promise<{ request: ExecutionStartRequest; idempotencyKey: string }>;
+) => Promise<{ request: ExecutionStartRequest; idempotencyKey: string; readOnly: boolean }>;
 
 async function waitForStop<T>(
   read: (signal: AbortSignal) => T | undefined | Promise<T | undefined>,
@@ -533,7 +541,7 @@ export function createSkillExecutionTools(
     replaceActive: boolean | undefined,
     recordReplacement: (execution: ReplacedExecution) => void,
     signal?: AbortSignal,
-  ): Promise<string> => {
+  ) => {
     const env = await options.environmentFor({
       sessionId: request.sessionId,
       turnId: request.turnId,
@@ -624,7 +632,7 @@ export function createSkillExecutionTools(
           );
         }
       }
-      return idempotencyKey;
+      return { idempotencyKey, readOnly: !mutating };
     }
     // A duplicate request reuses the admitted execution; only a new request
     // runs the read-only Adapter check before material and P6 admission.
@@ -740,7 +748,7 @@ export function createSkillExecutionTools(
         "execution material already exists for a different invocation",
       );
     }
-    return idempotencyKey;
+    return { idempotencyKey, readOnly: !mutating };
   };
 
   const resolveSkillHandle =
@@ -778,7 +786,7 @@ export function createSkillExecutionTools(
         inputs: args.inputs,
       },
     };
-    const idempotencyKey = await prepareMaterial(
+    const prepared = await prepareMaterial(
       canonicalRequest,
       args.skill,
       async (env) => {
@@ -804,7 +812,7 @@ export function createSkillExecutionTools(
       recordReplacement,
       signal,
     );
-    return { request: canonicalRequest, idempotencyKey };
+    return { request: canonicalRequest, ...prepared };
   };
 
   const prepareSequence: PrepareExecution = async (request, recordReplacement, signal) => {
@@ -843,7 +851,7 @@ export function createSkillExecutionTools(
           : { condition: step.condition }),
       })),
     };
-    const idempotencyKey = await prepareMaterial(
+    const prepared = await prepareMaterial(
       canonicalRequest,
       first.skill,
       async (env) => {
@@ -874,13 +882,14 @@ export function createSkillExecutionTools(
       recordReplacement,
       signal,
     );
-    return { request: canonicalRequest, idempotencyKey };
+    return { request: canonicalRequest, ...prepared };
   };
 
   const executionHandler = (toolName: string, prepare: PrepareExecution): ToolHandler =>
     async (args, context) => {
       const replacements: ReplacedExecution[] = [];
       let startAccepted = false;
+      let readOnly = false;
       const handler = createLongRunningToolHandler({
         runtime: {
           async start(request, access, signal) {
@@ -889,6 +898,7 @@ export function createSkillExecutionTools(
               (prior) => replacements.push(prior),
               signal,
             );
+            readOnly = prepared.readOnly;
             const started = await options.execution.start(
               { ...prepared.request, idempotencyKey: prepared.idempotencyKey },
               access,
@@ -917,6 +927,32 @@ export function createSkillExecutionTools(
         actor,
       });
       const result = await handler(args, context);
+      // The journal summary is for status and notifications. A completed read can
+      // carry its actual scoped result without expanding those persistent records.
+      if (readOnly && result.status === "completed" && result.externalExecutionId) {
+        const executionId = result.externalExecutionId;
+        const page = await options.runtime.readResult({
+          executionId, sessionId: context.sessionId, binding: options.adapter.binding,
+          maxBytes: INLINE_REPORT_BYTES,
+        }).catch(() => undefined);
+        if (page?.status !== "completed") {
+          return { ...result, content: `${result.content} Full query details unavailable on this read.` };
+        }
+        if (page.cursor !== undefined) {
+          return {
+            ...result,
+            content: `${result.content}\nReport page (partial, ${page.byteLength}/${page.totalBytes} bytes):\n${page.content}\n${nextPageHint(executionId, page.cursor)}`,
+          };
+        }
+        const report: unknown = JSON.parse(page.content);
+        if (isRecord(report) && report.output !== undefined) {
+          const output = JSON.stringify(report.output);
+          if (!result.content.includes(`output=${output}`)) {
+            const content = result.content.replace(/ \| output=\{[^\n]*?\} \(\+\d+ fields? omitted\)/, "");
+            return { ...result, content: `${content}\nFull query output=${output}` };
+          }
+        }
+      }
       const prior = replacements.at(-1);
       if (prior === undefined) return result;
       const action = startAccepted ? "Replaced" : "Stopped";
@@ -1191,16 +1227,14 @@ export function createSkillExecutionTools(
   const resultTool: RegisteredTool = {
     name: SKILL_RESULT_TOOL_NAME,
     description:
-      "Read a bounded page of the stored execution report for one Skill execution, with provenance and truncation information.",
+      "Read raw execution report pages. includeContinuation adds the next call (12,000-byte page cap).",
     parameters: {
       type: "object",
       properties: {
         executionId: { type: "string" },
-        cursor: {
-          type: "string",
-          description: "Page cursor from a prior read.",
-        },
+        cursor: { type: "string" },
         maxBytes: { type: "integer" },
+        includeContinuation: { type: "boolean" },
       },
       required: ["executionId"],
       additionalProperties: false,
@@ -1217,8 +1251,10 @@ export function createSkillExecutionTools(
         const executionId = readExecutionId(args);
         const cursor =
           args.cursor === undefined ? undefined : String(args.cursor);
-        const maxBytes =
-          typeof args.maxBytes === "number" ? args.maxBytes : undefined;
+        const requestedBytes = typeof args.maxBytes === "number" ? args.maxBytes : undefined;
+        const maxBytes = args.includeContinuation === true
+          ? Math.min(requestedBytes ?? INLINE_REPORT_BYTES, INLINE_REPORT_BYTES)
+          : requestedBytes;
         const turnId =
           typeof context.turnId === "string" && context.turnId.length > 0
             ? context.turnId
@@ -1278,7 +1314,9 @@ export function createSkillExecutionTools(
         }
         return {
           status: "completed",
-          content: page.content,
+          content: args.includeContinuation === true && page.cursor !== undefined
+            ? `${page.content}\n${nextPageHint(executionId, page.cursor)}`
+            : page.content,
           externalExecutionId: executionId,
           metadata: {
             executionStatus: page.status,

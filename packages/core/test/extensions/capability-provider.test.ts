@@ -970,6 +970,20 @@ test("P7 listing retries a failed contract resolution and bounds a long signatur
     "move(direction: string, distance: number, position: {x: number, y: number, z: number}, waypoints?: array<{x: number, y: number, z: number}>[max 16])",
   );
 
+  const catalog: ContractDefinition = {
+    ref: MOVE_INPUT_CONTRACT.ref,
+    output: { type: "null" },
+    input: { type: "object", fields: {
+      section: { type: "string", enum: [
+        ...Array.from({ length: 32 }, (_, i) => `section_${i}_alpha`), "last_choice",
+      ] },
+      offset: { type: "number" },
+    } },
+  };
+  const listed = contractServiceFor(discovery, { contractResolver: resolverFor([catalog]) });
+  const choices = await listed.service.listCapabilities({}, listed.call);
+  assert.match(descriptorNamed(choices.items, "move").signature ?? "", /"last_choice"\}, offset: number\)$/);
+
   const longFields: Record<string, SkillDataSchema> = Object.fromEntries(
     Array.from({ length: 40 }, (_, index) => [
       `field_${String(index).padStart(2, "0")}_with_a_long_name`,
@@ -987,7 +1001,7 @@ test("P7 listing retries a failed contract resolution and bounds a long signatur
   const page = await truncated.service.listCapabilities({}, truncated.call);
   const move = descriptorNamed(page.items, "move");
   assert.ok(move.signature !== undefined);
-  assert.ok(move.signature.length <= 480);
+  assert.ok(move.signature.length <= 800);
   assert.match(move.signature, /\(truncated; read inputContract\)$/);
   assert.doesNotMatch(
     move.signature.replace(/ \.\.\.\(truncated; read inputContract\)$/, ""),

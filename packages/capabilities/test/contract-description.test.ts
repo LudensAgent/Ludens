@@ -348,7 +348,7 @@ test("describeSignature renders a compact one-line contract summary", () => {
         fields: {
           mode: {
             type: "string",
-            enum: Array.from({ length: 10 }, (_, index) => `v${index}`),
+            enum: Array.from({ length: 65 }, (_, index) => `v${index}`),
           },
         },
       },

@@ -6282,6 +6282,38 @@ describe("createSessionRuntime", () => {
     });
   });
 
+  it("renders observed counts without inventing capacity or completion ratios", async () => {
+    await withRuntime(async (input) => {
+      const host: GameAdapterHost = Object.create(input.host);
+      host.readProgression = () => ({
+        status: "available", presentation: "counts", reached: 3, total: 3, observedAt: 1_000,
+        tracks: [
+          { id: "sites", label: "Sites", reached: 3, total: 3 },
+          { id: "visits", label: "Visits", reached: 0, total: 0 },
+        ],
+      });
+      const requests: ModelRequest[] = [];
+      const handle = await createSessionRuntime({
+        ...adapterPollingSession(input), host,
+        model: {
+          id: "observed-counts",
+          async generate(request) {
+            requests.push(request);
+            return { finishReason: "stop", content: "done", metadata: { providerId: "fake", model: request.model } };
+          },
+        },
+      });
+      try {
+        await handle.runtime.run({ trigger: { type: "user_input", content: "read counts" } });
+        const prompt = requests[0]!.messages.map(m => m.content).join("\n");
+        assert.match(prompt, /Sites 3; Visits 0/);
+        assert.doesNotMatch(prompt, /Sites 3\/3|3\/3 reached|Visits 0\/0/);
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
   it("limits adapter snapshot reuse to non-empty pure batches", async (t) => {
     const workspace = { id: "work", name: "context__workspace", arguments: { operation: "list" } };
     const execute = { id: "act", name: "skill__execute", arguments: { skill: "grid.move_step", inputs: { target: "east" } } };
@@ -7599,7 +7631,7 @@ describe("createSessionRuntime", () => {
           'allowedModes?:arr<=4[str{"a"|"b"|"c"|"d"}], materials?:arr<=16[{name:str,count:int}]',
       },
       {
-        label: "renders up to twelve enum values inline and shows |+N overflow beyond twelve",
+        label: "renders complete short catalogs and marks oversized lists",
         schema: {
           type: "object",
           fields: {
@@ -7619,7 +7651,15 @@ describe("createSessionRuntime", () => {
           },
         },
         expected:
-          'bearing:str{"N"|"NE"|"E"|"SE"|"S"|"SW"|"W"|"NW"}, tier:int{1|2|3|4|5|6|7|8|9|10|11|12}, mode:str{"a"|"b"|"c"|"d"|"e"|"f"|"g"|"h"|"i"|"j"|"k"|"l"|+2}',
+          'bearing:str{"N"|"NE"|"E"|"SE"|"S"|"SW"|"W"|"NW"}, tier:int{1|2|3|4|5|6|7|8|9|10|11|12}, mode:str{"a"|"b"|"c"|"d"|"e"|"f"|"g"|"h"|"i"|"j"|"k"|"l"|"m"|"n"}',
+      },
+      {
+        label: "oversized top-level enums fall back to a bounded list with a count",
+        schema: {
+          type: "object",
+          fields: { kind: { type: "number", enum: Array.from({ length: 65 }, (_, i) => i) } },
+        },
+        expected: "kind:num{0|1|2|3|4|5|6|7|8|9|10|11|+53}",
       },
       {
         label: "caps nesting at three levels and degrades deeper objects and arrays cleanly",

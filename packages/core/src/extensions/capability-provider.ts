@@ -46,6 +46,7 @@ import type {
 import {
   decodeResourceIdentity,
   invalidExtensionInput,
+  MAX_DESCRIPTOR_SIGNATURE_CHARS,
   parseResourceProviderIdentity,
 } from "@ludensagent/core/extensions/validation.ts";
 import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
@@ -62,7 +63,6 @@ const MAX_ENTRY_CONTENT_CHARS = 100_000;
 const MAX_TOOL_NAME_CHARS = 200;
 const MAX_ISSUE_MESSAGE_CHARS = 300;
 const MAX_AVAILABILITY_REASON_CHARS = 300;
-const MAX_SIGNATURE_CHARS = 480;
 const MAX_PAGE_ISSUES = 16;
 
 const NO_BINDING_PROOF =
@@ -571,7 +571,7 @@ const SIGNATURE_TRUNCATION = " ...(truncated; read inputContract)";
 function signatureText(skillId: string, params: string): string {
   return truncateSignature(
     `${skillId}(${params})`,
-    MAX_SIGNATURE_CHARS,
+    MAX_DESCRIPTOR_SIGNATURE_CHARS,
     SIGNATURE_TRUNCATION,
   );
 }

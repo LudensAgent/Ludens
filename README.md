@@ -103,6 +103,13 @@ Gameplay loops, walkthroughs and rescue strategies are never hardcoded into the 
 Execution results separate request acceptance, execution completion, observed state change and goal completion,
 and adapter runtimes are linked statically through an operator-controlled catalog rather than loaded from manifests.
 
+Completed read-only skills surface their scoped output in the first reply.
+Large reports show a bounded page with a continuation call. For raw JSON
+pages use `skill__result` with the execution ID and optional cursor.
+Setting `includeContinuation` to true adds a model-visible next-page call
+to partial pages and limits each page to 12,000 bytes. Progress tracks
+marked `presentation: "counts"` show observed quantities without a denominator.
+
 ### Architecture
 
 ![Ludens L0-L5 architecture: Web Console and Control Plane (L5), Application Composition Kernel (L4), Mind Runtime (L3), Domain Foundation packages (L2), Game Adapters (L1), and External Game Worlds (L0)](assets/images/architecture.svg)

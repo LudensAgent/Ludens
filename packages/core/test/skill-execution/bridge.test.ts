@@ -203,6 +203,7 @@ function fixture(
     readonly executionOverrides?: Partial<Pick<ExecutionRuntime, "cancel" | "getStatus" | "start">>;
     readonly cancelSettleWaitMs?: number;
     readonly continuationStatus?: SkillExecutionRuntime["getStatus"];
+    readonly readResult?: SkillExecutionRuntime["readResult"];
     readonly noClock?: boolean;
     readonly clock?: () => number;
     readonly terminalWaitMs?: number;
@@ -378,9 +379,10 @@ function fixture(
       ? {}
       : { cancelSettleWaitMs: options.cancelSettleWaitMs }),
     includeFocusRefArgument: options.includeFocusRefArgument,
-    runtime: options.continuationStatus === undefined
-      ? { readResult: l4.readResult }
-      : { readResult: l4.readResult, getStatus: options.continuationStatus },
+    runtime: {
+      readResult: options.readResult ?? l4.readResult,
+      ...(options.continuationStatus === undefined ? {} : { getStatus: options.continuationStatus }),
+    },
     materialStore: store,
     adapter,
     ...(options.getActiveContinuation === undefined
@@ -2919,6 +2921,82 @@ test("skill__execute rejects concurrent launches when getActiveExecution reports
     assert.notEqual(allowed.metadata?.errorCode, "resource_busy");
   } finally {
     await value.execution.shutdown();
+  }
+});
+
+test("read-only query keeps completion evidence when report retrieval fails", async () => {
+  const value = fixture({
+    bindingReadOnly: true,
+    terminalWaitMs: 2_000,
+    invoke: async (request) => ({ ...completedResult(request), summary: "observed two sites" }),
+    readResult: async () => { throw new Error("report store unavailable"); },
+  });
+  try {
+    const result = await tool(value.tools, SKILL_EXECUTE_TOOL_NAME).handler(
+      { skill: REF, inputs: { target: "tree" } }, context(),
+    );
+    assert.equal(result.status, "completed");
+    assert.equal(result.externalExecutionId, "exec-1");
+    assert.match(result.content, /observed two sites.*Full query details unavailable/);
+    assert.doesNotMatch(result.content, /Full query output=|Continue with/);
+    assert.equal(value.invocations.length, 1);
+  } finally {
+    await value.execution.shutdown();
+  }
+});
+
+test("read-only query returns the stored facts or an explicit report continuation on the first call", async () => {
+  for (const [label, size] of [["fits", 3_000], ["oversized", 70_000]] as const) {
+    const value = fixture({
+      bindingReadOnly: true,
+      terminalWaitMs: 2_000,
+      getActiveExecution: () => ({ executionId: "other-write" }),
+      invoke: async (request) => ({
+        ...completedResult(request),
+        summary: "two visible sites",
+        output: { section: "sites", items: [{ id: 1, notes: "x".repeat(size) }, { id: 2, name: "温州" }] },
+      }),
+    });
+    try {
+      const result = await tool(value.tools, SKILL_EXECUTE_TOOL_NAME).handler(
+        { skill: REF, inputs: { target: "tree" } }, context(),
+      );
+      assert.equal(result.status, "completed", label);
+      assert.match(result.content, /two visible sites/, label);
+      assert.match(result.content, /"items":\[\{"id":1/, label);
+      if (label === "fits") {
+        assert.match(result.content, /"id":2,"name":"温州"/);
+        assert.doesNotMatch(result.content, /field omitted/);
+      } else {
+        assert.ok(result.content.length < 16_384, "keep query text and cursor inline in live projection");
+        const cursor = /cursor: "([^"]+)"/.exec(result.content)?.[1];
+        assert.ok(cursor, "the model must see the continuation, not just tool metadata");
+        const resultTool = tool(value.tools, SKILL_RESULT_TOOL_NAME);
+        const more = await resultTool.handler(
+          { executionId: result.externalExecutionId, cursor, includeContinuation: true }, context(),
+        );
+        const continuation = /cursor: "([^"]+)"/.exec(more.content)?.[1];
+        assert.ok(continuation, "each subsequent page must expose its next cursor");
+        assert.notEqual(continuation, cursor);
+        assert.ok(more.content.length < 16_384, "continuation must also stay inline");
+        let remaining: string | undefined = continuation;
+        let text = more.content;
+        for (let i = 0; i < 10 && remaining; i++) {
+          const next = await resultTool.handler(
+            { executionId: result.externalExecutionId, cursor: remaining, maxBytes: 64_000, includeContinuation: true }, context(),
+          );
+          assert.equal(next.status, "completed");
+          assert.ok(next.content.length < 16_384, "explicit page requests with hints must stay inline");
+          remaining = /cursor: "([^"]+)"/.exec(next.content)?.[1];
+          text += next.content;
+        }
+        assert.equal(remaining, undefined, "report must reach the final page");
+        assert.match(text, /温州/);
+      }
+      assert.equal(value.invocations.length, 1, label);
+    } finally {
+      await value.execution.shutdown();
+    }
   }
 });
 

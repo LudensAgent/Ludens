@@ -197,8 +197,15 @@ function signatureType(schema: SkillDataSchema, depth = 0): string {
   const base = schema.type === "number" && schema.integer === true
     ? "int"
     : schema.type;
+  // A bounded top-level catalog is often the only place a caller sees valid selectors.
+  const catalog = depth === 0 && schema.enum && schema.enum.length <= 64
+    ? schema.enum.map((value) => JSON.stringify(value)).join("|")
+    : undefined;
   const values =
-    schema.enum === undefined
+    // Match the compact catalog's 640-character tag including both braces.
+    catalog !== undefined && catalog.length + 2 <= 640
+      ? `{${catalog}}`
+      : schema.enum === undefined
       ? ""
       : `{${schema.enum
           .slice(0, MAX_SIGNATURE_ENUM_VALUES)

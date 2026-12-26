@@ -267,6 +267,8 @@ export interface AdapterProgressionTrack {
  * return `{ status: "unsupported", ... }`; adapters must never fabricate tracks.
  */
 export interface AdapterProgressionSummary {
+  /** Display observed quantities without interpreting their totals as capacity or goals. */
+  readonly presentation?: "counts";
   readonly status: "available" | "partial" | "unsupported" | "unknown";
   readonly reached: number;
   readonly total: number;

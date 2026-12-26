@@ -112,7 +112,7 @@ test("omits a non-string or oversized signature instead of trusting it", () => {
     ...skillEntry(ref("survey", "sha256:b")),
     metadata: {
       skillRef: ref("survey", "sha256:b"),
-      signature: "x".repeat(481),
+      signature: "x".repeat(801),
     },
   });
   assert.deepEqual(ledger.snapshot("ses_1"), [
@@ -540,10 +540,10 @@ test("disclosed signatures stay with their exact live handles", () => {
   const handles = createToolHandleStore({ maxEntriesPerKind: 2 });
   const first = ref("sample", "hash-a");
   const second = ref("sample", "hash-b");
-  const limitSignature = "x".repeat(240);
+  const limitSignature = "x".repeat(800);
   handles.projectSkillRef(first, "sample(target: string)");
   handles.projectSkillRef(second, limitSignature);
-  handles.projectSkillRef(second, "x".repeat(241));
+  handles.projectSkillRef(second, "x".repeat(801));
   const signal = activeSkillHandlesSignal(handles, 1000);
   assert.ok(signal);
   assert.ok(signal.summary.includes("skill: sk_1 inputs(target: string)"));

@@ -2870,19 +2870,30 @@ describe("Session Driver", () => {
       assert.equal(first.messages[1]?.content, second.messages[1]?.content);
       assert.deepEqual(first.tools, second.tools);
       assert.doesNotMatch(String(first.messages[0]?.content ?? ""), /Game progression/);
-      // Progression must appear ONLY in the final ephemeral <runtime_context> tail message.
-      const firstTail = String(first.messages[first.messages.length - 1]?.content ?? "");
-      const secondTail = String(second.messages[second.messages.length - 1]?.content ?? "");
+      // Observations and trigger facts may occupy separate ephemeral messages.
+      const progressionTail = (request: ModelRequest) => {
+        let start = request.messages.length;
+        while (start > 0) {
+          const message = request.messages[start - 1]!;
+          if (message.role !== "user" || !message.content?.startsWith("<runtime_context>")) break;
+          start--;
+        }
+        for (const message of request.messages.slice(0, start)) {
+          assert.doesNotMatch(message.content ?? "", /Game progression/);
+        }
+        const tail = request.messages.slice(start).map(message => message.content).join("\n");
+        assert.equal(tail.match(/Game progression/g)?.length, 1, "only the current observation belongs in the tail");
+        return tail;
+      };
+      const firstTail = progressionTail(first);
+      const secondTail = progressionTail(second);
       assert.match(firstTail, /Game progression \(observed milestones, reference facts only — not mandatory goals\): 2\/10 reached/);
       assert.match(secondTail, /Game progression \(observed milestones, reference facts only — not mandatory goals\): 3\/10 reached/);
       assert.match(secondTail, /Getting an Upgrade/);
       // Unreached milestone hints must not be injected every turn to avoid biasing away from user/Agent goals.
       assert.doesNotMatch(firstTail, /unreached:/);
       assert.doesNotMatch(secondTail, /unreached:/);
-      // Persisted history messages between system and tail must never contain the ephemeral progression line.
-      for (const msg of second.messages.slice(2, -1)) {
-        assert.doesNotMatch(String(msg.content ?? ""), /Game progression/);
-      }
+      assert.doesNotMatch(secondTail, /2\/10 reached/);
     } finally {
       await fx.cleanup();
     }

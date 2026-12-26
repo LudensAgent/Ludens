@@ -1419,14 +1419,16 @@ function isCompactOmittedOptionalField(
 
 function compactEnumTag(
   schema: SkillScalarSchema,
+  depth: number,
 ): string {
   const values = schema.enum;
   if (!Array.isArray(values) || values.length === 0) {
     return "";
   }
-  if (values.length <= MAX_COMPACT_ENUM_VALUES) {
-    const full = `{${values.map((value) => JSON.stringify(value)).join("|")}}`;
-    if (full.length <= MAX_COMPACT_ENUM_TAG_CHARS) return full;
+  if (depth === 0 && values.length <= 64) {
+    const choices = values.map((value) => JSON.stringify(value));
+    const full = `{${choices.join("|")}}`;
+    if (full.length <= 640 && choices.every((item) => item.length + 2 <= MAX_COMPACT_ENUM_TAG_CHARS)) return full;
   }
   const kept: string[] = [];
   const cap = Math.min(values.length, MAX_COMPACT_ENUM_VALUES);
@@ -1459,7 +1461,7 @@ function compactSchemaBodyTag(
 ): string | undefined {
   switch (schema.type) {
     case "string":
-      return `str${compactEnumTag(schema)}`;
+      return `str${compactEnumTag(schema, depth)}`;
     case "number": {
       let tag = schema.integer === true ? "int" : "num";
       const { minimum, maximum } = schema;
@@ -1472,10 +1474,10 @@ function compactSchemaBodyTag(
       } else if (hasMaximum) {
         tag += `<=${maximum}`;
       }
-      return tag + compactEnumTag(schema);
+      return tag + compactEnumTag(schema, depth);
     }
     case "boolean":
-      return `bool${compactEnumTag(schema)}`;
+      return `bool${compactEnumTag(schema, depth)}`;
     case "null":
       return "null";
     case "object": {
@@ -4239,11 +4241,13 @@ export async function createSessionRuntime(
       progression !== undefined &&
       (progression.status === "available" ||
         progression.status === "partial") &&
-      progression.total > 0
+      (progression.presentation === "counts" ? progression.tracks.length > 0 : progression.total > 0)
     ) {
       const trackParts = progression.tracks
         .slice(0, 6)
-        .map((track) => `${track.label} ${track.reached}/${track.total}`)
+        .map((track) => progression.presentation === "counts"
+          ? `${track.label} ${track.reached}`
+          : `${track.label} ${track.reached}/${track.total}`)
         .join("; ");
       const recent =
         progression.recentUnlocks !== undefined &&
@@ -4255,7 +4259,9 @@ export async function createSessionRuntime(
       return {
         id: "adapter:progression",
         kind: "observation",
-        summary: `Game progression (observed milestones${partialTag}, reference facts only — not mandatory goals): ${progression.reached}/${progression.total} reached${trackParts.length > 0 ? ` | ${trackParts}` : ""}${recent}`,
+        summary: progression.presentation === "counts"
+          ? `Observed counts${partialTag}: ${trackParts}${recent}`
+          : `Game progression (observed milestones${partialTag}, reference facts only — not mandatory goals): ${progression.reached}/${progression.total} reached${trackParts.length > 0 ? ` | ${trackParts}` : ""}${recent}`,
         source: "game_progression",
         createdAt: progression.observedAt,
       };

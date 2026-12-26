@@ -25,7 +25,8 @@ test("enum mismatches list values up to the diagnostic limit while signatures an
     ...Array.from({ length: 32 }, (_, i) => `section_${String(i + 1).padStart(2, "0")}_alpha`),
     "section_33_omega",
   ]);
-  assert.equal(describeSignature(modes), 'mode: string {"v1"|"v2"|"v3"|"v4"|"v5"|"v6"|"v7"|"v8"|...}');
+  assert.equal(describeSignature(modes), 'mode: string {"v1"|"v2"|"v3"|"v4"|"v5"|"v6"|"v7"|"v8"|"v9"|"v10"|"v11"|"v12"|"v13"|"v14"|"v15"|"v16"|"v17"|"v18"|"v19"|"v20"|"v21"|"v22"|"v23"|"v24"}');
+  assert.match(describeSignature(sections), /"section_33_omega"\}$/);
 
   for (const [label, schema, input, message] of [
     ["invalid mode", modes, { mode: "unknown" },
