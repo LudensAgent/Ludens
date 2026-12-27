@@ -1,6 +1,7 @@
 import type {
   ExternalExecutionId,
   MessageId,
+  SessionId,
 } from "@ludensagent/core/protocol/ids.ts";
 import {
   isToolResultStatus,
@@ -43,6 +44,14 @@ export type ReceiptInspection =
  */
 export interface ExecutionReceiptBarrier {
   inspect(origin: ExecutionOrigin): Promise<ReceiptInspection>;
+  /**
+   * Optional transcript lookup for runtime-notice observations already
+   * persisted when another concurrent P5 processor consumed the notice.
+   */
+  findObservationMessageIds?(
+    sessionId: SessionId,
+    noticeId: string
+  ): Promise<readonly MessageId[]>;
 }
 
 export function createExecutionReceiptBarrier(deps: {
@@ -110,6 +119,18 @@ export function createExecutionReceiptBarrier(deps: {
           ? { externalExecutionId }
           : {}),
       };
+    },
+    async findObservationMessageIds(sessionId, noticeId) {
+      const transcript = await deps.sessions.getTranscript(sessionId);
+      return transcript
+        .filter(
+          (message) =>
+            message.role === "user" &&
+            message.metadata?.source === "event" &&
+            message.metadata?.kind === "runtime_notice" &&
+            message.metadata?.contextRefs?.includes(noticeId) === true
+        )
+        .map((message) => message.id);
     },
   };
 }

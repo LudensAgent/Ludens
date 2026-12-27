@@ -28,7 +28,10 @@ import type {
 import { errorMessage } from "@ludensagent/core/protocol/errors.ts";
 import { isRecord } from "@ludensagent/core/protocol/guards.ts";
 import { SessionError } from "@ludensagent/core/session/errors.ts";
-import type { SessionId } from "@ludensagent/core/protocol/ids.ts";
+import type {
+  MessageId,
+  SessionId,
+} from "@ludensagent/core/protocol/ids.ts";
 
 const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_BACKOFF_MS = 1_000;
@@ -197,6 +200,15 @@ export function createExecutionNoticeBridge(
     throw new ExecutionError(
       "invalid_input",
       "execution notice bridge barrier must provide inspect"
+    );
+  }
+  if (
+    options.barrier.findObservationMessageIds !== undefined &&
+    typeof options.barrier.findObservationMessageIds !== "function"
+  ) {
+    throw new ExecutionError(
+      "invalid_input",
+      "execution notice bridge barrier.findObservationMessageIds must be a function"
     );
   }
   if (
@@ -697,12 +709,33 @@ export function createExecutionNoticeBridge(
       );
     }
 
+    const findPersistedObservationIds = async (): Promise<
+      readonly MessageId[] | undefined
+    > => {
+      if (barrier.findObservationMessageIds === undefined) {
+        return undefined;
+      }
+      try {
+        const persisted = await barrier.findObservationMessageIds(
+          sessionId,
+          notice.id
+        );
+        return persisted.length > 0 ? persisted : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+
     if (processed.decision === null) {
       const known = delivery.observationMessageIds;
-      if (duplicatePublish && known !== undefined && known.length > 0) {
+      const confirmed =
+        duplicatePublish && known !== undefined && known.length > 0
+          ? known
+          : await findPersistedObservationIds();
+      if (confirmed !== undefined) {
         return settle(
           delivery,
-          { observationMessageIds: known },
+          { observationMessageIds: confirmed },
           {
             state: "not_required",
             reason: "the queued notice was already consumed",
@@ -730,6 +763,17 @@ export function createExecutionNoticeBridge(
       );
     }
     if (!processed.events.some((item) => item.id === notice.id)) {
+      const confirmed = await findPersistedObservationIds();
+      if (confirmed !== undefined) {
+        return settle(
+          delivery,
+          { observationMessageIds: confirmed },
+          {
+            state: "not_required",
+            reason: "the queued notice was already consumed",
+          }
+        );
+      }
       return markPending(
         delivery,
         { stage: "pending_observation" },

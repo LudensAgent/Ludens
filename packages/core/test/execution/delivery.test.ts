@@ -8,7 +8,10 @@ import {
   createExecutionNoticeBridge,
   settleClosingWakeups,
 } from "@ludensagent/core/execution/notice-bridge.ts";
-import type { ReceiptInspection } from "@ludensagent/core/execution/receipt-barrier.ts";
+import {
+  createExecutionReceiptBarrier,
+  type ReceiptInspection,
+} from "@ludensagent/core/execution/receipt-barrier.ts";
 import type { ExecutionJournal } from "@ludensagent/core/execution/journal.ts";
 import type {
   ExecutionControlRecord,
@@ -215,6 +218,10 @@ function fakeEvents(options: {
 async function bridgeHarness(options: {
   entry?: NoticeDeliveryRecord;
   inspection?: ReceiptInspection;
+  findObservationMessageIds?: (
+    sessionId: string,
+    noticeId: string
+  ) => Promise<readonly string[]>;
   events?: FakeEvents;
   maxAttempts?: number;
   eventForNotice?: (notice: ExecutionNotice) => MindEvent;
@@ -260,6 +267,11 @@ async function bridgeHarness(options: {
           }
         );
       },
+      ...(options.findObservationMessageIds === undefined
+        ? {}
+        : {
+            findObservationMessageIds: options.findObservationMessageIds,
+          }),
     },
     events: events.events,
     context: (sessionId) => ({
@@ -621,6 +633,13 @@ function invalidOptions(): Array<{ name: string; options: unknown }> {
     { name: "invalid journal", options: { ...valid, journal: {} } },
     { name: "invalid barrier", options: { ...valid, barrier: {} } },
     {
+      name: "invalid barrier.findObservationMessageIds",
+      options: {
+        ...valid,
+        barrier: { inspect() {}, findObservationMessageIds: "no" },
+      },
+    },
+    {
       name: "invalid events",
       options: { ...valid, events: { publish() {} } },
     },
@@ -840,6 +859,269 @@ test("a consumed notice settles without a second observation", async () => {
     },
   });
   assert.equal((await known.load())?.stage, "settled");
+});
+
+test("a concurrently consumed notice settles once its persisted observation is confirmed", async () => {
+  const otherEvent: MindEvent = {
+    id: "evt_other",
+    sessionId: "ses_1",
+    source: "game",
+    category: "operation",
+    type: "operation.observed",
+    urgency: "low",
+    summary: "other event",
+    payload: {},
+    createdAt: 10_000,
+    evidence: { source: "game_event" },
+  };
+  const emptyProcess: EventProcessResult = {
+    ...settledProcess,
+    decision: null,
+    observations: [],
+    events: [],
+    consumed: false,
+    deferred: false,
+    wakeup: undefined,
+  };
+  const unrelatedProcess: EventProcessResult = {
+    ...settledProcess,
+    events: [otherEvent],
+    decision: {
+      handling: "fast_wakeup",
+      urgency: "low",
+      wakeup: true,
+      interruptCurrentRun: false,
+      deferred: false,
+      eventIds: [otherEvent.id],
+      reason: "unrelated event processed",
+    },
+    observations: [
+      {
+        id: "msg_other",
+        role: "user",
+        content: "other",
+        createdAt: 10_000,
+        metadata: { contextRefs: [otherEvent.id] },
+      },
+    ],
+    consumed: true,
+    deferred: false,
+  };
+
+  const cases = [
+    {
+      name: "first attempt publish raced with concurrent consumer",
+      published: {
+        eventId: "execnotice_1",
+        accepted: true,
+        duplicate: false,
+        queueSize: 1,
+      },
+      processed: emptyProcess,
+      lookup: async () => ["msg_obs_1"],
+      expectedStage: "observed" as const,
+      expectedJournalStage: "settled" as const,
+      expectedIds: ["msg_obs_1"],
+    },
+    {
+      name: "duplicate publish retry confirms persisted observation from transcript",
+      published: {
+        eventId: "execnotice_1",
+        accepted: false,
+        duplicate: true,
+        queueSize: 0,
+      },
+      processed: emptyProcess,
+      lookup: async () => ["msg_obs_1"],
+      expectedStage: "observed" as const,
+      expectedJournalStage: "settled" as const,
+      expectedIds: ["msg_obs_1"],
+    },
+    {
+      name: "concurrent consume before unrelated event processed",
+      published: {
+        eventId: "execnotice_1",
+        accepted: true,
+        duplicate: false,
+        queueSize: 1,
+      },
+      processed: unrelatedProcess,
+      lookup: async () => ["msg_obs_1"],
+      expectedStage: "observed" as const,
+      expectedJournalStage: "settled" as const,
+      expectedIds: ["msg_obs_1"],
+    },
+    {
+      name: "notice genuinely queued behind unrelated event stays pending",
+      published: {
+        eventId: "execnotice_1",
+        accepted: true,
+        duplicate: false,
+        queueSize: 2,
+      },
+      processed: unrelatedProcess,
+      lookup: async () => [],
+      expectedStage: "pending" as const,
+      expectedJournalStage: "pending_observation" as const,
+      expectedReason: "the notice is still queued behind other events",
+    },
+    {
+      name: "duplicate publish with no persisted observation stays unconfirmed",
+      published: {
+        eventId: "execnotice_1",
+        accepted: false,
+        duplicate: true,
+        queueSize: 0,
+      },
+      processed: emptyProcess,
+      lookup: async () => [],
+      expectedStage: "pending" as const,
+      expectedJournalStage: "pending_observation" as const,
+      expectedReason:
+        "the notice event was already consumed but its observation is unconfirmed",
+    },
+    {
+      name: "transcript lookup error falls back to retryable pending",
+      published: {
+        eventId: "execnotice_1",
+        accepted: false,
+        duplicate: true,
+        queueSize: 0,
+      },
+      processed: emptyProcess,
+      lookup: async () => {
+        throw new Error("transcript read failed");
+      },
+      expectedStage: "pending" as const,
+      expectedJournalStage: "pending_observation" as const,
+      expectedReason:
+        "the notice event was already consumed but its observation is unconfirmed",
+    },
+  ];
+
+  for (const testCase of cases) {
+    const harness = await bridgeHarness({
+      findObservationMessageIds: testCase.lookup,
+      events: fakeEvents({
+        published: testCase.published,
+        processed: testCase.processed,
+      }),
+    });
+    const result = await harness.sink.deliver(notice());
+    assert.equal(result.stage, testCase.expectedStage, testCase.name);
+    if (testCase.expectedStage === "observed" && result.stage === "observed") {
+      assert.deepEqual(
+        result.observationMessageIds,
+        testCase.expectedIds,
+        testCase.name
+      );
+      assert.deepEqual(
+        result.wakeup,
+        {
+          state: "not_required",
+          reason: "the queued notice was already consumed",
+        },
+        testCase.name
+      );
+    } else if (
+      testCase.expectedStage === "pending" &&
+      result.stage === "pending"
+    ) {
+      assert.equal(result.reason, testCase.expectedReason, testCase.name);
+      assert.equal(result.retryable, true, testCase.name);
+    }
+    assert.equal(
+      (await harness.load())?.stage,
+      testCase.expectedJournalStage,
+      testCase.name
+    );
+  }
+});
+
+test("receipt barrier findObservationMessageIds matches only event runtime notices", async () => {
+  const transcript: MindMessage[] = [
+    {
+      id: "msg_user_plain",
+      role: "user",
+      content: "hello",
+      createdAt: 1,
+      metadata: { source: "user", contextRefs: ["execnotice_1"] },
+    },
+    {
+      id: "msg_compaction",
+      role: "user",
+      content: "summary",
+      createdAt: 2,
+      metadata: {
+        source: "event",
+        kind: "summary",
+        contextRefs: ["execnotice_1"],
+      },
+    },
+    {
+      id: "msg_assistant_ref",
+      role: "assistant",
+      content: "ack",
+      createdAt: 3,
+      metadata: {
+        source: "event",
+        kind: "runtime_notice",
+        contextRefs: ["execnotice_1"],
+      },
+    },
+    {
+      id: "msg_other_notice",
+      role: "user",
+      content: "other notice",
+      createdAt: 4,
+      metadata: {
+        source: "event",
+        synthetic: true,
+        kind: "runtime_notice",
+        contextRefs: ["execnotice_other"],
+      },
+    },
+    {
+      id: "msg_obs_direct",
+      role: "user",
+      content: "direct notice",
+      createdAt: 5,
+      metadata: {
+        source: "event",
+        synthetic: true,
+        kind: "runtime_notice",
+        contextRefs: ["execnotice_1"],
+      },
+    },
+    {
+      id: "msg_obs_coalesced",
+      role: "user",
+      content: "coalesced notice",
+      createdAt: 6,
+      metadata: {
+        source: "event",
+        synthetic: true,
+        kind: "runtime_notice",
+        contextRefs: ["execnotice_0", "execnotice_1"],
+      },
+    },
+  ];
+  const barrier = createExecutionReceiptBarrier({
+    sessions: {
+      async getTranscript(sessionId) {
+        assert.equal(sessionId, "ses_1");
+        return transcript;
+      },
+    },
+  });
+  assert.deepEqual(
+    await barrier.findObservationMessageIds?.("ses_1", "execnotice_1"),
+    ["msg_obs_direct", "msg_obs_coalesced"]
+  );
+  assert.deepEqual(
+    await barrier.findObservationMessageIds?.("ses_1", "execnotice_missing"),
+    []
+  );
 });
 
 test("retry failures keep the observation and wakeup intent", async () => {

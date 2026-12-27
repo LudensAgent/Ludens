@@ -13,6 +13,7 @@ import {
   createSessionWakeupPort,
   type SessionWakeupStartInput,
 } from "@ludensagent/core/events/wakeup.ts";
+import { createExecutionCloseGuard } from "@ludensagent/core/execution/close-guard.ts";
 import { createExecutionRuntime } from "@ludensagent/core/execution/runtime.ts";
 import { createExecutionReceiptBarrier } from "@ludensagent/core/execution/receipt-barrier.ts";
 import { createExecutionNoticeBridge } from "@ludensagent/core/execution/notice-bridge.ts";
@@ -472,6 +473,196 @@ test("execution feedback starts a normal Run and survives a journal rebuild", as
       []
     );
     assert.equal(port.starts.length, 1);
+
+    await runtime.shutdown();
+  } finally {
+    await base.cleanup();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("notice bridge settles when a concurrent P5 processor consumes the queued execution notice", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-p6-race-"));
+  const base = await createInMemoryHarness();
+  try {
+    const clock = createClock(5_000);
+    const session = await base.manager.create("world_race");
+    const turn = await base.manager.createTurn(session.id, {
+      type: "user_input",
+      content: "start the racing task",
+    });
+    await base.manager.updateTurnStatus(session.id, turn.id, "running");
+    const run = await base.manager.createRun(session.id, turn.id, "fast");
+    await base.manager.appendMessages(session.id, [
+      userMessage("msg_user_race", session.id, {
+        createdAt: 5_000,
+        metadata: {
+          sessionId: session.id,
+          turnId: turn.id,
+          runId: run.id,
+        },
+      }),
+    ]);
+
+    const journal = createFileExecutionJournal({ dataDir });
+    const port = createFakePort();
+    const runtime = createExecutionRuntime({
+      port: port.port,
+      journal,
+      originValidator: {
+        async validate() {
+          return { valid: true };
+        },
+      },
+      sessions: base.manager,
+      clock,
+      generateExecutionId: () => "exec_race_1",
+    });
+
+    const registry = createToolRegistry();
+    registry.register(
+      testTool({
+        name: "test__long_task",
+        executionMode: "long_running",
+        sideEffect: "external",
+        externalExecutionOwner: "p6",
+        handler: createLongRunningToolHandler({
+          runtime,
+          toolName: "test__long_task",
+        }),
+      })
+    );
+    const dispatcher = createToolDispatcher({
+      registry,
+      accessPolicy: {
+        async check() {
+          return { allowed: true };
+        },
+      },
+    });
+    const provider = createFakeProvider([
+      toolResponse([
+        { id: "call_race_1", name: "test__long_task", arguments: { value: "east" } },
+      ]),
+      textResponse("Observed completed task after concurrent drain."),
+    ]);
+    const composed = composition(base.manager, {
+      provider,
+      registry,
+      dispatcher,
+      clock,
+    });
+    const loop = createAgentLoop({
+      sessions: base.manager,
+      tools: registry,
+      dispatcher,
+      provider,
+      clock,
+      generateMessageId: (() => {
+        let next = 0;
+        return () => `msg_race_${++next}`;
+      })(),
+      requestBuilder: createContextAgentRequestBuilder({
+        engine: createContextEngine({
+          sessions: base.manager,
+          prompts: {
+            systemPrompt: () => "SYSTEM",
+            runtimeInstructions: () => "",
+          },
+          validateModelRequest,
+        }),
+        model: () => "fast-model",
+        profile: () => profiles.fast.context,
+        trigger: () => turn.trigger,
+        reasoning: () => required(profiles.fast.reasoning, "reasoning"),
+        retrievalPlan: () => required(profiles.fast.retrievalPlan, "plan"),
+      }),
+    });
+    const first = await loop.run(
+      {
+        sessionId: session.id,
+        turnId: turn.id,
+        runId: run.id,
+        reasoningMode: "fast",
+        budget: toAgentRunBudget(profiles.fast),
+      },
+      new AbortController().signal
+    );
+    assert.equal(first.endReason, "external_handoff");
+
+    port.emit({
+      eventId: "evt_race_completed",
+      executionId: "exec_race_1",
+      revision: 2,
+      occurredAt: 6_000,
+      type: "completed",
+      summary: "Reached sector-7.",
+      snapshot: {
+        executionId: "exec_race_1",
+        status: "completed",
+        revision: 2,
+        observedAt: 6_000,
+        summary: "Reached sector-7.",
+      },
+    });
+    await flush();
+
+    const persisted = await journal.get("exec_race_1");
+    const notice = persisted?.notifications[0]?.notice;
+    assert.notEqual(notice, undefined);
+
+    const barrier = createExecutionReceiptBarrier({
+      sessions: base.manager,
+    });
+    const eventContext = async (sessionId: string, now: number) => {
+      const current = await base.manager.get(sessionId);
+      return {
+        sessionId,
+        now,
+        sessionStatus: current?.status ?? "active",
+      };
+    };
+    const racingEvents: Pick<
+      typeof composed.events,
+      "publish" | "process" | "evaluate" | "wakeup"
+    > = {
+      async publish(event) {
+        const result = await composed.events.publish(event);
+        // Simulate another event loop draining P5 between publish() and process().
+        await composed.events.process(
+          session.id,
+          await eventContext(session.id, clock())
+        );
+        return result;
+      },
+      process: (...args) => composed.events.process(...args),
+      evaluate: (...args) => composed.events.evaluate(...args),
+      wakeup: (...args) => composed.events.wakeup(...args),
+    };
+    const bridge = createExecutionNoticeBridge({
+      journal,
+      barrier,
+      events: racingEvents,
+      context: eventContext,
+      clock,
+    });
+
+    const delivered = await bridge.deliver(notice!);
+    assert.equal(delivered.stage, "observed");
+    if (delivered.stage === "observed") {
+      assert.equal(delivered.observationMessageIds.length, 1);
+      assert.deepEqual(delivered.wakeup, {
+        state: "not_required",
+        reason: "the queued notice was already consumed",
+      });
+    }
+    const settled = await journal.get("exec_race_1");
+    assert.equal(settled?.notifications[0]?.stage, "settled");
+
+    const closeGuard = createExecutionCloseGuard({ journal });
+    const closeCheck = await closeGuard.inspect(session.id);
+    assert.equal(closeCheck.canClose, true);
+    assert.deepEqual(closeCheck.issues, []);
 
     await runtime.shutdown();
   } finally {
