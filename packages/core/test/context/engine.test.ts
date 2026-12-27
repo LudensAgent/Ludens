@@ -427,6 +427,17 @@ function expectEngineError(
   );
 }
 
+test("static schema cost cannot drop when the first field description is added", () => {
+  const properties = Object.fromEntries(Array.from({ length: 60 }, (_, index) =>
+    ["optionalField" + index, { type: "string" }]));
+  const bare = { name: "lookup", description: "query", parameters: { type: "object", properties } };
+  const annotated = { ...bare, parameters: { ...bare.parameters, description: "Search fields" } };
+  const standard = createTokenEstimator();
+  const calibrated = createTokenEstimator({ jsonCharsPerToken: 1 });
+  assert.ok(standard.estimateTool(annotated) > standard.estimateTool(bare));
+  assert.ok(calibrated.estimateTool(annotated) > standard.estimateTool(annotated));
+});
+
 test("a calibrated build reuses history and tool measurements across its trace", async (t) => {
   const messages = [
     { ...assistant("msg_old", "雪🙂"), reasoningContent: "hidden" },

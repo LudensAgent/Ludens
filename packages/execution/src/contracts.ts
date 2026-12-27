@@ -456,6 +456,10 @@ export interface ExecutionCallReport {
   readonly kind: "base" | "derived";
   /** Resolved inputs at dispatch; evidence of the request, not of the effect. */
   readonly inputs?: Readonly<Record<string, unknown>>;
+  readonly effectsKnown?: boolean;
+  /** Direct one-shot step result on authorized reads, independent of success. */
+  readonly output?: unknown;
+  readonly error?: { readonly code: string; readonly message: string };
   readonly status: AdapterOperationStatus | "derived";
   readonly operationId?: string;
   readonly summary: string;

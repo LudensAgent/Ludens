@@ -15,6 +15,10 @@ import {
   type WorkingContext,
   type WorkingContextLimits,
 } from "@ludensagent/core/context-state/workspace-types.ts";
+import {
+  mergeNoActiveWorkspaceFocus,
+  mergeWorkingContextFocus,
+} from "@ludensagent/core/context-state/workspace-overview.ts";
 import { createToolPackageCatalog } from "@ludensagent/core/tool-packages/catalog.ts";
 import type { RegisteredTool } from "@ludensagent/core/tools/types.ts";
 import { validateToolArguments } from "@ludensagent/core/tools/validation.ts";
@@ -743,6 +747,28 @@ test("update and close commit explicit stage changes together", async () => {
   }
 });
 
+test("completion records the agent's report without promoting a projection or old evidence", async () => {
+  const { tool } = toolOf();
+  const { workspaceId } = parsed(await tool.handler({
+    operation: "create", horizon: "stage", checklist: ["Measure output"], exitCriterion: "Observed 30",
+  }, contextOf("create")));
+  const report = "Expected 33 tomorrow";
+  for (const [label, changes, expected] of [
+    ["observed", [{ op: "mark_done", id: "chk_1", evidence: "Reading #1" }], "Reading #1"],
+    ["reported", [{ op: "reopen", id: "chk_1" }, { op: "mark_done", id: "chk_1", text: report }], undefined],
+  ] as const) {
+    const args = { operation: "update", workspaceId, checklistOps: changes };
+    assert.deepEqual(validateToolArguments(tool.parameters, args), [], label);
+    const result = await tool.handler(args, contextOf(label));
+    assert.equal(result.status, "completed", label);
+    const saved: WorkingContext = JSON.parse((await tool.handler({ operation: "read", workspaceId }, contextOf("read"))).content);
+    assert.equal(saved.checklist?.[0]?.text, "Measure output", label);
+    assert.equal(saved.checklist?.[0]?.evidence, expected, label);
+    if (!expected) assert.equal(saved.checklist?.[0]?.note, report, label);
+    assert.match(String(parsed(result).completionBasis), /agent.report.*not verified/i, label);
+  }
+});
+
 test("mark_done retains declared supply targets separately from completion evidence", async () => {
   const { tool, store } = toolOf();
   const { workspaceId } = await store.create({
@@ -844,6 +870,140 @@ test("omitted expectedRevision resolves current revision for existing workspaces
     assert.equal(body.revision, expectedRevision, label);
     assert.equal(body.lifecycle, expectedLifecycle, label);
   }
+});
+
+test("read finds historical notes beyond the latest preview with exact evidence and page boundaries", async () => {
+  const { tool, store } = toolOf();
+  const project = await store.create({ sessionId: SESSION, horizon: "project", goal: "Measure" });
+  const workspaceId = project.workspaceId;
+  const original = "Gate closed. " + "Check the report. ".repeat(12) + "Access gate #42";
+  const addFindings = [
+    { statement: original, kind: "extracted", evidenceRefs: ["report:23"], applicability: ["before dusk"] },
+    { statement: "Gate unconfirmed", kind: "inferred" },
+    { statement: "Access may change", kind: "inferred" },
+  ];
+  await tool.handler({ operation: "update", workspaceId, addFindings }, contextOf("record"));
+  const parentProject = await store.getActive(SESSION);
+  assert.ok(parentProject);
+  const stage = await store.create({ sessionId: SESSION, horizon: "stage", parentWorkspaceId: workspaceId });
+  const { stateBody } = mergeWorkingContextFocus({}, stage, undefined, { parentProject });
+  assert.match(stateBody!, /historical.*findingQuery/i);
+  assert.match(stateBody!, /inferred.*uncited/);
+  assert.doesNotMatch(stateBody!, /#42/);
+  for (const [findingQuery, findingPage, statement, next] of [
+    ["GATE", 1, "Gate unconfirmed", 2], ["gate", 2, original, undefined],
+    ["wf_1", 1, original, undefined], ["report:23", 1, original, undefined],
+    ["elsewhere", 1, undefined, undefined],
+  ] as const) {
+    const args = { operation: "read", workspaceId, findingQuery, findingPage, limit: 1 };
+    assert.deepEqual(validateToolArguments(tool.parameters, args), []);
+    const result = await tool.handler(args, contextOf("query"));
+    const view = JSON.parse(result.content);
+    assert.equal(result.status, "completed", result.content);
+    assert.equal(view.nextFindingPage, next, findingQuery);
+    assert.deepEqual(view.findings.map((f: { statement: string }) => f.statement), statement ? [statement] : [], findingQuery);
+    if (statement === original) assert.partialDeepStrictEqual(view.findings[0], addFindings[0]);
+    assert.equal(view.checklist, undefined);
+  }
+  for (const args of [
+    { operation: "read", findingPage: 2 }, { operation: "update", findingQuery: "abc", summary: "bad" },
+    { operation: "read", draftOnly: true, findingQuery: "abc" }, { operation: "read", findingQuery: " " },
+  ]) assert.equal((await tool.handler({ workspaceId, ...args }, contextOf("invalid"))).status, "failed");
+  assert.deepEqual(await store.get(SESSION, workspaceId), parentProject);
+});
+
+test("fast planning deferral keeps a reviewable proposal across sessions without opening a stage", async () => {
+  const { store } = toolOf();
+  const project = await store.create({ sessionId: SESSION, horizon: "project", goal: "Review" });
+  let deferred = 0;
+  const [fast] = createWorkspaceTools({
+    store, limits: DEFAULT_WORKING_CONTEXT_LIMITS, currentFacts: () => ({ reasoningMode: "fast" }),
+    deferSameRunStageCreate: () => true, onFastStageBoundaryDeferred: () => { deferred++; },
+  });
+  const proposal = {
+    operation: "create", horizon: "stage", parentWorkspaceId: project.workspaceId,
+    goal: "Survey #154", checklist: ["Check entry", "Verify access"], exitCriterion: "Record access",
+  };
+  const first = await fast.handler(proposal, contextOf("one"));
+  assert.equal(first.status, "failed");
+  assert.match(first.content, /No active stage.*draft.*ws_1/i);
+  assert.equal((await fast.handler({ ...proposal, goal: "Retry" }, contextOf("two"))).status, "failed");
+  assert.equal(deferred, 2);
+
+  const resumed = { ...contextOf("inspect"), sessionId: "ses_2", runId: "run_2" };
+  await store.carryOverSession!(SESSION, resumed.sessionId);
+  const [review] = createWorkspaceTools({ store, limits: DEFAULT_WORKING_CONTEXT_LIMITS });
+  const carried = await store.getActive(resumed.sessionId);
+  assert.ok(carried);
+  assert.equal(carried.workspaceId, project.workspaceId);
+  for (const focus of [
+    mergeWorkingContextFocus({}, carried),
+    mergeNoActiveWorkspaceFocus({}, undefined, { parentProject: carried }),
+  ]) {
+    assert.match([focus.stateBody, focus.stateSummary].join(" "), /draft.*not executed.*Survey #154/i);
+  }
+  const inspect = { operation: "read", workspaceId: project.workspaceId, draftOnly: true };
+  assert.deepEqual(validateToolArguments(review.parameters, inspect), []);
+  assert.deepEqual(parsed(await review.handler(inspect, resumed)).request, proposal);
+  assert.equal((await store.list(resumed.sessionId)).length, 1);
+  assert.equal((await review.handler(inspect, { ...resumed, sessionId: "ses_3" })).status, "failed");
+  assert.equal((await review.handler(proposal, { ...resumed, toolCallId: "explicit" })).status, "completed");
+  assert.equal((await store.getActive(resumed.sessionId))?.goal, "Survey #154");
+});
+
+test("a deferred draft can be scoped after an ambiguous attempt, cancelled and explicitly cleared", async () => {
+  const { store } = toolOf();
+  const [fast] = createWorkspaceTools({
+    store, limits: DEFAULT_WORKING_CONTEXT_LIMITS, currentFacts: () => ({ reasoningMode: "fast" }),
+    deferSameRunStageCreate: () => true, onFastStageBoundaryDeferred: () => {},
+  });
+  const first = await store.create({ sessionId: SESSION, horizon: "project", goal: "North", select: false });
+  const second = await store.create({ sessionId: SESSION, horizon: "project", goal: "South", select: false });
+  const request = { operation: "create", horizon: "stage", goal: "Survey" };
+  assert.match((await fast.handler(request, contextOf("ambiguous"))).content, /Draft not saved/);
+  for (const { workspaceId } of [first, second]) {
+    const proposal = { ...request, parentWorkspaceId: workspaceId };
+    const deferred = await fast.handler(proposal, contextOf("draft-" + workspaceId));
+    assert.match(deferred.content, /Unexecuted draft stored/, workspaceId);
+    const inspect = { operation: "read", workspaceId, draftOnly: true };
+    assert.deepEqual(parsed(await fast.handler(inspect, contextOf("read"))).request, proposal);
+  }
+  const before = await store.get(SESSION, first.workspaceId);
+  assert.ok(before);
+  const aborted = await fast.handler(
+    { ...request, parentWorkspaceId: first.workspaceId, goal: "Cancelled" },
+    { ...contextOf("abort"), signal: AbortSignal.abort() },
+  );
+  assert.match(aborted.content, /cancel/i);
+  assert.deepEqual(await store.get(SESSION, first.workspaceId), before);
+  const clear = { operation: "update", workspaceId: first.workspaceId, clearDraft: true, expectedRevision: before.revision };
+  assert.deepEqual(validateToolArguments(fast.parameters, clear), []);
+  const cleared = await fast.handler(clear, contextOf("clear"));
+  assert.equal(cleared.status, "completed", cleared.content);
+  const read = await fast.handler({ operation: "read", workspaceId: first.workspaceId, draftOnly: true }, contextOf("gone"));
+  assert.match(read.content, /No deferred draft/);
+  assert.equal((await store.get(SESSION, first.workspaceId))?.goal, "North");
+  const retry = await fast.handler({ ...request, parentWorkspaceId: first.workspaceId }, contextOf("retry"));
+  assert.match(retry.content, /cleared/i);
+  assert.equal((await store.get(SESSION, first.workspaceId))?.lastDeferredStage, undefined);
+  assert.equal((await store.get(SESSION, second.workspaceId))?.lastDeferredStage?.label, "Survey");
+  assert.equal((await store.list(SESSION)).length, 2);
+});
+
+test("a deferred draft for an explicit project does not suppress another active project's draft", async () => {
+  const { store } = toolOf();
+  const active = await store.create({ sessionId: SESSION, horizon: "project", goal: "North" });
+  const other = await store.create({ sessionId: SESSION, horizon: "project", goal: "South", select: false });
+  const [fast] = createWorkspaceTools({
+    store, limits: DEFAULT_WORKING_CONTEXT_LIMITS, currentFacts: () => ({ reasoningMode: "fast" }),
+    deferSameRunStageCreate: () => true, onFastStageBoundaryDeferred: () => {},
+  });
+  const request = { operation: "create", horizon: "stage" };
+  await fast.handler({ ...request, parentWorkspaceId: other.workspaceId, goal: "B" }, contextOf("other"));
+  const result = await fast.handler({ ...request, goal: "A" }, contextOf("implicit"));
+  assert.match(result.content, /Unexecuted draft stored/);
+  assert.equal((await store.get(SESSION, active.workspaceId))?.lastDeferredStage?.label, "A");
+  assert.equal((await store.get(SESSION, other.workspaceId))?.lastDeferredStage?.label, "B");
 });
 
 test("workspace tool escalates repeated same-run stage creation after fast stage close", async () => {

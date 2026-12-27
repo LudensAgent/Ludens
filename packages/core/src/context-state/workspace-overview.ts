@@ -784,6 +784,11 @@ function projectApproachLedgerLine(
     expanded ? MAX_EXPANDED_APPROACH_LEDGER_CHARS : MAX_APPROACH_LEDGER_CHARS);
 }
 
+function deferredStageLine(project: WorkingContext) {
+  const draft = project.lastDeferredStage;
+  return draft && `Last deferred draft (not executed by deferral, may be stale) ${truncateOverviewText(draft.label, 120)}. context__workspace operation:read workspaceId:${project.workspaceId} draftOnly:true. To discard, update with clearDraft:true.`;
+}
+
 function renderProjectHeader(
   project: WorkingContext,
   runtimeFacts?: WorkspaceRuntimeFacts,
@@ -886,7 +891,10 @@ function renderProjectHeader(
   if (project.findings.length) {
     // Strategic boundaries surface more history; active-stage headers stay compact.
     const findingCount = runtimeFacts?.isMacroRetrospective === true || strategicBoundary ? 5 : 2;
-    const findings = project.findings.slice(-findingCount).map(({ id, kind, statement }) => `${id} (${kind}) ${truncateOverviewText(statement, 120)}`);
+    const findings = project.findings.slice(-findingCount).reverse().map(({ id, kind, statement, evidenceRefs }) =>
+      `${id} (${kind}) ${truncateOverviewText(statement, 120)} [${evidenceRefs.length ? `${evidenceRefs.length} refs` : "uncited"}]`
+    );
+    parts.push(`\n- Historical notes, not live. Search all ${project.findings.length} with operation:read workspaceId:${project.workspaceId} findingQuery:<id or text>.`);
     parts.push(`\n- Project findings (editable): ${findings.join("; ")}`);
   }
   // Clip static fields against fixed tag widths. The split view keeps live distances in the focus.
@@ -1906,6 +1914,8 @@ function workingContextLines(
     `Workspace ${workspace.workspaceId} (revision ${workspace.revision}, ${workspace.lifecycle}${horizonTag}${kindTag}${parentTag}${workspace.parentMilestoneId ? `, milestone ${workspace.parentMilestoneId}` : ""})`
   );
   if (workspace.horizon === "project") {
+    const proposal = deferredStageLine(workspace);
+    if (proposal) focus(proposal);
     if (workspace.approach) body(projectApproachLine(workspace.approach));
     const expandedLedger = runtimeFacts?.isMacroRetrospective === true;
     const ledger = projectApproachLedgerLine(workspace.workspaceId, runtimeFacts?.approachLedgerFact, expandedLedger);
@@ -2506,7 +2516,7 @@ function workingContextLines(
       .reverse()
       .map((finding) => truncateOverviewText(finding.statement, 110))
       .join(" | ");
-    focus(`Recent findings: ${latestTwo}`);
+    focus(`Historical notes. Recent findings: ${latestTwo}`);
     recentFindingsFocusLine = lines.at(-1);
   }
   if (workspace.constraints.length > 0) {
@@ -2533,6 +2543,7 @@ function workingContextLines(
             left.evidenceRefs.some((ref) => releaseCandidates.has(ref))
           )
       );
+    body("Historical notes, not live. Search with operation:read and findingQuery:<id or text>.");
     body("Findings (editable via removeFindingIds):");
     for (const finding of prioritized.slice(0, MAX_OVERVIEW_FINDINGS)) {
       const statement = truncateOverviewText(
@@ -2542,7 +2553,7 @@ function workingContextLines(
       const evidence = finding.evidenceRefs[0];
       body(
         `- [${finding.id}] (${finding.kind}) ${statement}${
-          evidence === undefined ? "" : ` [${evidence}]`
+          evidence === undefined ? " [uncited]" : ` [${evidence}]`
         }`
       );
     }
@@ -3071,14 +3082,14 @@ export function mergeNoActiveWorkspaceFocus(
   const continuity = continuityLines &&
     [...continuityLines.suspended, ...continuityLines.agenda].join("\n").slice(0, remaining);
   const body = [header?.bodyText, continuity].filter(Boolean).join("\n");
-  const guidance = 'No active stage workspace. Use context__workspace to resume a suspended stage (operation: select, reopen: true) or create a bounded horizon:"stage" workspace.';
+  const guidance = 'No active stage workspace. Use context__workspace to resume a suspended stage (operation: select, reopen: true) or create a bounded horizon:"stage" workspace (operation:"create", goal, parentWorkspaceId for a project).';
   const readiness = hasContinuity && carriedReadinessFact(runtimeFacts);
   const dueAgenda = dueAgendaLine(runtimeFacts);
   const access = parent?.lifecycle === "open" ? localAccessFrictionFact(runtimeFacts) : undefined;
   return {
     ...base,
     ...(body ? { stateBody: [base.stateBody, body].filter(Boolean).join("\n\n") } : {}),
-    stateSummary: [base.stateSummary, [hasContinuity && guidance, header?.liveFocus, rework, depletion, storage,
+    stateSummary: [base.stateSummary, [hasContinuity && guidance, parent && deferredStageLine(parent), header?.liveFocus, rework, depletion, storage,
       readiness, dueAgenda, perimeterFact, access, switchFact].filter(Boolean).join("\n")].filter(Boolean).join("\n\n"),
   };
 }

@@ -440,19 +440,24 @@ async function interpretNode(
           stopped ||
           (!continueOnError && step.outcome.status !== "completed")
         ) {
+          collectedUntried.push(
+            ...step.untriedPaths,
+            ...remainingChildPaths(
+              path,
+              index + 1,
+              node.steps.length,
+              (stepIndex) => `steps[${stepIndex}]`,
+            ),
+          );
+          if (step.outcome.status === "completed" && failures.length > 0) {
+            // A later guard can stop the chain, but cannot erase earlier failures.
+            lastStopReason = step.outcome.stopReason;
+            break;
+          }
           return {
             outcome: step.outcome,
             scope: stopped ? step.scope : current,
-            untriedPaths: [
-              ...collectedUntried,
-              ...step.untriedPaths,
-              ...remainingChildPaths(
-                path,
-                index + 1,
-                node.steps.length,
-                (stepIndex) => `steps[${stepIndex}]`,
-              ),
-            ],
+            untriedPaths: collectedUntried,
           };
         }
         if (step.outcome.status !== "completed") {
@@ -482,7 +487,7 @@ async function interpretNode(
           outcome: {
             status: allUnknown ? "unknown" : "failed",
             code: first.code,
-            message,
+            message: lastStopReason ? `stopped: ${lastStopReason}. ${message}` : message,
           },
           scope: current,
           untriedPaths: collectedUntried,

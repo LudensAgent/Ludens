@@ -316,6 +316,12 @@ function EvaluationTrendCard({
 }) {
   const locale = useLocale();
   const hasTrend = history.length >= 2;
+  const sourceChanges = history.map((point, index) => {
+    const prior = history[index - 1];
+    return prior !== undefined &&
+      (point.sourceKind !== prior.sourceKind || point.provenance !== prior.provenance);
+  });
+  const mixedSources = sourceChanges.some(Boolean);
   const [hidden, setHidden] = useState<ReadonlySet<string>>(() => new Set());
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
@@ -394,7 +400,7 @@ function EvaluationTrendCard({
 
   const overallSeries = series[0]!;
   const overallAreaPath = useMemo(() => {
-    if (!hasTrend || hidden.has("__overall__")) return "";
+    if (!hasTrend || mixedSources || hidden.has("__overall__")) return "";
     const coords: Array<{ readonly x: string; readonly y: string }> = [];
     overallSeries.values.forEach((val, idx) => {
       if (val !== null) {
@@ -406,7 +412,7 @@ function EvaluationTrendCard({
     const lastX = coords[coords.length - 1]!.x;
     const baseY = mapY(0).toFixed(1);
     return `M${firstX},${baseY} L${coords.map((c) => `${c.x},${c.y}`).join(" L")} L${lastX},${baseY} Z`;
-  }, [hasTrend, hidden, overallSeries, history]);
+  }, [hasTrend, mixedSources, hidden, overallSeries, history]);
 
   // Single-point skeleton trajectory anchored at sample #1 to preview the chart layout cleanly.
   const firstScorePct =
@@ -426,6 +432,9 @@ function EvaluationTrendCard({
       <div className={styles.chartHeader}>
         <div className={styles.chartTitleGroup}>
           <h2>{tr("实时演进趋势（0–100 归一化）", "Score Trend (0–100 Normalized)")}</h2>
+          {mixedSources && (
+            <span>{tr("来源或可见范围变化时断开曲线", "Lines break when the source or visibility changes")}</span>
+          )}
           <span className={styles.pointCountPill}>
             {history.length === 1
               ? tr("1 个采样点", "1 sample")
@@ -521,7 +530,7 @@ function EvaluationTrendCard({
                     open = false;
                     return;
                   }
-                  const cmd = open ? "L" : "M";
+                  const cmd = open && !sourceChanges[idx] ? "L" : "M";
                   segments.push(`${cmd}${mapX(idx).toFixed(1)},${mapY(val).toFixed(1)}`);
                   open = true;
                 });

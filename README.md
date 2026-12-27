@@ -232,6 +232,23 @@ await runtime.shutdown();
 await storage.close();
 ```
 
+### Inspecting work across turns
+
+A deferred fast-mode stage request creates no stage. When there is an
+unambiguous open project, the first deferred request per project in that
+fast run is retained as a historical draft. Same-run retries do not overwrite
+it. A later run may replace it. After an ambiguous request, an explicit
+`parentWorkspaceId` can identify the project for the draft. Use `context__workspace` with `operation: "read"`, the project
+`workspaceId` and `draftOnly: true` to inspect it. Only an explicit request
+can create a stage. An update with `clearDraft: true` removes the draft.
+Read past findings with `findingQuery` (ID, text or evidence reference),
+`findingPage` starting at 1 and `limit`. Recheck time-sensitive claims.
+Checklist `mark_done` accepts `text` or `note` as a report. Its separate
+`evidence` field is supplied by the caller and does not independently verify a goal.
+
+The score trend breaks the line when the evaluation source or visibility
+changes. This makes different observation scopes visible without changing scores.
+
 ## Integrating a game adapter
 
 Adapters are `GameAdapterModule` packages loaded via the Setup Wizard plugin installer or declared statically in an operator-owned catalog file. Package manifests (`ludens.game.json`) carry data only; installing a package or registering a skill never creates an execution grant.

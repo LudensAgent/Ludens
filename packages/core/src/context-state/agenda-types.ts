@@ -1,3 +1,5 @@
+import { MAX_PLAN_TEXT_CHARS } from "@ludensagent/core/context-state/workspace-types.ts";
+
 export const AGENDA_KINDS = ["goal", "idea", "question"] as const;
 export const AGENDA_HORIZONS = ["soon", "later"] as const;
 export const AGENDA_STATUSES = ["open", "active", "done", "dropped"] as const;
@@ -49,7 +51,7 @@ export interface AgendaLimits {
 }
 
 export const DEFAULT_AGENDA_LIMITS: Readonly<AgendaLimits> = {
-  maxOpenItems: 12, maxHistoryItems: 40, maxTextChars: 200, maxNoteChars: 180, maxBatchAdd: 8,
+  maxOpenItems: 12, maxHistoryItems: 40, maxTextChars: MAX_PLAN_TEXT_CHARS, maxNoteChars: 180, maxBatchAdd: 8,
   minLaterReserve: 4, maxCheckAfterSeconds: 86_400,
 };
 

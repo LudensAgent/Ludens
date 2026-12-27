@@ -90,6 +90,7 @@ import {
 } from "@ludensagent/execution/errors";
 import {
   resultRefFor,
+  sequenceSteps,
   serializeReport,
 } from "@ludensagent/execution/material-store";
 
@@ -497,6 +498,7 @@ function safeJsonStringify(value: unknown): string | undefined {
 function compactVerifiedOutput(
   output: unknown,
   includedSummary = "",
+  maxChars = MAX_OUTCOME_OUTPUT_CHARS,
 ): string {
   if (output === undefined) {
     return "";
@@ -516,7 +518,7 @@ function compactVerifiedOutput(
   if (raw === undefined || raw === "{}") {
     return "";
   }
-  if (raw.length <= MAX_OUTCOME_OUTPUT_CHARS) {
+  if (raw.length <= maxChars) {
     return `output=${raw}`;
   }
   if (isPlainObject(effectiveOutput)) {
@@ -535,7 +537,7 @@ function compactVerifiedOutput(
     for (const [key, value] of orderedEntries) {
       const candidate = { ...kept, [key]: value };
       const encoded = safeJsonStringify(candidate);
-      if (encoded === undefined || encoded.length > MAX_OUTCOME_OUTPUT_CHARS) {
+      if (encoded === undefined || encoded.length > maxChars) {
         continue;
       }
       kept[key] = value;
@@ -553,7 +555,7 @@ function compactVerifiedOutput(
       return `output=${JSON.stringify(kept)}${suffix}`;
     }
   }
-  return `output=${boundedText(raw, MAX_OUTCOME_OUTPUT_CHARS)}`;
+  return `output=${boundedText(raw, maxChars)}`;
 }
 
 function verifiedOutcomeOutput(material: ExecutionMaterial): unknown {
@@ -591,8 +593,19 @@ function formatMultiStepSummaries(
       ? `+${calls.length - MAX_MULTI_STEP_SHOWN_CALLS} more`
       : undefined;
   const entries = shownCalls.map((call, index) => {
-    const prefix = `${call.callId}: `;
-    const summary = call.summary.trim();
+    const status = call.status === "unknown" || call.status === "cancelled" ? call.status + " " : "";
+    const effects = call.effectsKnown === false ? "(effects unconfirmed) " : "";
+    const prefix = `${call.callId}: ${status}${effects}`;
+    const share = Math.floor(maxTotalChars / shownCalls.length) - prefix.length - 3;
+    const diagnostic = call.error === undefined ? call.summary.trim()
+      : `${call.error.code}: ${call.error.message}${call.summary === call.error.message ? "" : " · " + call.summary}`;
+    const text = call.output === undefined
+      ? diagnostic
+      : boundedText(diagnostic, Math.max(0, Math.floor(share / 2)));
+    const output = compactVerifiedOutput(
+      call.output, call.summary.trim(), Math.max(0, share - text.length - 40),
+    );
+    const summary = [text, output].filter(Boolean).join(" ");
     const isFinal = index === shownCalls.length - 1;
     const demand = isFinal
       ? Math.min(summary.length, MAX_FINAL_STEP_SUMMARY_CHARS)
@@ -664,8 +677,9 @@ function verifiedOutcomeDetail(
   alreadyMentioned = "",
 ): string {
   const report = material.report;
+  const sequence = sequenceSteps(material);
   const baseCalls = report.calls.filter((call) => call.kind === "base");
-  const stepCalls = baseCalls.length > 0 ? baseCalls : report.calls;
+  const stepCalls = sequence ?? (baseCalls.length > 0 ? baseCalls : report.calls);
   const lastCall =
     report.calls.length > 0
       ? report.calls[report.calls.length - 1]
@@ -676,10 +690,38 @@ function verifiedOutcomeDetail(
   let includedSummary = "";
   const optimistic = isOptimisticSequenceMaterial(material);
 
+  // P6 accepts at most 2,000 characters including the execution prefix.
+  const detailBudget = sequence
+    ? Math.max(200, 1_850 - alreadyMentioned.length)
+    : MAX_MULTI_STEP_DETAIL_CHARS;
+  if (sequence && report.stopReason) {
+    const untried = report.untriedPaths;
+    if (report.stopReason.startsWith("precondition_")) {
+      const root = material.description.nodes.find((node) => sameSkillRef(node.ref, report.root));
+      const ir = root?.kind === "derived" && root.derived.kind !== "js" ? root.derived.ir.root : undefined;
+      const index = /^root\/steps\[(\d+)\]\/then$/.exec(untried[0] ?? "");
+      const guard = ir?.type === "sequence" && index ? ir.steps[Number(index[1])] : undefined;
+      let reason = report.stopReason;
+      if (guard?.type === "if" && guard.then.type === "call") {
+        reason += ` at ${guard.then.callId}`;
+        const condition = guard.condition;
+        if (condition.op === "compare" && condition.left.type === "ref" &&
+            condition.left.source === "call" && condition.right.type === "literal") {
+          const ref = condition.left;
+          reason += ` when ${ref.callId}.${ref.path.join(".")} ${condition.cmp} ${JSON.stringify(condition.right.value)}`;
+        }
+      }
+      parts.push(`stopped: ${boundedText(reason, 300)}`);
+    } else if (report.stopReason !== report.status) {
+      parts.push(`stopped: ${report.stopReason}`);
+    }
+    if (untried.length) parts.push(`untried (${untried.length}): ${untried.slice(0, 3).join(", ")}`);
+  }
+  const stepBudget = Math.max(0, detailBudget - 64 - parts.join(" | ").length);
   if (report.status === "completed") {
-    if (stepCalls.length > 1) {
+    if (stepCalls.length > 1 || (sequence && stepCalls.length === 1)) {
       parts.push(
-        `steps (${stepCalls.length}): ${formatMultiStepSummaries(stepCalls)}`,
+        `steps (${stepCalls.length}): ${formatMultiStepSummaries(stepCalls, stepBudget)}`,
       );
     } else if (
       lastCallSummary.length > 0 &&
@@ -688,15 +730,15 @@ function verifiedOutcomeDetail(
       parts.push(lastCallSummary);
       includedSummary = lastCallSummary;
     }
-  } else if (optimistic && report.status !== "cancelled") {
+  } else if (sequence || (optimistic && report.status !== "cancelled")) {
     const completedSteps = stepCalls.filter(
-      (call) => call.status === "completed",
+      (call) => call.status === "completed" || call.status === "derived",
     );
     const failedSteps = stepCalls.filter(
-      (call) => call.status !== "completed",
+      (call) => call.status !== "completed" && call.status !== "derived",
     );
-    const optimisticBudget = MAX_MULTI_STEP_DETAIL_CHARS - 64;
-    const minFailedBudget = Math.floor(MAX_MULTI_STEP_DETAIL_CHARS * 0.6);
+    const optimisticBudget = stepBudget;
+    const minFailedBudget = Math.floor(detailBudget * 0.6);
     const fullSucceeded =
       completedSteps.length > 0
         ? formatMultiStepSummaries(completedSteps, optimisticBudget)
@@ -709,9 +751,9 @@ function verifiedOutcomeDetail(
           ? Math.max(minFailedBudget, optimisticBudget - fullSucceeded.length)
           : optimisticBudget;
       failedText = formatMultiStepSummaries(failedSteps, failedBudget);
-      parts.push(
-        `failed (${failedSteps.length}/${stepCalls.length}): ${failedText}`,
-      );
+      const label = failedSteps.every((step) => step.effectsKnown !== false && (step.status === "failed" || step.status === "rejected"))
+        ? "failed" : "not confirmed completed";
+      parts.push(`${label} (${failedSteps.length}/${stepCalls.length}): ${failedText}`);
     }
     if (completedSteps.length > 0) {
       hasMultiStepDetail = true;
@@ -726,12 +768,12 @@ function verifiedOutcomeDetail(
     }
   } else {
     const completedSteps = stepCalls.filter(
-      (call) => call.status === "completed",
+      (call) => call.status === "completed" || call.status === "derived",
     );
     if (completedSteps.length > 0) {
       hasMultiStepDetail = true;
       parts.push(
-        `completed ${completedSteps.length} prior step(s) before stopping: ${formatMultiStepSummaries(completedSteps)}`,
+        `completed ${completedSteps.length} prior step(s) before stopping: ${formatMultiStepSummaries(completedSteps, stepBudget)}`,
       );
     }
     const lastCallCovered =
@@ -747,7 +789,7 @@ function verifiedOutcomeDetail(
   }
 
   const outputText = compactVerifiedOutput(
-    verifiedOutcomeOutput(material),
+    sequence ? undefined : verifiedOutcomeOutput(material),
     includedSummary,
   );
   if (
@@ -756,8 +798,8 @@ function verifiedOutcomeDetail(
   ) {
     parts.push(outputText);
   }
-  const limit = hasMultiStepDetail
-    ? MAX_MULTI_STEP_DETAIL_CHARS
+  const limit = hasMultiStepDetail || sequence
+    ? detailBudget
     : MAX_OUTCOME_DETAIL_CHARS;
   return parts.length === 0
     ? ""

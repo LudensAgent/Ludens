@@ -225,6 +225,8 @@ export interface WorkingContext {
   resumeWorkspaceId?: string;
   milestones?: WorkingContextMilestone[];
   approach?: WorkingContextApproach;
+  /** Historical proposal for review. Never selected, replayed, or treated as progress. */
+  lastDeferredStage?: { label: string; request: Record<string, unknown>; recordedAt: number };
   checklist?: WorkingContextChecklistItem[];
   currentMethod?: string;
   currentMethodRevision?: number;
@@ -349,6 +351,7 @@ export interface UpdateWorkingContextInput {
   revisionReason?: string;
   milestoneOps?: WorkingContextMilestoneOp[];
   setApproach?: WorkingContextApproachInput | null;
+  deferStage?: { label: string; request: Record<string, unknown> } | null;
   reaffirmApproach?: boolean;
   checklistOps?: WorkingContextChecklistOp[];
   setDetour?: WorkingContextDetourInput;

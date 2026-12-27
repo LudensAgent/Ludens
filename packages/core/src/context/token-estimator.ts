@@ -9,7 +9,7 @@ import type {
 
 /**
  * Starting values only. They are deliberately conservative (CJK, digits,
- * punctuation, and JSON are not divided by four) and must be calibrated
+ * punctuation, and arbitrary JSON arguments are not divided by four) and must be calibrated
  * against real provider usage before being treated as production-accurate.
  */
 export const DEFAULT_TOKEN_ESTIMATOR_OPTIONS: Required<TokenEstimatorOptions> =
@@ -212,6 +212,7 @@ export function createTokenEstimator(
     throw invalidOptions("token estimator options must be an object");
   }
   const resolved = resolveOptions(options);
+  const explicitJsonRatio = options.jsonCharsPerToken !== undefined;
   if (resolved.safetyRatio < 1) {
     throw invalidOptions("safetyRatio must be at least 1");
   }
@@ -308,11 +309,17 @@ export function createTokenEstimator(
         if (typeof definition !== "object" || definition === null) {
           throw invalidOptions("tool definition must be an object");
         }
+        // Keep a conservative allowance for small JSON schemas. Larger static
+        // definitions use the same weights as documentation, including syntax.
+        // Explicit JSON calibration and dynamic call arguments stay unchanged.
+        const schema = serializeJson(definition.parameters);
+        const jsonCost = countJson(schema);
+        const schemaCost = explicitJsonRatio ? jsonCost : Math.min(jsonCost, Math.max(128, weight(schema)));
         const raw =
           resolved.toolOverhead +
           nameWeight(definition, definition.name) +
           contentWeight(definition, definition.description) +
-          countJson(serializeJson(definition.parameters));
+          schemaCost;
         return Math.ceil(raw * resolved.safetyRatio);
       },
     };

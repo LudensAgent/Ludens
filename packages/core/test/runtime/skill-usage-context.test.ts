@@ -4,6 +4,7 @@ import test from "node:test";
 import type { ModelRequest } from "@ludensagent/core/protocol";
 import { textResponse, toolResponse } from "../agent/helpers.ts";
 import {
+  createControlledAdapter,
   createLiveComposition,
   createLiveSkillCatalog,
   LIVE_BASE_SKILL_ID,
@@ -29,22 +30,36 @@ function countOf(text: string, needle: string): number {
 }
 
 test("discovery and a rejected exact invocation retain input signatures without recording a document read", async () => {
-  for (const source of ["mismatch", "list"] as const) {
+  for (const source of ["mismatch", "unbound", "list"] as const) {
     const catalog = await createLiveSkillCatalog();
     const provider = createQueuedProvider();
-    const composition = await createLiveComposition({ catalog, provider });
+    const composition = await createLiveComposition({
+      catalog, provider,
+      ...(source === "unbound" ? { adapter: createControlledAdapter({ implementation: null }) } : {}),
+    });
     try {
       const session = await createSessionWhenIdle(composition, `world-${source}`);
-      const call = source === "list"
+      const call = source !== "mismatch"
         ? toolCall("list", "capability__list", { limit: 20 })
         : toolCall("mismatch", "skill__execute", { skill: catalog.baseRef, inputs: {} });
       provider.push(toolResponse([call]), textResponse("done"));
       await runWhenIdle(composition, { trigger: { type: "user_input", content: source } });
+      const result = await toolResult(composition, session, call.id);
       if (source === "mismatch") {
-        assert.match((await toolResult(composition, session, call.id)).content ?? "", /expected inputContract: observe\(target: string\)/);
+        assert.match(result.content ?? "", /expected inputContract: observe\(target: string\)/);
+      } else {
+        const page: { items: Array<{ skill?: string; ref?: string; signature?: string; availability: string; availabilityReason?: string }> } =
+          JSON.parse(result.content ?? "{}");
+        const base = page.items.find(item => item.skill === LIVE_BASE_SKILL_ID);
+        assert.ok(base, source);
+        assert.match(base.ref ?? "", /^doc_[0-9a-f]{4}_\d+$/, source);
+        assert.equal(base.signature, "observe(target: string)", source);
+        assert.equal(base.availability, source === "unbound" ? "unknown" : "available", source);
+        if (source === "unbound") assert.match(base.availabilityReason ?? "", /no trusted execution binding proof/);
       }
       const tail = runtimeContextOf(provider.requests.at(-1));
-      assert.match(tail, /Discovered skills in this Session[^]*observe[^\n]*target: string/, source);
+      if (source === "unbound") assert.doesNotMatch(tail, /Discovered skills in this Session/);
+      else assert.match(tail, /Discovered skills in this Session[^]*observe[^\n]*target: string/, source);
       assert.doesNotMatch(tail, /Skill contracts read in this Session/, source);
     } finally {
       await composition.shutdown();

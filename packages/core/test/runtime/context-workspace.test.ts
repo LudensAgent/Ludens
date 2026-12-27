@@ -1004,19 +1004,19 @@ test("renders linked long-horizon project header and injected runtime progress f
     summary: "Stage note",
   });
   for (const [requestIndex, row] of [
-    { runs: 99, agenda: /^Next-stage agenda: 1\/12 open/m, absent: /Progress fact:|ag_1 \[idea, soon\]/ },
-    { runs: 100, agenda: /^Next-stage agenda \(open 1\/12\):\n- ag_1 \[idea, soon\]: Survey the ridge/m,
-      progress: /^Progress fact: 100 run\(s\) /m,
-      absent: /^Next-stage agenda:/m },
+    { runs: 99 },
+    { runs: 100, progress: /^Progress fact: 100 run\(s\) /m },
   ].entries()) {
     runsSinceLastProgress = row.runs;
     const label = `${row.runs} runs since progress`;
     assert.equal((await runOnce(runtime)).endReason, "final_response", label);
     const focusText = dynamicContext(provider.requests[requestIndex]);
     assert.match(focusText, /Long-horizon project ws_.*Build permanent base/, label);
-    assert.match(focusText, row.agenda, label);
-    assert.doesNotMatch(focusText, row.absent, label);
+    // The cached body keeps agenda entries stable across the live progress threshold.
+    assert.match(focusText, /^Next-stage agenda \(open 1\/12\):\n- ag_1 \[idea, soon\]: Survey the ridge/m, label);
+    assert.doesNotMatch(focusText, /^Next-stage agenda:/m, label);
     if (row.progress) assert.match(focusText, row.progress, label);
+    else assert.doesNotMatch(focusText, /Progress fact:/, label);
     assert.match(focusText, /^Goal switching fact: 2 unfinished stage switch\(es\) in the last 60 run\(s\)\. Brief side-trips can use setDetour and anchors within the active stage without abandoning unfinished steps\.$/m, label);
   }
   await runtime.closeSession(session.id);
@@ -1046,12 +1046,12 @@ test("configured resident agenda tool writes future work into the next stage ove
   await store.create({ sessionId: session.id, horizon: "project", select: false, goal: "Long project" });
   const stage = await store.create({ sessionId: session.id, horizon: "stage", agendaItemId: "ag_1" });
   assert.equal((await runOnce(runtime)).endReason, "final_response");
-  assert.match(dynamicContext(provider.requests[1]), /Next-stage agenda: 1\/12 open/);
-  assert.doesNotMatch(dynamicContext(provider.requests[1]), /ag_1 \[goal, soon\]/);
+  assert.match(dynamicContext(provider.requests[1]), /Next-stage agenda \(open 1\/12\):\n- ag_1 \[goal, soon\]: Explore the ridge/);
   assert.match(dynamicContext(provider.requests[1]), /Affect: curious/);
   override = true;
   await runOnce(runtime);
-  assert.doesNotMatch(dynamicContext(provider.requests[2]), /Next-stage agenda/);
+  assert.match(dynamicContext(provider.requests[2]), /Next-stage agenda: 0\/12 open/);
+  assert.doesNotMatch(dynamicContext(provider.requests[2]), /ag_1 \[goal, soon\]/);
   await store.setLifecycle({ sessionId: session.id, workspaceId: stage.workspaceId, expectedRevision: 1, operationId: "close", lifecycle: "closed" });
   override = false;
   await runOnce(runtime);

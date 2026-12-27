@@ -111,6 +111,13 @@ function resolutionDiagnosticDetail(
   }
   const match =
     steps === undefined ? null : SEQUENCE_STEP_PATH.exec(first.path);
+  // Keep both ends of an oversized path and reserve space for the cause,
+  // step identity and contract. The metadata retains the complete diagnostic.
+  const diagnostic = (path: string) => {
+    if (path.length <= 128) return ` at ${path}: ${first.message}`;
+    const message = first.message.length <= 240 ? first.message : first.message.slice(0, 237) + "...";
+    return ` at ${path.slice(0, 60)}...${path.slice(-60)}: ${message}`;
+  };
   if (match !== null) {
     const index = Number(match[1]);
     const step = steps?.[index];
@@ -120,11 +127,11 @@ function resolutionDiagnosticDetail(
         ? `steps[${index}]`
         : `steps[${index}].${rest}`;
     return {
-      suffix: ` at ${displayPath}: ${first.message}`,
+      suffix: diagnostic(displayPath),
       ...(step === undefined ? {} : { step }),
     };
   }
-  return { suffix: ` at ${first.path}: ${first.message}` };
+  return { suffix: diagnostic(first.path) };
 }
 
 type AdapterInputTarget = {
@@ -1227,7 +1234,7 @@ export function createSkillExecutionTools(
   const resultTool: RegisteredTool = {
     name: SKILL_RESULT_TOOL_NAME,
     description:
-      "Read raw execution report pages. includeContinuation adds the next call (12,000-byte page cap).",
+      "Read report pages with direct step output/error. includeContinuation adds the next call (12,000-byte cap).",
     parameters: {
       type: "object",
       properties: {
@@ -1391,9 +1398,9 @@ export function createSkillExecutionTools(
     {
       name: SKILL_SEQUENCE_TOOL_NAME,
       description:
-        defaultSequenceOnError === "continue"
-          ? "Run 1-16 ordered Skills back-to-back in one continuous execution without pausing for an LLM turn between steps. Defaults to onError: 'continue' so remaining independent steps still execute when an earlier step fails, reporting succeeded and failed steps together (steps referencing a failed step via $from/when are skipped/failed). Pass onError: 'stop' for dependent chains that should halt at the first failure, or replaceActive: true to cancel and replace an in-flight execution. Later inputs may reference prior step outputs with {\"$from\":{\"step\":\"<id>\",\"path\":\"<field>\"}}."
-          : "Run 1-16 ordered Skills back-to-back in one continuous execution without pausing for an LLM turn between steps (e.g., move -> multiple actions -> move). Best for deterministic local chains; navigation steps may stop early at a frontier or occlusion before later fixed-target steps. Defaults to onError: 'stop' (halts immediately on failure or false/unknown `when`); pass onError: 'continue' to optimistically run remaining independent steps and report all succeeded and failed steps together, or replaceActive: true to cancel and replace an in-flight execution. Later inputs may reference prior step outputs with {\"$from\":{\"step\":\"<id>\",\"path\":\"<field>\"}}.",
+        `Run 1-16 ordered Skills without a model turn between steps. Defaults to onError: '${defaultSequenceOnError}'. ` +
+        'Use {"$from":{"step":"<id>","path":"<field>"}} for prior outputs. A failed step cannot supply inputs. ' +
+        "Use when for guards. replaceActive cancels and replaces an in-flight execution.",
       parameters: {
         type: "object",
         properties: {
@@ -1421,6 +1428,7 @@ export function createSkillExecutionTools(
                 inputs: { type: "object", description: "Step input object (defaults to {} when omitted)." },
                 when: {
                   type: "object",
+                  description: 'Prior output guard {"step":"preview","path":"allowed","cmp":"eq","value":true}. False stops the chain. Unknown fails this step in continue mode, otherwise stops.',
                   properties: {
                     step: { type: "string" },
                     path: { type: "string" },

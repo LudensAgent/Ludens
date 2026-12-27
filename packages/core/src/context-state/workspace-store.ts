@@ -731,6 +731,15 @@ function parseWorkspace(
   ) {
     throw corrupt(expectedWorkspaceId);
   }
+  let lastDeferredStage: WorkingContext["lastDeferredStage"];
+  if (value.lastDeferredStage !== undefined) {
+    const draft = value.lastDeferredStage;
+    if (value.horizon !== "project" || !isRecord(draft) || !isNonEmptyString(draft.label) ||
+        !isNonNegativeInteger(draft.recordedAt) || !isRecord(draft.request) || draft.request.operation !== "create") {
+      throw corrupt(expectedWorkspaceId);
+    }
+    lastDeferredStage = { label: draft.label, request: draft.request, recordedAt: draft.recordedAt };
+  }
   const milestones = value.milestones === undefined ? undefined : parseMilestones(value.milestones, expectedWorkspaceId);
   let approach: WorkingContextApproach | undefined;
   if (value.approach !== undefined) {
@@ -789,6 +798,7 @@ function parseWorkspace(
       : { resumeWorkspaceId: value.resumeWorkspaceId }),
     ...(milestones === undefined ? {} : { milestones }),
     ...(approach === undefined ? {} : { approach }),
+    ...(lastDeferredStage === undefined ? {} : { lastDeferredStage }),
     ...(value.checklist === undefined
       ? {}
       : { checklist: parseChecklist(value.checklist, expectedWorkspaceId) }),
@@ -2738,6 +2748,19 @@ export function createWorkingContextStore(
     }
     return mutateWorkspace(input, async (draft, now) => {
       const { workspace } = draft;
+      if (input.deferStage !== undefined) {
+        if (workspace.horizon !== "project" || workspace.lifecycle !== "open") {
+          throw invalidRequest("a deferred stage draft requires an open project workspaceId");
+        }
+        if (input.deferStage === null) delete workspace.lastDeferredStage;
+        else {
+          const draft = input.deferStage;
+          if (!isRecord(draft) || !isNonEmptyString(draft.label) || !isRecord(draft.request) || draft.request.operation !== "create") {
+            throw invalidRequest("a deferred stage draft requires a label and create request");
+          }
+          workspace.lastDeferredStage = { label: draft.label, request: structuredClone(draft.request), recordedAt: now };
+        }
+      }
       if (workspace.horizon !== "project" && (input.setApproach !== undefined || input.reaffirmApproach !== undefined)) {
         const hint = workspace.parentWorkspaceId === undefined
           ? ""
@@ -2861,6 +2884,7 @@ export function createWorkingContextStore(
                   "milestone mark_done note must be a non-empty string"
                 );
               }
+              if (target.status !== "done") delete target.evidence;
               target.status = "done";
               if (op.evidence !== undefined) target.evidence = op.evidence;
               if (op.note !== undefined) target.note = op.note;
@@ -3055,6 +3079,7 @@ export function createWorkingContextStore(
               if (op.note !== undefined && !isNonEmptyString(op.note)) {
                 throw invalidRequest("checklist mark_done note must be a non-empty string");
               }
+              if (target.status !== "done") delete target.evidence;
               target.status = "done";
               if (op.evidence !== undefined) target.evidence = op.evidence;
               if (op.note !== undefined) target.note = op.note;

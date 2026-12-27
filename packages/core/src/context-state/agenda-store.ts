@@ -42,7 +42,7 @@ function hasText(value: unknown): value is string {
 export function assertAgendaFields(value: unknown, limits: AgendaLimits): asserts value is Partial<AgendaAddInput> {
   if (!isRecord(value)) throw invalid("agenda item must be an object");
   if (value.text !== undefined && (!hasText(value.text) || value.text.length > limits.maxTextChars)) {
-    throw invalid("text must be a non-empty string within maxTextChars");
+    throw invalid(`text must be a non-empty string within maxTextChars (${limits.maxTextChars} characters)`);
   }
   if (value.note !== undefined && (!hasText(value.note) || value.note.length > limits.maxNoteChars)) {
     throw invalid("note must be a non-empty string within maxNoteChars");

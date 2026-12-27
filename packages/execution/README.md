@@ -26,6 +26,20 @@ choosing goals, methods, or extra resource spending.
   operation-status lookup, and effect reserve/settle. It never selects a
   strategy.
 
+## One-shot sequence receipts
+
+Authorized result pages expose direct step outputs and errors on
+`calls[]`, joined by execution path to the existing recorded call. Nested
+skill internals are excluded from this projection. Large outputs may need
+multiple pages. Inline summaries share a bounded budget across steps.
+Neither a successful call nor a projected value verifies goal completion.
+
+A condition such as `{"step":"preview","path":"allowed","cmp":"eq","value":true}`
+reads a prior output. False stops the remaining chain even in continue
+mode. Unknown stops in stop mode or fails the step in continue mode.
+Earlier failures survive a later guard stop. The report records untried
+paths. Result reads do not replay actions.
+
 ## Status: L4-I (L6.4 complete; coverage and result-read consistency closed)
 
 L4-G adds cross-layer recovery acceptance: completed and unknown executions

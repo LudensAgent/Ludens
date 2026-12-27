@@ -113,6 +113,19 @@ describe("Score Analyzer bilingual rendering", () => {
   it("renders adapter locales.zh in zh-CN and switches instantaneously to English on toggle", async () => {
     const multiLayoutSample: SessionEvaluationView = {
       ...sessionEvaluationSample,
+      history: [
+        ...sessionEvaluationSample.history,
+        {
+          ...sessionEvaluationSample.history[0]!,
+          evaluatedAt: 1_700_000_000_100, gameTimeNumeric: 16, gameTimeLabel: "2216.01.01",
+          sourceKind: "live_memory", sourceRef: "live", provenance: "viewer_scoped", score: 34.1,
+        },
+        {
+          ...sessionEvaluationSample.history[0]!,
+          evaluatedAt: 1_700_000_000_200, gameTimeNumeric: 17, gameTimeLabel: "2217.01.01",
+          sourceKind: "live_memory", sourceRef: "live", provenance: "viewer_scoped", score: 35.2,
+        },
+      ],
       latest: {
         ...sessionEvaluationSample.latest!,
         dimensions: [
@@ -206,6 +219,11 @@ describe("Score Analyzer bilingual rendering", () => {
     const zhText = container.textContent ?? "";
     expect(zhText).toContain("实时得分分析台");
     expect(zhText).toContain("综合分");
+    const trend = container.querySelector('[aria-label="得分演进与维度总览"]');
+    expect(trend?.textContent).toContain("来源或可见范围变化时断开曲线");
+    expect(trend?.querySelector('path[fill="url(#ludensEvalArea)"]')).toBeNull();
+    expect(trend?.querySelector("path[stroke-width='2.4']")?.getAttribute("d"))
+      .toMatch(/^M[^ML]+ M[^ML]+ L[^ML]+$/);
     expect(zhText).toContain("示例综合评分器");
     expect(zhText).toContain("扩张稳健，科研略有滞后");
     expect(zhText).toContain("执行健康度");

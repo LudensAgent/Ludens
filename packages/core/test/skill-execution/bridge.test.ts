@@ -1570,8 +1570,8 @@ test("skill__execute bounds an oversized input diagnostic", async () => {
         "skill resolution invalid: contract_mismatch at inputs.segment",
       ),
     );
-    // The long-running tool visibly bounds errors at 500 characters plus the
-    // ellipsis that its summary helper appends.
+    // An oversized path must leave room for the reason and the affected skill.
+    assert.match(String(result.content), /is not a contract field.*skill:/s);
     assert.ok(String(result.content).length <= 503);
   } finally {
     await value.execution.shutdown();

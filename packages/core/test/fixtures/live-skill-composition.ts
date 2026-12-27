@@ -1054,6 +1054,11 @@ export async function createLiveComposition(
     id: "live-skills",
     discovery: catalog.discovery,
     contractResolver: catalog.contractResolver,
+    // The default controlled port binds this exact implementation. Injected ports
+    // supply no such proof and must remain unknown to capability discovery.
+    ...(options.adapter === undefined && options.adapterPort === undefined
+      ? { executionBindings: [{ ...LIVE_IMPLEMENTATION, registrationId: catalog.baseRegistrationId }] }
+      : {}),
     executionToolName: "skill__execute",
     compatibility: "compatible_or_unknown",
     clock,

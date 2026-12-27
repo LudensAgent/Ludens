@@ -288,7 +288,8 @@ function optionalChecklistOps(
     if (op === "mark_done") {
       const id = requiredString(rec, "id");
       const evidence = optionalString(rec, "evidence");
-      const note = optionalString(rec, "note");
+      const text = optionalString(rec, "text");
+      const note = [...new Set([optionalString(rec, "note"), text].filter(value => value !== undefined))].join(" / ") || undefined;
       return {
         op,
         id,
@@ -669,6 +670,8 @@ function workspaceParameters(resourceMetrics?: ResourceMetricCatalog): Record<st
         ],
       },
       workspaceId: { type: "string" },
+      draftOnly: { type: "boolean", description: "read saved project draft (unexecuted)." },
+      clearDraft: { type: "boolean", description: "update to discard the project draft." },
       taskRef: { type: "string" },
       horizon: {
         type: "string",
@@ -693,9 +696,9 @@ function workspaceParameters(resourceMetrics?: ResourceMetricCatalog): Record<st
         description: "Optional mutually exclusive stage activity kind (exploration, gathering, construction, production, combat, general) selecting one runtime ledger: use exploration for discovering unknown regions, landmarks, structures, or routes; use gathering (with needs) when prospecting for or harvesting raw materials, even at new sites.",
       },
       exitCriterion: { type: "string" },
-      approach: { ...approach, description: "Declare a project approach on create (horizon:'project' workspaces only)." },
-      setApproach: { oneOf: [approach, { type: "null" }], description: "Replace the project approach on update (horizon:'project' workspaceId only, not stage workspaces), or clear it with null." },
-      reaffirmApproach: { type: "boolean", description: "Record when the current project approach was last reaffirmed (horizon:'project' workspaceId only, not stage workspaces)." },
+      approach: { ...approach, description: "Create only, horizon:'project'." },
+      setApproach: { oneOf: [approach, { type: "null" }], description: "Update horizon:'project' only. Null clears." },
+      reaffirmApproach: { type: "boolean", description: "Timestamp reaffirmation on horizon:'project' only." },
       switchKind: {
         type: "string",
         enum: ["survival_urgent", "prerequisite", "blocked", "reprioritize"],
@@ -749,7 +752,7 @@ function workspaceParameters(resourceMetrics?: ResourceMetricCatalog): Record<st
       checklistOps: {
         type: "array",
         description:
-          "Activate to focus. No update op: revise an item via drop + add with revisionReason. Then close the workspace and create a new one.",
+          "Activate to focus. No update op. Revise via drop + add with revisionReason. To switch, close the workspace and create a new one. mark_done takes id, evidence for observations and note/text for reports.",
         items: {
           type: "object",
           properties: {
@@ -784,7 +787,7 @@ function workspaceParameters(resourceMetrics?: ResourceMetricCatalog): Record<st
         minItems: 1,
         items: { type: "string", minLength: 1 },
         description:
-          "Retire disproven, obsolete, or wrongly-located anchors by ID on update or parent promotion on close. Unknown IDs are ignored.",
+          "Retire disproven anchors on update or parent promotion on close. Unknown IDs ignored.",
       },
       needs: {
         type: "array",
@@ -807,9 +810,11 @@ function workspaceParameters(resourceMetrics?: ResourceMetricCatalog): Record<st
       expectedRevision: { type: "integer" },
       lifecycle: { type: "string", enum: ["open", "suspended", "closed"] },
       limit: { type: "integer" },
+      findingQuery: { type: "string", minLength: 1, description: "Read history by ID, text, reference, assumption or applicability. Newest first." },
+      findingPage: { type: "integer", minimum: 1, description: "findingQuery page from 1, limit defaults to 3." },
       addFindings: {
         type: "array",
-        description: "Record observed facts, site-specific hazards, failed preconditions, dead-ends, or localized setbacks (use factual findings instead of self-imposed capability bans).",
+        description: "Record observations, hazards and failed conditions. Avoid self-imposed bans.",
         items: {
           type: "object",
           properties: {
@@ -827,11 +832,11 @@ function workspaceParameters(resourceMetrics?: ResourceMetricCatalog): Record<st
         minItems: 1,
         items: { type: "string", minLength: 1 },
         description:
-          "Retire disproven or outdated findings by ID on update or parent promotion on close. Unknown IDs are ignored.",
+          "Retire disproven findings on update or parent promotion on close. Unknown IDs ignored.",
       },
       removeConstraintIds: {
         type: "array", minItems: 1, items: { type: "string", minLength: 1 },
-        description: "Retire legacy or outdated constraints by ID on update or parent promotion on close. Unknown IDs are ignored.",
+        description: "Remove constraints on update or parent promotion on close. Unknown IDs ignored.",
       },
       addUncertainties: stringArraySchema,
       addConflicts: stringArraySchema,
@@ -866,6 +871,7 @@ interface WorkspaceWriteReceipt {
   readonly milestoneProgress?: string;
   readonly checklistIds?: readonly string[];
   readonly checklistProgress?: string;
+  readonly completionBasis?: string;
   readonly anchorIds?: readonly string[];
   readonly detourActive?: boolean;
   readonly declaredNeeds?: { resource: string; quantity: number }[];
@@ -913,6 +919,9 @@ function workspaceWriteReceipt(
     workspaceId: workspace.workspaceId,
     revision: workspace.revision,
     lifecycle: workspace.lifecycle,
+    ...(completion || workspace.lifecycle === "closed" ? {
+      completionBasis: "Agent report only. Goal attainment not verified by workspace.",
+    } : {}),
     ...(completion && workspace.needs?.length ? {
       declaredNeeds: workspace.needs.map(({ resource, quantity }) => ({ resource, quantity })),
       needsNote: workspaceCarriedNeeds(workspace, completion.currentFacts)?.shortfallNote ??
@@ -988,23 +997,51 @@ export function createWorkspaceTools(
   const store = options.store;
   let lastClosedStageRunId: string | undefined;
   let lastDeferredCreateRunId: string | undefined;
-  let sameRunCreateDeferral: { runId: string; count: number } | undefined;
+  let sameRunCreateDeferral: { runId: string; projects: Set<string> } | undefined;
   let lastDeferredClose:
     | { readonly workspaceId: string; readonly revision: number; readonly runId: string }
     | undefined;
-  const throwCreateDeferral = (
+  const throwCreateDeferral = async (
     context: ToolCallContext,
-    initialMessage: string
-  ): never => {
-    const count =
-      sameRunCreateDeferral?.runId === context.runId
-        ? sameRunCreateDeferral.count + 1
-        : 1;
-    sameRunCreateDeferral = { runId: context.runId, count };
+    initialMessage: string,
+    proposal: Record<string, unknown> & { parentWorkspaceId?: string; goal?: string; summary?: string; checklist?: string[] }
+  ): Promise<never> => {
+    context.signal.throwIfAborted();
+    const repeated = sameRunCreateDeferral?.runId === context.runId;
+    if (!sameRunCreateDeferral || !repeated) {
+      sameRunCreateDeferral = { runId: context.runId, projects: new Set() };
+    }
+    const { projects } = sameRunCreateDeferral;
     options.onFastStageBoundaryDeferred?.(context, "create");
-    throw invalid(
-      count >= 2 ? STAGE_BOUNDARY_REPEAT_DEFER_MESSAGE : initialMessage
-    );
+    const parent = proposal.parentWorkspaceId === undefined
+      ? await store.getActive(context.sessionId)
+      : await store.get(context.sessionId, proposal.parentWorkspaceId);
+    let project = parent?.horizon === "project" && parent.lifecycle === "open" ? parent : undefined;
+    if (!project && proposal.parentWorkspaceId === undefined) {
+      const projects = (await store.list(context.sessionId)).filter(item => item.horizon === "project" && item.lifecycle === "open");
+      if (projects.length === 1) project = await store.get(context.sessionId, projects[0].workspaceId) ?? undefined;
+    }
+    if (!project) {
+      const reason = repeated ? STAGE_BOUNDARY_REPEAT_DEFER_MESSAGE : initialMessage;
+      throw invalid(`${reason} Draft not saved. No unambiguous open project. Supply parentWorkspaceId on create.`);
+    }
+    if (projects.has(project.workspaceId)) {
+      const state = project.lastDeferredStage ? "was preserved" : "was cleared and was not recreated";
+      throw invalid(`${STAGE_BOUNDARY_REPEAT_DEFER_MESSAGE} The first draft for ${project.workspaceId} ${state}.`);
+    }
+    context.signal.throwIfAborted();
+    const saved = await store.update({
+      sessionId: context.sessionId, workspaceId: project.workspaceId, expectedRevision: project.revision,
+      operationId: context.toolCallId,
+      deferStage: {
+        label: proposal.goal || proposal.summary || proposal.checklist?.[0] || "(untitled)",
+        request: { operation: "create", ...proposal },
+      },
+    });
+    projects.add(saved.workspaceId);
+    throw invalid(`${initialMessage} Unexecuted draft stored on ${saved.workspaceId} rev ${saved.revision}. Review with operation:read, draftOnly:true.`, {
+      workspaceId: saved.workspaceId, revision: saved.revision, draftSaved: true, stageCreated: false,
+    });
   };
   const shouldDeferAfterStageClose = (context: ToolCallContext): boolean =>
     options.currentFacts?.(context)?.reasoningMode === "fast" &&
@@ -1042,7 +1079,7 @@ export function createWorkspaceTools(
     {
       name: CONTEXT_STATE_TOOL_NAMES.workspace,
       description:
-        "Track long-horizon project milestones or a bounded execution stage. Activate to focus. Close accepts summary/checklistOps, plus milestoneOps or promoteToParent (anchors/addAnchors, removeAnchorIds, addFindings, removeFindingIds, removeConstraintIds) for an open parentWorkspaceId.",
+        "Track long-horizon project milestones or a bounded execution stage. Activate to focus. Stage creation takes operation:create, horizon:stage and goal. Read fast-mode drafts on the project with draftOnly:true. Close accepts summary/checklistOps, plus milestoneOps or promoteToParent (anchors/addAnchors, removeAnchorIds, addFindings, removeFindingIds, removeConstraintIds) for an open parentWorkspaceId.",
       parameters: workspaceParameters(options.resourceMetrics),
       category: "memory",
       executionMode: "immediate",
@@ -1060,10 +1097,20 @@ export function createWorkspaceTools(
           const rawOperation = args.operation;
           if (typeof rawOperation !== "string" || rawOperation.length === 0) {
             throw invalid(
-              "operation is required; expected one of: create, select, read, update, suspend, close, list"
+              "operation is required; expected one of: create, select, read, update, suspend, close, list. Example: {\"operation\":\"create\",\"horizon\":\"stage\",\"goal\":\"...\"}"
             );
           }
           const operation = rawOperation;
+          if ((args.findingQuery !== undefined || args.findingPage !== undefined) &&
+              (operation !== "read" || args.draftOnly || !requiredString(args, "findingQuery").trim())) {
+            throw invalid("Use operation:read with a nonblank findingQuery and optional findingPage, without draftOnly");
+          }
+          if (args.draftOnly !== undefined && (operation !== "read" || typeof args.draftOnly !== "boolean")) {
+            throw invalid("draftOnly requires operation:read and a boolean value");
+          }
+          if (args.clearDraft !== undefined && (operation !== "update" || typeof args.clearDraft !== "boolean")) {
+            throw invalid("clearDraft requires operation:update and a boolean value");
+          }
           if (args.approach !== undefined && operation !== "create") {
             throw invalid("Use approach on create and setApproach on update.");
           }
@@ -1111,48 +1158,7 @@ export function createWorkspaceTools(
               const currentMethod = optionalString(args, "currentMethod");
               const anchors = optionalAnchors(args, "anchors");
               const needs = optionalNeeds(args, "needs");
-              if (
-                horizon !== "project" &&
-                select !== false &&
-                switchKind !== "survival_urgent" &&
-                shouldDeferAfterStageClose(context)
-              ) {
-                if (
-                  lastClosedStageRunId !== undefined &&
-                  lastClosedStageRunId === context.runId
-                ) {
-                  throwCreateDeferral(context, STAGE_BOUNDARY_DEFER_MESSAGE);
-                }
-                const alreadyDeferredPriorRun =
-                  lastDeferredCreateRunId !== undefined &&
-                  lastDeferredCreateRunId !== context.runId;
-                if (!alreadyDeferredPriorRun) {
-                  if (options.hasPendingStageBoundary?.(context) === true) {
-                    lastDeferredCreateRunId = context.runId;
-                    throwCreateDeferral(context, STAGE_BOUNDARY_DEFER_MESSAGE);
-                  }
-                  if (options.onFastStageBoundaryDeferred !== undefined) {
-                    const active = await store.getActive(context.sessionId);
-                    const noOpenStage =
-                      active === null ||
-                      active.lifecycle !== "open" ||
-                      active.horizon === "project";
-                    if (noOpenStage) {
-                      const hasOpenProject =
-                        (active?.horizon === "project" && active.lifecycle === "open") ||
-                        (await store.list(context.sessionId)).some(
-                          (item) => item.horizon === "project" && item.lifecycle === "open"
-                        );
-                      if (hasOpenProject) {
-                        lastDeferredCreateRunId = context.runId;
-                        throwCreateDeferral(context, STAGE_PLANNING_DEFER_MESSAGE);
-                      }
-                    }
-                  }
-                }
-              }
-              const workspace = await store.create({
-                sessionId: context.sessionId,
+              const proposal = {
                 ...(taskRef === undefined ? {} : { taskRef }),
                 ...(horizon === undefined ? {} : { horizon }),
                 ...(parentWorkspaceId === undefined
@@ -1174,7 +1180,48 @@ export function createWorkspaceTools(
                 ...(currentMethod === undefined ? {} : { currentMethod }),
                 ...(anchors === undefined ? {} : { anchors }),
                 ...(needs === undefined ? {} : { needs }),
-              });
+              };
+              if (
+                horizon !== "project" &&
+                select !== false &&
+                switchKind !== "survival_urgent" &&
+                shouldDeferAfterStageClose(context)
+              ) {
+                if (
+                  lastClosedStageRunId !== undefined &&
+                  lastClosedStageRunId === context.runId
+                ) {
+                  return await throwCreateDeferral(context, STAGE_BOUNDARY_DEFER_MESSAGE, proposal);
+                }
+                const alreadyDeferredPriorRun =
+                  lastDeferredCreateRunId !== undefined &&
+                  lastDeferredCreateRunId !== context.runId;
+                if (!alreadyDeferredPriorRun) {
+                  if (options.hasPendingStageBoundary?.(context) === true) {
+                    lastDeferredCreateRunId = context.runId;
+                    return await throwCreateDeferral(context, STAGE_BOUNDARY_DEFER_MESSAGE, proposal);
+                  }
+                  if (options.onFastStageBoundaryDeferred !== undefined) {
+                    const active = await store.getActive(context.sessionId);
+                    const noOpenStage =
+                      active === null ||
+                      active.lifecycle !== "open" ||
+                      active.horizon === "project";
+                    if (noOpenStage) {
+                      const hasOpenProject =
+                        (active?.horizon === "project" && active.lifecycle === "open") ||
+                        (await store.list(context.sessionId)).some(
+                          (item) => item.horizon === "project" && item.lifecycle === "open"
+                        );
+                      if (hasOpenProject) {
+                        lastDeferredCreateRunId = context.runId;
+                        return await throwCreateDeferral(context, STAGE_PLANNING_DEFER_MESSAGE, proposal);
+                      }
+                    }
+                  }
+                }
+              }
+              const workspace = await store.create({ sessionId: context.sessionId, ...proposal });
               if (workspace.horizon !== "project" && workspace.lifecycle === "open") {
                 lastDeferredCreateRunId = undefined;
               }
@@ -1237,13 +1284,33 @@ export function createWorkspaceTools(
                     ? "no_active_workspace"
                     : "workspace_not_found",
                   workspaceId === undefined
-                    ? "no active workspace is selected"
+                    ? "no active workspace is selected. Use operation:list, then operation:read with workspaceId."
                     : `workspace ${workspaceId} does not exist`
                 );
               }
+              if (args.findingQuery !== undefined) {
+                const query = requiredString(args, "findingQuery").trim().toLowerCase();
+                const findingPage = optionalPositiveInteger(args, "findingPage") ?? 1;
+                const limit = optionalPositiveInteger(args, "limit") ?? 3;
+                const start = (findingPage - 1) * limit;
+                const matches = workspace.findings.filter(finding =>
+                  finding.id.toLowerCase() === query ||
+                  [finding.statement, ...finding.evidenceRefs, ...finding.assumptions ?? [], ...finding.applicability ?? []]
+                    .some(field => field.toLowerCase().includes(query))
+                ).reverse();
+                const metadata = { operation, workspaceId: workspace.workspaceId, revision: workspace.revision };
+                return completedToolResult(CONTEXT_STATE_TOOL_NAMES.workspace, {
+                  ...metadata, basis: "Historical notes, not live observations. Source claims may be unverified.",
+                  matches: matches.length, findingPage, limit, findings: matches.slice(start, start + limit),
+                  ...(start + limit < matches.length ? { nextFindingPage: findingPage + 1 } : {}),
+                }, metadata);
+              }
+              if (args.draftOnly && !workspace.lastDeferredStage) {
+                throw invalid("No deferred draft here. Use operation:read with the project workspaceId and draftOnly:true.");
+              }
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
-                workspace,
+                args.draftOnly ? workspace.lastDeferredStage : workspace,
                 {
                   operation,
                   workspaceId: workspace.workspaceId,
@@ -1361,6 +1428,7 @@ export function createWorkspaceTools(
                 addPendingQueries !== undefined ||
                 addDecisionRefs !== undefined ||
                 addEvidenceRefs !== undefined ||
+                args.clearDraft === true ||
                 addArtifactRefs !== undefined;
               if (!hasChange) {
                 throw invalid("update requires at least one change");
@@ -1380,6 +1448,7 @@ export function createWorkspaceTools(
                 workspaceId,
                 expectedRevision,
                 operationId: context.toolCallId,
+                ...(args.clearDraft === true ? { deferStage: null } : {}),
                 ...(summary === undefined ? {} : { summary }),
                 ...(parentWorkspaceId === undefined
                   ? {}

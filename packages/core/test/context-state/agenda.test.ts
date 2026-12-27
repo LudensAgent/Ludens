@@ -49,11 +49,11 @@ test("agenda tool accepts explicit edits and returns structured failures", async
   ]) assert.equal((await call(args)).metadata?.errorCode, "invalid_request", JSON.stringify(args));
 });
 
-test("default agenda limits accept 200 text and 180 note characters without truncation", async () => {
+test("default agenda limits accept 400 text and 180 note characters without truncation", async () => {
   const store = createAgendaStore();
   const [tool] = createAgendaTools({ store });
   const context = { ...testContext(), toolCallId: "call_limits" };
-  for (const [field, limit] of [["text", 200], ["note", 180]] as const) {
+  for (const [field, limit] of [["text", 400], ["note", 180]] as const) {
     assert.partialDeepStrictEqual(tool.parameters, { properties: { [field]: { maxLength: limit } } }, field);
     const value = "X".repeat(limit);
     const args = { operation: "add", text: "with note", [field]: value };
@@ -148,7 +148,7 @@ test("edits, dedup thresholds, ordering and validation survive failed requests",
   assert.equal(entries.length, 2);
   for (const run of [
     () => store.add([]), () => store.add(Array(9).fill({ text: "many" })),
-    () => store.add([{ text: " " }]), () => store.add([{ text: "X".repeat(201) }]),
+    () => store.add([{ text: " " }]), () => store.add([{ text: "X".repeat(401) }]),
     () => store.setStatus(first.id, "done", { note: "X".repeat(181) }),
     () => store.activateForWorkspace(first.id, " "), () => store.list({ limit: -1 }),
     () => store.setStatus(first.id, "invalid" as AgendaItem["status"]),

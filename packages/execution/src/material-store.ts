@@ -7,6 +7,7 @@
  * executionId; neither overwrites the other's facts.
  */
 
+import { SEQUENCE_NAMESPACE } from "@ludensagent/capabilities/resolution/fixed-description";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -1024,7 +1025,31 @@ export function createFileExecutionMaterialStore(
   });
 }
 
+/** Only a one-shot sequence exposes direct step outputs, never nested skill internals. */
+export function sequenceSteps(material: ExecutionMaterial) {
+  const { report, program } = material;
+  if (report.root.namespace !== SEQUENCE_NAMESPACE) return undefined;
+  return report.calls.filter((call) =>
+    /^root\/steps\[\d+\](?:\/then)?$/.test(call.path),
+  ).map((call) => {
+    const result = program.calls[call.path];
+    return {
+      ...call,
+      ...(result?.output === undefined ? {} : { output: result.output }),
+      ...(result?.error === undefined ? {} : { error: result.error }),
+      ...(result?.effectsKnown === undefined ? {} : { effectsKnown: result.effectsKnown }),
+    };
+  });
+}
+
 /** The report is the authoritative executable result artifact. */
 export function serializeReport(material: ExecutionMaterial): string {
-  return JSON.stringify(material.report);
+  const { report } = material;
+  const steps = sequenceSteps(material);
+  if (!steps) return JSON.stringify(report);
+  const byPath = new Map(steps.map((step) => [step.path, step]));
+  return JSON.stringify({
+    ...report,
+    calls: report.calls.map((call) => byPath.get(call.path) ?? call),
+  });
 }
