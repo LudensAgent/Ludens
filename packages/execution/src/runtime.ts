@@ -445,6 +445,8 @@ function outcomeStatus(result: {
 
 const MAX_FAILURE_DETAIL_CHARS = 1_200;
 const MAX_RUNNING_SUMMARY_CHARS = 1_200;
+/** Cap routine completed-step details so outer running wrappers stay compact. */
+const MAX_RUNNING_NORMAL_DETAIL_CHARS = 700;
 const MAX_OUTCOME_DETAIL_CHARS = 3_200;
 const MAX_MULTI_STEP_DETAIL_CHARS = 4_000;
 const MAX_OUTCOME_OUTPUT_CHARS = 1_600;
@@ -609,8 +611,15 @@ function formatMultiStepSummaries(
       Math.floor(maxTotalChars / shownCalls.length) - prefix.length - 3,
     );
     const callSummary = call.summary.trim();
-    const diagnostic = call.error === undefined ? callSummary
-      : `${call.error.code}: ${call.error.message}${call.summary === call.error.message ? "" : " · " + call.summary}`;
+    let diagnostic = callSummary;
+    if (call.error !== undefined) {
+      const errMsg = call.error.message.trim();
+      diagnostic = errMsg.includes(callSummary)
+        ? `${call.error.code}: ${errMsg}`
+        : callSummary.includes(errMsg)
+          ? `${call.error.code}: ${callSummary}`
+          : `${call.error.code}: ${errMsg} · ${callSummary}`;
+    }
     const outputBudget = share < 96
       ? 0
       : Math.min(Math.floor(share * 0.45), MAX_OUTCOME_OUTPUT_CHARS);
@@ -934,23 +943,44 @@ function summaryFor(material: ExecutionMaterial): string {
   if (!steps?.length) return running;
   // Leave room for every direct step's id and status even when individual
   // summaries are long. Do not expose nested calls or raw output payloads.
-  const share = Math.floor(900 / steps.length);
+  const prefix = `${running} Step receipts so far: `;
+  const separator = " | ";
   const entries = steps.map((step) => {
     const status = step.effectsKnown === false
       ? `${step.status} (effects unconfirmed)`
       : step.status;
     const label = `${step.callId} ${status}`;
-    const limit = Math.min(180, Math.max(32, share - label.length - 5));
-    const detail = boundedText(
-      step.error ? `${step.error.code}: ${step.error.message}` : step.summary,
-      limit,
-    );
-    return detail ? `${label}: ${detail}` : label;
+    const detail = (step.error ? `${step.error.code}: ${step.error.message}` : step.summary).trim();
+    const priority = step.error !== undefined || step.effectsKnown === false
+      || step.status === "failed" || step.status === "rejected" || step.status === "unknown";
+    return { label, detail, priority };
   });
-  return boundedText(
-    `${running} Step receipts so far: ${entries.join(" | ")}`,
-    MAX_RUNNING_SUMMARY_CHARS,
+  const overhead = prefix.length + separator.length * (entries.length - 1)
+    + entries.reduce((sum, entry) => sum + entry.label.length + (entry.detail ? 2 : 0), 0);
+  const budget = Math.max(0, MAX_RUNNING_SUMMARY_CHARS - overhead);
+  const allocate = (group: typeof entries, available: number) => {
+    let used = 0;
+    // Short entries spend only their demand. Sort each group, leaving receipt order intact.
+    group.sort((a, b) => a.detail.length - b.detail.length).forEach((entry, index) => {
+      const share = Math.ceil((available - used) / (group.length - index));
+      if (entry.detail.length > share) {
+        entry.detail = share > 1 ? `${entry.detail.slice(0, share - 1).trimEnd()}…` : "";
+      }
+      used += entry.detail.length;
+    });
+    return used;
+  };
+  // Reserve 60% for diagnostics, returning unused space in either direction.
+  const normal = entries.filter((entry) => !entry.priority);
+  const normalDemand = Math.min(
+    MAX_RUNNING_NORMAL_DETAIL_CHARS,
+    normal.reduce((sum, entry) => sum + entry.detail.length, 0),
   );
+  const priorityBudget = Math.max(Math.ceil(budget * 0.6), budget - normalDemand);
+  const used = allocate(entries.filter((entry) => entry.priority), priorityBudget);
+  allocate(normal, Math.min(budget - used, MAX_RUNNING_NORMAL_DETAIL_CHARS));
+  const summary = prefix + entries.map(({ label, detail }) => detail ? `${label}: ${detail}` : label).join(separator);
+  return boundedText(summary, MAX_RUNNING_SUMMARY_CHARS);
 }
 
 function eventTypeFor(
