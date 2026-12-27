@@ -159,8 +159,9 @@ export interface IrDescriptionOptions {
 export function irFixedDescription(
   ir: SkillIrDocument,
   refs: readonly SkillRef[] = [BASE_REF],
-  options: IrDescriptionOptions = {},
+  options: IrDescriptionOptions & { readonly root?: SkillRef } = {},
 ): FixedExecutionDescription {
+  const root = options.root ?? DERIVED_REF;
   const base = fixedDescription();
   const baseNode = base.nodes[0]! as Extract<
     FixedExecutionDescription["nodes"][number],
@@ -175,7 +176,7 @@ export function irFixedDescription(
   const maxLoopIterations = options.maxLoopIterations ?? 8;
   const maxDepth = options.maxDepth ?? 4;
   const derivedNode: FixedExecutionNode = {
-    ref: DERIVED_REF,
+    ref: root,
     kind: "derived",
     gameVersionRequirement: {
       type: "exact",
@@ -196,11 +197,11 @@ export function irFixedDescription(
   return sealDescription({
     format: "ludens.fixed-execution",
     schemaVersion: 1,
-    root: DERIVED_REF,
+    root,
     closureFingerprint: `sha256:${"e".repeat(64)}`,
     order: nodes.map((node) => node.ref),
     nodes,
-    edges: refs.map((ref) => ({ from: DERIVED_REF, to: ref })),
+    edges: refs.map((ref) => ({ from: root, to: ref })),
     inputs: options.inputs ?? {},
     environment: base.environment,
     authorization: base.authorization,

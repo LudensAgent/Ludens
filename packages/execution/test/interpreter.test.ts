@@ -7,9 +7,10 @@ import type {
   SkillIrNode,
   SkillValueExpression,
 } from "@ludensagent/capabilities/ir/types";
-import type {
-  FixedExecutionDescription,
-  FixedExecutionNode,
+import {
+  SEQUENCE_NAMESPACE,
+  type FixedExecutionDescription,
+  type FixedExecutionNode,
 } from "@ludensagent/capabilities/resolution/fixed-description";
 import {
   createExecutionMaterial,
@@ -2528,6 +2529,157 @@ test("a pending nested derived call resolves remaining paths across closures", a
     ),
   );
   await runtime.shutdown();
+});
+
+function executeOneShot(
+  ids: readonly string[],
+  invoke: NonNullable<FakeAdapterOptions["invoke"]>,
+) {
+  const ir = document({
+    type: "sequence",
+    onError: "continue",
+    steps: ids.map((id) => call(id, { id: literal(id) })),
+  });
+  return executeDerived(ir, {
+    description: irFixedDescription(ir, [BASE_REF], {
+      root: { ...DERIVED_REF, namespace: SEQUENCE_NAMESPACE },
+      maxCalls: ids.length,
+    }),
+    adapterOptions: { invoke },
+  });
+}
+
+test("one-shot failure diagnostics leave no output placeholders in a tight succeeded section", async () => {
+  const ids = Array.from({ length: 8 }, (_, i) => `s${i + 1}`);
+  const message = "denied " + "x".repeat(1_100);
+  const { runtime, executionId } = await executeOneShot(
+    ["fail", ...ids],
+    async ({ operationId, inputs }) => inputs.id === "fail"
+      ? {
+          ...completedResult(operationId),
+          status: "failed",
+          summary: message,
+          output: undefined,
+          error: { code: "blocked", message },
+        }
+      : { ...completedResult(operationId, { written: true }), summary: "saved" },
+  );
+  const status = await waitForStatus(runtime, executionId, "failed");
+  await runtime.shutdown();
+  const text = status?.summary ?? "";
+  assert.match(text, /failed \(1\/9\): \[fail: blocked: denied.*succeeded \(8\/9\):/);
+  for (const id of ids) assert.ok(text.includes(`${id}: saved`), `missing ${id}: ${text}`);
+  assert.doesNotMatch(text, /output=/);
+});
+
+test("one-shot receipts preserve readable diagnostics and compact outputs within the status budget", async () => {
+  const long = "verified ".repeat(160) + "end of report";
+  const readable = "checked ".repeat(18) + "sample complete";
+  const cases = [
+    {
+      label: "a long summary and a small output fit together",
+      count: 1,
+      summary: long,
+      output: { written: true },
+      expected: `${long} output={"written":true}`,
+    },
+    {
+      label: "a small output leaves the rest of the step for an oversized summary",
+      count: 1,
+      summary: "a".repeat(2_000),
+      output: { written: true },
+      // The 1,779-character share includes 24 characters for the space and output.
+      expected: `${"a".repeat(1_752)}... output={"written":true}`,
+    },
+    {
+      label: "eight steps keep each summary and the numeric fact after an oversized field",
+      count: 8,
+      summary: readable,
+      output: { details: "x".repeat(1_300), total: 43 },
+      expected: `${readable} output={"total":43} (+1 field omitted)`,
+    },
+    {
+      label: "when both are large the diagnostic keeps 60% and the output keeps its id and count",
+      count: 8,
+      summary: "d".repeat(500),
+      output: { details: "x".repeat(1_300), id: "q".repeat(58), total: 43 },
+      // Of 216 characters, 129 go to the diagnostic including its ellipsis.
+      expected: `${"d".repeat(126)}... output={"id":"${"q".repeat(58)}","total":43}`,
+    },
+  ];
+  for (const { label, count, summary, output, expected } of cases) {
+    const ids = Array.from({ length: count }, (_, i) => `s${i + 1}`);
+    const { runtime, executionId } = await executeOneShot(ids, async ({ operationId }) => ({
+      ...completedResult(operationId, output),
+      summary,
+    }));
+    const status = await waitForStatus(runtime, executionId, "completed");
+    await runtime.shutdown();
+    const text = status?.summary ?? "";
+    assert.ok(text.length <= 2_000, `${label}: ${text.length} characters`);
+    for (const id of ids) {
+      assert.ok(text.includes(`${id}: ${expected}`), `${label}, step ${id}: ${text}`);
+    }
+  }
+});
+
+test("one-shot steps with long ids cannot squeeze a neighboring output into a placeholder", async () => {
+  const longIds = Array.from({ length: 11 }, (_, i) => `step_${i}`.padEnd(64, "x"));
+  const summary = "s".repeat(75);
+  const { runtime, executionId } = await executeOneShot(
+    ["a", ...longIds],
+    async ({ operationId, inputs }) => ({
+      ...completedResult(operationId),
+      summary: inputs.id === "a" ? summary : "checked ".repeat(40),
+      output: inputs.id === longIds[0] ? undefined : { written: true },
+    }),
+  );
+  const status = await waitForStatus(runtime, executionId, "completed");
+  await runtime.shutdown();
+  const text = status?.summary ?? "";
+  assert.ok(text.includes(`a: ${summary} output={"written":true}`), text);
+  assert.doesNotMatch(text, /output=\.{3}/);
+  assert.equal(text.match(/output=/g)?.length, 1, text);
+});
+
+test("a running 16-step one-shot receipt bounds long entries and omits separators for empty details", async () => {
+  const longIds = Array.from({ length: 12 }, (_, i) => `step_${i}`.padEnd(64, "x"));
+  const ids = ["empty", "blank", "attempt", ...longIds, "pending"];
+  let entered!: () => void;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { entered = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const { runtime, executionId } = await executeOneShot(ids, async ({ operationId, inputs }) => {
+    if (inputs.id === "pending") {
+      entered();
+      await gate;
+    }
+    const result = completedResult(operationId, { result: "raw-only" });
+    if (inputs.id === "attempt") {
+      return {
+        ...result,
+        status: "rejected",
+        effectsKnown: false,
+        error: { code: "denied", message: "limit reached" },
+      };
+    }
+    return {
+      ...result,
+      summary: inputs.id === "empty" ? "" : inputs.id === "blank" ? "   " : "checked ".repeat(40),
+    };
+  });
+  await pending;
+  const running = await runtime.getStatus(executionId);
+  release();
+  await waitForStatus(runtime, executionId, "failed");
+  await runtime.shutdown();
+  assert.equal(running?.status, "running");
+  const text = running.summary;
+  assert.ok(text.length <= 1_200, `running receipt has ${text.length} characters`);
+  assert.match(text, /Step receipts so far: empty completed \| blank completed \| attempt rejected/);
+  assert.match(text, /attempt rejected \(effects unconfirmed\): denied: limit reached/);
+  assert.match(text, /step_0x+ completed: checked/);
+  assert.doesNotMatch(text, /raw-only|pending/);
 });
 
 test("multi-step sequence terminal summary allocates dynamic water-filling budgets and shows up to 12 steps", async () => {

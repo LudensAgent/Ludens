@@ -444,6 +444,7 @@ function outcomeStatus(result: {
 }
 
 const MAX_FAILURE_DETAIL_CHARS = 1_200;
+const MAX_RUNNING_SUMMARY_CHARS = 1_200;
 const MAX_OUTCOME_DETAIL_CHARS = 3_200;
 const MAX_MULTI_STEP_DETAIL_CHARS = 4_000;
 const MAX_OUTCOME_OUTPUT_CHARS = 1_600;
@@ -498,11 +499,14 @@ function safeJsonStringify(value: unknown): string | undefined {
 function compactVerifiedOutput(
   output: unknown,
   includedSummary = "",
-  maxChars = MAX_OUTCOME_OUTPUT_CHARS,
+  maxChars = Infinity,
 ): string {
-  if (output === undefined) {
+  if (maxChars < 16 || output === undefined) {
     return "";
   }
+  // The payload has its own cap. A step's budget also includes the label and omission note.
+  const prefix = "output=";
+  const payloadLimit = Math.min(MAX_OUTCOME_OUTPUT_CHARS, maxChars - prefix.length);
   const effectiveOutput =
     isPlainObject(output) &&
     includedSummary.length > 0 &&
@@ -518,8 +522,8 @@ function compactVerifiedOutput(
   if (raw === undefined || raw === "{}") {
     return "";
   }
-  if (raw.length <= maxChars) {
-    return `output=${raw}`;
+  if (raw.length <= payloadLimit) {
+    return prefix + raw;
   }
   if (isPlainObject(effectiveOutput)) {
     const definedEntries = Object.entries(effectiveOutput).filter(
@@ -537,7 +541,7 @@ function compactVerifiedOutput(
     for (const [key, value] of orderedEntries) {
       const candidate = { ...kept, [key]: value };
       const encoded = safeJsonStringify(candidate);
-      if (encoded === undefined || encoded.length > maxChars) {
+      if (encoded === undefined || encoded.length > payloadLimit) {
         continue;
       }
       kept[key] = value;
@@ -552,10 +556,11 @@ function compactVerifiedOutput(
         omitted > 0
           ? ` (+${omitted} ${omitted === 1 ? "field" : "fields"} omitted)`
           : "";
-      return `output=${JSON.stringify(kept)}${suffix}`;
+      const compact = prefix + JSON.stringify(kept);
+      return compact.length + suffix.length <= maxChars ? compact + suffix : compact;
     }
   }
-  return `output=${boundedText(raw, maxChars)}`;
+  return prefix + boundedText(raw, payloadLimit);
 }
 
 function verifiedOutcomeOutput(material: ExecutionMaterial): unknown {
@@ -588,6 +593,9 @@ function formatMultiStepSummaries(
   maxTotalChars = MAX_MULTI_STEP_DETAIL_CHARS - 64,
 ): string {
   const shownCalls = calls.slice(0, MAX_MULTI_STEP_SHOWN_CALLS);
+  // Keep summary-only lists flexible. Once outputs are packed, a longer
+  // neighboring label must not force a second cut through those outputs.
+  const hasStepOutputs = shownCalls.some((call) => call.output !== undefined);
   const overflowEntry =
     calls.length > MAX_MULTI_STEP_SHOWN_CALLS
       ? `+${calls.length - MAX_MULTI_STEP_SHOWN_CALLS} more`
@@ -596,15 +604,29 @@ function formatMultiStepSummaries(
     const status = call.status === "unknown" || call.status === "cancelled" ? call.status + " " : "";
     const effects = call.effectsKnown === false ? "(effects unconfirmed) " : "";
     const prefix = `${call.callId}: ${status}${effects}`;
-    const share = Math.floor(maxTotalChars / shownCalls.length) - prefix.length - 3;
-    const diagnostic = call.error === undefined ? call.summary.trim()
-      : `${call.error.code}: ${call.error.message}${call.summary === call.error.message ? "" : " · " + call.summary}`;
-    const text = call.output === undefined
-      ? diagnostic
-      : boundedText(diagnostic, Math.max(0, Math.floor(share / 2)));
-    const output = compactVerifiedOutput(
-      call.output, call.summary.trim(), Math.max(0, share - text.length - 40),
+    const share = Math.max(
+      0,
+      Math.floor(maxTotalChars / shownCalls.length) - prefix.length - 3,
     );
+    const callSummary = call.summary.trim();
+    const diagnostic = call.error === undefined ? callSummary
+      : `${call.error.code}: ${call.error.message}${call.summary === call.error.message ? "" : " · " + call.summary}`;
+    const outputBudget = share < 96
+      ? 0
+      : Math.min(Math.floor(share * 0.45), MAX_OUTCOME_OUTPUT_CHARS);
+    let text = diagnostic;
+    let output = compactVerifiedOutput(call.output, callSummary, outputBudget);
+    const outputCost = output ? output.length + 1 : 0;
+    if (hasStepOutputs && diagnostic.length + outputCost > share) {
+      if (outputCost <= Math.floor(share * 0.35)) {
+        text = boundedText(diagnostic, share - outputCost);
+      } else {
+        text = boundedText(diagnostic, Math.floor(share * 0.6));
+        output = compactVerifiedOutput(
+          call.output, callSummary, share - text.length - 1,
+        );
+      }
+    }
     const summary = [text, output].filter(Boolean).join(" ");
     const isFinal = index === shownCalls.length - 1;
     const demand = isFinal
@@ -917,12 +939,18 @@ function summaryFor(material: ExecutionMaterial): string {
     const status = step.effectsKnown === false
       ? `${step.status} (effects unconfirmed)`
       : step.status;
-    const label = `${step.callId} ${status}: `;
-    const detail = step.error ? `${step.error.code}: ${step.error.message}` : step.summary;
-    const limit = Math.min(180, Math.max(32, share - label.length - 3));
-    return label + boundedText(detail, limit);
+    const label = `${step.callId} ${status}`;
+    const limit = Math.min(180, Math.max(32, share - label.length - 5));
+    const detail = boundedText(
+      step.error ? `${step.error.code}: ${step.error.message}` : step.summary,
+      limit,
+    );
+    return detail ? `${label}: ${detail}` : label;
   });
-  return `${running} Step receipts so far: ${entries.join(" | ")}`;
+  return boundedText(
+    `${running} Step receipts so far: ${entries.join(" | ")}`,
+    MAX_RUNNING_SUMMARY_CHARS,
+  );
 }
 
 function eventTypeFor(
