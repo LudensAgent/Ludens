@@ -998,6 +998,15 @@ export function createWorkspaceTools(
   let lastDeferredClose:
     | { readonly workspaceId: string; readonly revision: number; readonly runId: string }
     | undefined;
+  const resolveDraftProject = async (sessionId: SessionId, parentWorkspaceId?: string) => {
+    const parent = parentWorkspaceId === undefined
+      ? await store.getActive(sessionId)
+      : await store.get(sessionId, parentWorkspaceId);
+    if (parent?.horizon === "project" && parent.lifecycle === "open") return parent;
+    if (parentWorkspaceId !== undefined) return;
+    const projects = (await store.list(sessionId)).filter(item => item.horizon === "project" && item.lifecycle === "open");
+    if (projects.length === 1) return store.get(sessionId, projects[0].workspaceId);
+  };
   const throwCreateDeferral = async (
     context: ToolCallContext,
     initialMessage: string,
@@ -1010,14 +1019,7 @@ export function createWorkspaceTools(
     }
     const { projects } = sameRunCreateDeferral;
     options.onFastStageBoundaryDeferred?.(context, "create");
-    const parent = proposal.parentWorkspaceId === undefined
-      ? await store.getActive(context.sessionId)
-      : await store.get(context.sessionId, proposal.parentWorkspaceId);
-    let project = parent?.horizon === "project" && parent.lifecycle === "open" ? parent : undefined;
-    if (!project && proposal.parentWorkspaceId === undefined) {
-      const projects = (await store.list(context.sessionId)).filter(item => item.horizon === "project" && item.lifecycle === "open");
-      if (projects.length === 1) project = await store.get(context.sessionId, projects[0].workspaceId) ?? undefined;
-    }
+    const project = await resolveDraftProject(context.sessionId, proposal.parentWorkspaceId);
     if (!project) {
       const reason = repeated ? STAGE_BOUNDARY_REPEAT_DEFER_MESSAGE : initialMessage;
       throw invalid(`${reason} Draft not saved. No unambiguous open project. Supply parentWorkspaceId on create.`);
@@ -1228,9 +1230,19 @@ export function createWorkspaceTools(
                   }
                 }
               }
+              // Resolve before create changes the active workspace, without assigning an implicit parent.
+              const draftProject = horizon !== "project" && parentWorkspaceId === undefined
+                ? await resolveDraftProject(context.sessionId)
+                : undefined;
               const workspace = await store.create({ sessionId: context.sessionId, ...proposal });
               if (workspace.horizon !== "project" && workspace.lifecycle === "open") {
                 lastDeferredCreateRunId = undefined;
+                if (draftProject?.lastDeferredStage) {
+                  await store.update({
+                    sessionId: context.sessionId, workspaceId: draftProject.workspaceId, expectedRevision: draftProject.revision,
+                    operationId: `clear-draft:${workspace.workspaceId}`, deferStage: null,
+                  });
+                }
               }
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,

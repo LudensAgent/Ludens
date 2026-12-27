@@ -973,6 +973,69 @@ test("fast planning deferral keeps a reviewable proposal across sessions without
   assert.equal((await review.handler(inspect, { ...resumed, sessionId: "ses_3" })).status, "failed");
   assert.equal((await review.handler(proposal, { ...resumed, toolCallId: "explicit" })).status, "completed");
   assert.equal((await store.getActive(resumed.sessionId))?.goal, "Survey #154");
+  assert.match((await review.handler(inspect, resumed)).content, /No deferred draft/);
+});
+
+test("stage creation clears only the explicit or unambiguous project's draft after success", async () => {
+  for (const [scope, horizon, expectedDraft] of [
+    ["explicit", undefined, undefined],
+    ["single", "stage", undefined],
+    ["single", undefined, undefined],
+    ["active", "stage", undefined],
+    ["ambiguous", "stage", "Survey"],
+  ] as const) {
+    const label = `${scope}, horizon=${horizon}`;
+    const { store, tool } = toolOf({ maxStageChecklistItems: 1 });
+    const { workspaceId } = await store.create({ sessionId: SESSION, horizon: "project", select: scope === "active" });
+    const [fast] = createWorkspaceTools({
+      store, limits: DEFAULT_WORKING_CONTEXT_LIMITS, currentFacts: () => ({ reasoningMode: "fast" }),
+      deferSameRunStageCreate: () => true, onFastStageBoundaryDeferred: () => {},
+    });
+    const parentWorkspaceId = scope === "explicit" ? workspaceId : undefined;
+    const request = {
+      operation: "create", goal: "Survey", parentWorkspaceId,
+      ...(horizon === undefined ? {} : { horizon }),
+    };
+    const deferred = await fast.handler(request, contextOf("defer"));
+    assert.match(deferred.content, /Unexecuted draft stored/, label);
+    if (scope !== "single") await store.create({ sessionId: SESSION, horizon: "project", select: false });
+    const next = { ...contextOf("create"), runId: "run_2" };
+    const failed = await tool.handler({ ...request, horizon: "stage", checklist: ["A", "B"] }, { ...next, toolCallId: "invalid" });
+    assert.equal(failed.status, "failed", label);
+    assert.equal((await store.get(SESSION, workspaceId))?.lastDeferredStage?.label, "Survey", label);
+    const result = await tool.handler(request, next);
+    assert.equal(result.status, "completed", `${label}: ${result.content}`);
+    const stage = await store.getActive(SESSION);
+    assert.equal(stage?.goal, "Survey", label);
+    assert.equal(stage.parentWorkspaceId, parentWorkspaceId, label);
+    const project = await store.get(SESSION, workspaceId);
+    assert.ok(project, label);
+    if (expectedDraft === undefined) assert.equal(project.lastDeferredStage, undefined, label);
+    else assert.equal(project.lastDeferredStage?.label, expectedDraft, label);
+  }
+});
+
+test("project drafts survive suspension and are discarded on close with or without a content update", async () => {
+  for (const [label, close] of [
+    ["lifecycle only", { operation: "close" }],
+    ["with summary", { operation: "update", lifecycle: "closed", summary: "Reviewed" }],
+  ] as const) {
+    const { store, tool } = toolOf();
+    const { workspaceId } = await store.create({ sessionId: SESSION, horizon: "project" });
+    await store.update({
+      sessionId: SESSION, workspaceId, expectedRevision: 1, operationId: "defer",
+      deferStage: { label: "Survey", request: { operation: "create", horizon: "stage", goal: "Survey" } },
+    });
+    const suspended = await store.setLifecycle({
+      sessionId: SESSION, workspaceId, expectedRevision: 2, operationId: "pause", lifecycle: "suspended",
+    });
+    assert.equal(suspended.lastDeferredStage?.label, "Survey", label);
+    const result = await tool.handler({ ...close, workspaceId, expectedRevision: 3 }, contextOf("close"));
+    assert.equal(result.status, "completed", `${label}: ${result.content}`);
+    const closed = await store.get(SESSION, workspaceId);
+    assert.equal(closed?.lifecycle, "closed", label);
+    assert.equal(closed.lastDeferredStage, undefined, label);
+  }
 });
 
 test("a deferred draft can be scoped after an ambiguous attempt, cancelled and explicitly cleared", async () => {
@@ -1017,17 +1080,26 @@ test("a deferred draft can be scoped after an ambiguous attempt, cancelled and e
 test("a deferred draft for an explicit project does not suppress another active project's draft", async () => {
   const { store } = toolOf();
   const active = await store.create({ sessionId: SESSION, horizon: "project", goal: "North" });
-  const other = await store.create({ sessionId: SESSION, horizon: "project", goal: "South", select: false });
   const [fast] = createWorkspaceTools({
     store, limits: DEFAULT_WORKING_CONTEXT_LIMITS, currentFacts: () => ({ reasoningMode: "fast" }),
     deferSameRunStageCreate: () => true, onFastStageBoundaryDeferred: () => {},
   });
   const request = { operation: "create", horizon: "stage" };
+  const missing = await fast.handler({ ...request, parentWorkspaceId: "ws_missing" }, contextOf("missing"));
+  assert.match(missing.content, /Draft not saved/);
+  assert.equal((await store.get(SESSION, active.workspaceId))?.lastDeferredStage, undefined);
+  const other = await store.create({ sessionId: SESSION, horizon: "project", goal: "South", select: false });
   await fast.handler({ ...request, parentWorkspaceId: other.workspaceId, goal: "B" }, contextOf("other"));
   const result = await fast.handler({ ...request, goal: "A" }, contextOf("implicit"));
   assert.match(result.content, /Unexecuted draft stored/);
   assert.equal((await store.get(SESSION, active.workspaceId))?.lastDeferredStage?.label, "A");
   assert.equal((await store.get(SESSION, other.workspaceId))?.lastDeferredStage?.label, "B");
+  await store.create({ sessionId: SESSION, horizon: "stage", parentWorkspaceId: other.workspaceId, goal: "Revised B" });
+  const parent = await store.get(SESSION, other.workspaceId);
+  assert.ok(parent);
+  assert.equal(parent.lastDeferredStage, undefined);
+  assert.equal(parent.revision, 3);
+  assert.equal((await store.get(SESSION, active.workspaceId))?.lastDeferredStage?.label, "A");
 });
 
 test("workspace tool escalates repeated same-run stage creation after fast stage close", async () => {

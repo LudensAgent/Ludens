@@ -55,6 +55,7 @@ import {
 // Leave room for the status, report header and cursor below the live
 // session's 16,384-character artifact projection threshold.
 const INLINE_REPORT_BYTES = 12_000;
+const INLINE_AUTO_REPORT_BYTES = 4_000;
 
 function nextPageHint(executionId: string, cursor: string): string {
   return `Continue with ${SKILL_RESULT_TOOL_NAME}({ executionId: ${JSON.stringify(executionId)}, cursor: ${JSON.stringify(cursor)}, includeContinuation: true }).`;
@@ -943,7 +944,7 @@ export function createSkillExecutionTools(
         const executionId = result.externalExecutionId;
         const page = await options.runtime.readResult({
           executionId, sessionId: context.sessionId, binding: options.adapter.binding,
-          maxBytes: INLINE_REPORT_BYTES,
+          maxBytes: INLINE_AUTO_REPORT_BYTES,
         }).catch(() => undefined);
         if (page?.status !== "completed") {
           return { ...result, content: `${result.content} Full query details unavailable on this read.` };
@@ -951,7 +952,7 @@ export function createSkillExecutionTools(
         if (page.cursor !== undefined) {
           return {
             ...result,
-            content: `${result.content}\nReport page (partial, ${page.byteLength}/${page.totalBytes} bytes):\n${page.content}\n${nextPageHint(executionId, page.cursor)}`,
+            content: `${result.content}\nFull report is ${page.totalBytes} bytes; read pages with ${SKILL_RESULT_TOOL_NAME}({ executionId: ${JSON.stringify(executionId)}, includeContinuation: true }).`,
           };
         }
         const report: unknown = JSON.parse(page.content);
@@ -1408,6 +1409,7 @@ export function createSkillExecutionTools(
       name: SKILL_SEQUENCE_TOOL_NAME,
       description:
         `Run 1-16 ordered Skills without a model turn between steps. Defaults to onError: '${defaultSequenceOnError}'. ` +
+        "onError: 'continue' runs remaining independent steps after a failure, while onError: 'stop' halts dependent chains at the first failure. " +
         'Use {"$from":{"step":"<id>","path":"<field>"}} for prior outputs. A failed step cannot supply inputs. ' +
         "Use when for guards. replaceActive cancels and replaces an in-flight execution.",
       parameters: {

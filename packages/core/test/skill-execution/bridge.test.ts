@@ -574,6 +574,9 @@ test("stable tools resolve, persist material before P6, and report", async () =>
     SKILL_CANCEL_TOOL_NAME,
     SKILL_RESULT_TOOL_NAME,
   ]);
+  const sequence = tool(value.tools, SKILL_SEQUENCE_TOOL_NAME);
+  assert.match(sequence.description, /onError: 'continue'.*remaining independent steps after a failure/);
+  assert.match(sequence.description, /onError: 'stop'.*dependent chains at the first failure/);
   const execute = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
   assert.equal(execute.executionMode, "long_running");
   assert.equal(execute.externalExecutionOwner, "p6");
@@ -2945,8 +2948,15 @@ test("read-only query keeps completion evidence when report retrieval fails", as
   }
 });
 
-test("read-only query returns the stored facts or an explicit report continuation on the first call", async () => {
-  for (const [label, size] of [["fits", 3_000], ["oversized", 70_000]] as const) {
+test("read-only queries inline complete small reports and leave larger pages for skill__result", async () => {
+  for (const [label, reportBytes] of [
+    ["at the inline limit", 4_000],
+    ["one byte over", 4_001],
+    ["multiple pages", 71_739],
+  ] as const) {
+    // This fixture's serialized report is 1,739 UTF-8 bytes before the ASCII notes.
+    const notes = "x".repeat(reportBytes - 1_739);
+    const output = { section: "sites", items: [{ id: 1, notes }, { id: 2, name: "温州" }] };
     const value = fixture({
       bindingReadOnly: true,
       terminalWaitMs: 2_000,
@@ -2954,7 +2964,7 @@ test("read-only query returns the stored facts or an explicit report continuatio
       invoke: async (request) => ({
         ...completedResult(request),
         summary: "two visible sites",
-        output: { section: "sites", items: [{ id: 1, notes: "x".repeat(size) }, { id: 2, name: "温州" }] },
+        output,
       }),
     });
     try {
@@ -2963,36 +2973,39 @@ test("read-only query returns the stored facts or an explicit report continuatio
       );
       assert.equal(result.status, "completed", label);
       assert.match(result.content, /two visible sites/, label);
-      assert.match(result.content, /"items":\[\{"id":1/, label);
-      if (label === "fits") {
-        assert.match(result.content, /"id":2,"name":"温州"/);
-        assert.doesNotMatch(result.content, /field omitted/);
+      const request = { executionId: result.externalExecutionId, includeContinuation: true };
+      const resultTool = tool(value.tools, SKILL_RESULT_TOOL_NAME);
+      let page = await resultTool.handler(request, context());
+      assert.equal(page.metadata?.totalBytes, reportBytes, label);
+      if (reportBytes === 4_000) {
+        assert.ok(result.content.endsWith(`\nFull query output=${JSON.stringify(output)}`), label);
+        assert.doesNotMatch(result.content, /fields? omitted|Full report is/, label);
       } else {
-        assert.ok(result.content.length < 16_384, "keep query text and cursor inline in live projection");
-        const cursor = /cursor: "([^"]+)"/.exec(result.content)?.[1];
-        assert.ok(cursor, "the model must see the continuation, not just tool metadata");
-        const resultTool = tool(value.tools, SKILL_RESULT_TOOL_NAME);
-        const more = await resultTool.handler(
-          { executionId: result.externalExecutionId, cursor, includeContinuation: true }, context(),
-        );
-        const continuation = /cursor: "([^"]+)"/.exec(more.content)?.[1];
-        assert.ok(continuation, "each subsequent page must expose its next cursor");
-        assert.notEqual(continuation, cursor);
-        assert.ok(more.content.length < 16_384, "continuation must also stay inline");
-        let remaining: string | undefined = continuation;
-        let text = more.content;
-        for (let i = 0; i < 10 && remaining; i++) {
-          const next = await resultTool.handler(
-            { executionId: result.externalExecutionId, cursor: remaining, maxBytes: 64_000, includeContinuation: true }, context(),
-          );
-          assert.equal(next.status, "completed");
-          assert.ok(next.content.length < 16_384, "explicit page requests with hints must stay inline");
-          remaining = /cursor: "([^"]+)"/.exec(next.content)?.[1];
-          text += next.content;
-        }
-        assert.equal(remaining, undefined, "report must reach the final page");
-        assert.match(text, /温州/);
+        assert.ok(result.content.endsWith(
+          `\nFull report is ${reportBytes} bytes; read pages with skill__result({ executionId: "exec-1", includeContinuation: true }).`,
+        ), label);
+        assert.doesNotMatch(result.content, /Full query output=|Report page|"items"|"budgetGranted"|cursor:/, label);
+        assert.ok(result.content.length < 1_000, label);
       }
+      let report = "";
+      for (let i = 0; i < 10; i++) {
+        assert.equal(page.status, "completed", label);
+        assert.ok(page.content.length < 16_384, `${label}: explicit pages must stay inline`);
+        const [body, hint] = page.content.split("\n");
+        report += body;
+        const cursor: string | undefined = /cursor: "([^"]+)"/.exec(hint ?? "")?.[1];
+        assert.equal(cursor, page.metadata?.cursor, label);
+        if (cursor === undefined) {
+          assert.equal(hint, undefined, label);
+          break;
+        }
+        assert.equal(Buffer.byteLength(body), 12_000, label);
+        assert.equal(hint, `Continue with skill__result({ executionId: "exec-1", cursor: "${cursor}", includeContinuation: true }).`, label);
+        page = await resultTool.handler({ ...request, cursor, maxBytes: 64_000 }, context());
+      }
+      assert.equal(page.metadata?.cursor, undefined, `${label}: report must reach the final page`);
+      assert.equal(Buffer.byteLength(report), reportBytes, label);
+      assert.deepEqual(JSON.parse(report).output, output, label);
       assert.equal(value.invocations.length, 1, label);
     } finally {
       await value.execution.shutdown();
