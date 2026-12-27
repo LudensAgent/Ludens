@@ -2642,18 +2642,102 @@ test("one-shot steps with long ids cannot squeeze a neighboring output into a pl
   assert.equal(text.match(/output=/g)?.length, 1, text);
 });
 
-test("a running 16-step one-shot receipt bounds long entries and omits separators for empty details", async () => {
-  const longIds = Array.from({ length: 12 }, (_, i) => `step_${i}`.padEnd(64, "x"));
-  const ids = ["empty", "blank", "attempt", ...longIds, "pending"];
+async function runningOneShotSummary(
+  ids: readonly string[],
+  invoke: NonNullable<FakeAdapterOptions["invoke"]>,
+  terminal: "completed" | "failed" | "unknown" = "failed",
+) {
   let entered!: () => void;
   let release!: () => void;
   const pending = new Promise<void>((resolve) => { entered = resolve; });
   const gate = new Promise<void>((resolve) => { release = resolve; });
-  const { runtime, executionId } = await executeOneShot(ids, async ({ operationId, inputs }) => {
-    if (inputs.id === "pending") {
-      entered();
-      await gate;
-    }
+  const { runtime, executionId } = await executeOneShot([...ids, "pending"], async (request) => {
+    if (request.inputs.id !== "pending") return invoke(request);
+    entered();
+    await gate;
+    return completedResult(request.operationId);
+  });
+  await pending;
+  const running = await runtime.getStatus(executionId);
+  release();
+  await waitForStatus(runtime, executionId, terminal);
+  await runtime.shutdown();
+  assert.equal(running?.status, "running");
+  return running.summary;
+}
+
+test("running one-shot receipts keep complete failure reasons when they fit", async () => {
+  const cases = [
+    { label: "single failure", ids: ["attempt"], padding: 370, prior: "" },
+    { label: "short success", ids: ["read", "attempt"], padding: 400, prior: "read completed: ready | " },
+    { label: "unused success share", ids: ["read", "attempt"], padding: 970, prior: "read completed: ready | " },
+    { label: "short failure", ids: ["check", "attempt"], padding: 970, prior: "check rejected: busy | " },
+  ];
+  for (const { label, ids, padding, prior } of cases) {
+    const message = `resource limits: ${"x".repeat(padding)} base cost: 500 unity, 500 alloys`;
+    const text = await runningOneShotSummary(ids, async ({ operationId, inputs }) => {
+      const result = completedResult(operationId, { result: "raw-only" });
+      if (inputs.id === "read") return { ...result, summary: "ready" };
+      if (inputs.id === "check") return { ...result, status: "rejected", summary: "busy" };
+      return {
+        ...result,
+        status: "failed",
+        summary: `the game rejected the order: ${message}`,
+        error: { code: "denied", message },
+      };
+    });
+    assert.ok(text.endsWith(`Step receipts so far: ${prior}attempt failed: denied: ${message}`), `${label}: ${text}`);
+    assert.ok(text.length <= 1_200, `${label}: ${text.length} characters`);
+    assert.doesNotMatch(text, /raw-only|pending|the game rejected/, label);
+  }
+});
+
+test("running one-shot receipts prioritize diagnostics in either step order under pressure", async () => {
+  const read = "read".padEnd(64, "s");
+  const attempt = "attempt".padEnd(64, "f");
+  const failure = `${"d".repeat(470)} base cost: 500 unity, 500 alloys`;
+  const cases = [
+    {
+      label: "failure fits after shortening a verbose success", ids: [read, attempt],
+      result: { status: "failed", error: { code: "denied", message: failure } },
+      expected: `failed: denied: ${failure}`, terminal: "failed",
+    },
+    {
+      // The two 64-character ids leave 981 detail characters, so at least 589 go to the failure.
+      label: "failure before success", ids: [attempt, read],
+      result: { status: "failed" }, expected: `failed: ${"d".repeat(588)}`, terminal: "failed",
+    },
+    {
+      label: "rejection without an error object", ids: [read, attempt],
+      result: { status: "rejected" }, expected: `rejected: ${"d".repeat(587)}`, terminal: "failed",
+    },
+    {
+      label: "unknown outcome", ids: [read, attempt],
+      result: { status: "unknown" }, expected: `unknown: ${"d".repeat(587)}`, terminal: "unknown",
+    },
+    {
+      label: "unconfirmed effects", ids: [read, attempt],
+      result: { status: "completed", effectsKnown: false },
+      expected: `completed (effects unconfirmed): ${"d".repeat(573)}`, terminal: "completed",
+    },
+  ] as const;
+  for (const { label, ids, result, expected, terminal } of cases) {
+    const text = await runningOneShotSummary(ids, async ({ operationId, inputs }) => ({
+      ...completedResult(operationId, { result: "raw-only" }),
+      ...(inputs.id === attempt ? result : {}),
+      summary: inputs.id === attempt ? "d".repeat(600) : "s".repeat(500),
+    }), terminal);
+    assert.ok(text.includes(`${attempt} ${expected}`), `${label}: ${text}`);
+    assert.ok(text.includes(`${read} completed: ${"s".repeat(350)}`), `${label}: ${text}`);
+    assert.ok(text.length <= 1_200, `${label}: ${text.length} characters`);
+    assert.doesNotMatch(text, /raw-only|pending/, label);
+  }
+});
+
+test("a running 16-step one-shot receipt bounds long entries and omits separators for empty details", async () => {
+  const longIds = Array.from({ length: 12 }, (_, i) => `step_${i}`.padEnd(64, "x"));
+  const ids = ["empty", "blank", "attempt", ...longIds];
+  const text = await runningOneShotSummary(ids, async ({ operationId, inputs }) => {
     const result = completedResult(operationId, { result: "raw-only" });
     if (inputs.id === "attempt") {
       return {
@@ -2668,18 +2752,108 @@ test("a running 16-step one-shot receipt bounds long entries and omits separator
       summary: inputs.id === "empty" ? "" : inputs.id === "blank" ? "   " : "checked ".repeat(40),
     };
   });
-  await pending;
-  const running = await runtime.getStatus(executionId);
-  release();
-  await waitForStatus(runtime, executionId, "failed");
-  await runtime.shutdown();
-  assert.equal(running?.status, "running");
-  const text = running.summary;
   assert.ok(text.length <= 1_200, `running receipt has ${text.length} characters`);
   assert.match(text, /Step receipts so far: empty completed \| blank completed \| attempt rejected/);
   assert.match(text, /attempt rejected \(effects unconfirmed\): denied: limit reached/);
   assert.match(text, /step_0x+ completed: checked/);
+  for (const id of longIds) {
+    assert.ok(text.includes(`${id} completed`), `missing ${id}: ${text}`);
+  }
   assert.doesNotMatch(text, /raw-only|pending/);
+});
+
+test("running one-shot receipts bound routine chatter and extreme label overflow", async () => {
+  const chatterIds = ["observed", "attempt", "alpha", "beta", "gamma", "delta", "epsilon"];
+  const chatter = await runningOneShotSummary(chatterIds, async ({ operationId, inputs }) => {
+    const result = completedResult(operationId, { result: "raw-only" });
+    if (inputs.id === "attempt") {
+      return { ...result, status: "rejected", summary: "not admitted", error: { code: "denied", message: "required 3, available 2" } };
+    }
+    return { ...result, summary: "checked ".repeat(40) };
+  });
+  assert.ok(chatter.length <= 1_050, `routine chatter receipt should leave wrapper headroom, got ${chatter.length}`);
+  assert.match(chatter, /attempt rejected: denied: required 3, available 2/);
+  for (const id of chatterIds) {
+    assert.ok(chatter.includes(`${id} `), `missing ${id}: ${chatter}`);
+  }
+  assert.doesNotMatch(chatter, /raw-only|pending/);
+
+  const overflowIds = Array.from({ length: 16 }, (_, i) => `step_${i}`.padEnd(64, "x"));
+  const overflow = await runningOneShotSummary(overflowIds, async ({ operationId }) => ({
+    ...completedResult(operationId, { result: "raw-only" }),
+    summary: "long observation ".repeat(60),
+  }), "completed");
+  assert.ok(overflow.length <= 1_200, `overflow receipt has ${overflow.length} characters`);
+  assert.match(overflow, /step_0x+ completed \| step_1x+ completed/);
+  assert.doesNotMatch(overflow, /long observation|raw-only|pending/);
+});
+
+test("multi-step sequence terminal summary deduplicates redundant error and summary text", async () => {
+  const detail = "insufficient alloys; base cost: 500 unity, 500 alloys";
+  const cases = [
+    {
+      label: "summary wraps error.message",
+      error: { code: "denied", message: detail },
+      summary: `the game rejected the order: ${detail}`,
+      expected: `attempt: denied: the game rejected the order: ${detail}`,
+      forbidden: " · ",
+      repeatNeedle: detail,
+    },
+    {
+      label: "error.message contains summary",
+      error: { code: "denied", message: `cannot build Dyson Swarm: ${detail}` },
+      summary: "cannot build Dyson Swarm",
+      expected: `attempt: denied: cannot build Dyson Swarm: ${detail}`,
+      forbidden: " · ",
+      repeatNeedle: "cannot build Dyson Swarm",
+    },
+    {
+      label: "error.message equals trimmed summary",
+      error: { code: "denied", message: "  limit reached  " },
+      summary: "limit reached",
+      expected: "attempt: denied: limit reached",
+      forbidden: " · ",
+      repeatNeedle: "limit reached",
+    },
+    {
+      label: "blank summary with error",
+      error: { code: "denied", message: "limit reached" },
+      summary: "   ",
+      expected: "attempt: denied: limit reached",
+      forbidden: " · ",
+      repeatNeedle: "limit reached",
+    },
+    {
+      label: "distinct summary preserved after middot",
+      error: { code: "denied", message: "missing alloys" },
+      summary: "build aborted at stage 2",
+      expected: "attempt: denied: missing alloys · build aborted at stage 2",
+      forbidden: undefined,
+      repeatNeedle: "missing alloys",
+    },
+  ] as const;
+
+  for (const entry of cases) {
+    const { runtime, executionId } = await executeOneShot(
+      ["probe", "attempt"],
+      async ({ operationId, inputs }) => {
+        const result = completedResult(operationId);
+        if (inputs.id === "probe") return { ...result, summary: "surveyed ok" };
+        const { output: _unused, ...withoutOutput } = result;
+        return { ...withoutOutput, status: "rejected", summary: entry.summary, error: entry.error };
+      },
+    );
+    const status = await waitForStatus(runtime, executionId, "failed");
+    await runtime.shutdown();
+    const text = status?.summary ?? "";
+    const failedSection = text.slice(text.indexOf("failed (1/2):"));
+    assert.ok(failedSection.includes(`[${entry.expected}]`), `${entry.label}: ${text}`);
+    if (entry.forbidden !== undefined) {
+      assert.ok(!failedSection.includes(entry.forbidden), `${entry.label}: ${failedSection}`);
+    }
+    const occurrences = failedSection.split(entry.repeatNeedle).length - 1;
+    assert.equal(occurrences, 1, `${entry.label}: expected 1 occurrence in ${failedSection}`);
+  }
 });
 
 test("multi-step sequence terminal summary allocates dynamic water-filling budgets and shows up to 12 steps", async () => {
