@@ -103,12 +103,13 @@ Gameplay loops, walkthroughs and rescue strategies are never hardcoded into the 
 Execution results separate request acceptance, execution completion, observed state change and goal completion,
 and adapter runtimes are linked statically through an operator-controlled catalog rather than loaded from manifests.
 
-Completed read-only skills surface their scoped output in the first reply.
-Large reports show a bounded page with a continuation call. For raw JSON
-pages use `skill__result` with the execution ID and optional cursor.
-Setting `includeContinuation` to true adds a model-visible next-page call
-to partial pages and limits each page to 12,000 bytes. Progress tracks
-marked `presentation: "counts"` show observed quantities without a denominator.
+Completed read-only skills include their scoped output in the first reply
+when the full report is at most 4,000 bytes. For larger reports, the reply
+shows a compact summary and a `skill__result` call. With the execution ID
+and `includeContinuation: true`, `skill__result` returns up to 12,000 bytes
+of JSON per page. Each partial page includes a next-page call with the cursor.
+Progress tracks marked `presentation: "counts"` show observed quantities
+without a denominator.
 
 During a running sequence the tool receipt, current execution observation and
 authorized `skill__result` read can show the latest direct step outcomes.

@@ -2303,11 +2303,11 @@ export function createWorkingContextStore(
       throw invalidRequest(PROJECT_WRITE_GUIDANCE);
     }
     const links = workspaceLinks(input);
-    if (input.parentWorkspaceId !== undefined) {
-      const parent = await loadParentWorkspace(input.sessionId, input.parentWorkspaceId);
-      if (input.horizon === "stage" && links.parentMilestoneId !== undefined) {
-        assertParentMilestone(parent, links.parentMilestoneId);
-      }
+    const parent = input.parentWorkspaceId === undefined
+      ? undefined
+      : await loadParentWorkspace(input.sessionId, input.parentWorkspaceId);
+    if (input.horizon === "stage" && links.parentMilestoneId !== undefined) {
+      assertParentMilestone(parent, links.parentMilestoneId);
     }
     if (input.select !== undefined && typeof input.select !== "boolean") {
       throw invalidRequest("select must be a boolean");
@@ -2566,6 +2566,12 @@ export function createWorkingContextStore(
     if (input.select !== false) {
       await persistence.saveActive(input.sessionId, workspaceId);
     }
+    if (workspace.horizon !== "project" && parent?.horizon === "project" && parent.lifecycle === "open" && parent.lastDeferredStage) {
+      await update({
+        sessionId: input.sessionId, workspaceId: parent.workspaceId, expectedRevision: parent.revision,
+        operationId: `clear-draft:${workspaceId}`, deferStage: null,
+      });
+    }
     return cloneWorkspace(workspace);
   };
 
@@ -2664,6 +2670,7 @@ export function createWorkingContextStore(
     const workspace = cloneWorkspace(record.workspace);
     const draft = { ...record, workspace };
     await mutate(draft, now);
+    if (workspace.lifecycle === "closed") delete workspace.lastDeferredStage;
     workspace.revision += 1;
     workspace.updatedAt = now;
     // Content updates must respect current budgets. Lifecycle changes may
