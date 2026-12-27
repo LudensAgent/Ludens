@@ -695,6 +695,30 @@ test("dropping an unfinished item explains where revisionReason belongs", async 
   }
 });
 
+test("close receipts identify the retained decision, pending items and missing top-level reason together", async () => {
+  const { store } = toolOf();
+  const stage = await store.create({ sessionId: SESSION, horizon: "stage", checklist: ["Review", "Verify"] });
+  const call = { operation: "close", workspaceId: stage.workspaceId, checklistOps: [{ op: "drop", id: "chk_1" }] };
+  for (const mode of ["fast", "deliberate"] as const) {
+    const [tool] = createWorkspaceTools({
+      store, limits: DEFAULT_WORKING_CONTEXT_LIMITS,
+      currentFacts: () => ({ reasoningMode: mode }),
+      deferFastUnfinishedStageClose: () => true,
+    });
+    const result = await tool.handler(call, contextOf(mode));
+    const message = parsed(result).message as string;
+    assert.equal(result.status, "failed", mode);
+    assert.match(message, /chk_1.*top-level revisionReason/, mode);
+    if (mode === "fast") {
+      assert.match(message, /chk_2.*deliberate/, mode);
+      const reason = await tool.handler({ ...call, revisionReason: "Changed objective" }, contextOf(mode));
+      assert.doesNotMatch(reason.content, /missing|requires.*revisionReason/);
+      assert.match(reason.content, /chk_1.*chk_2/);
+    }
+    assert.deepEqual(await store.get(SESSION, stage.workspaceId), stage, mode);
+  }
+});
+
 test("update and close commit explicit stage changes together", async () => {
   const summary = "Measurements recorded";
   const evidence = "Reading was 12";

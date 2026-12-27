@@ -110,6 +110,17 @@ Setting `includeContinuation` to true adds a model-visible next-page call
 to partial pages and limits each page to 12,000 bytes. Progress tracks
 marked `presentation: "counts"` show observed quantities without a denominator.
 
+During a running sequence the tool receipt, current execution observation and
+authorized `skill__result` read can show the latest direct step outcomes.
+A failed step may coexist with a running sequence when the caller chose to
+continue. If a predecessor fails or is cancelled, the cleared follow-up notice
+includes the cause when available and a bounded preview of the queued inputs.
+The follow-up was never dispatched. No retry is scheduled.
+
+A deferred fast-mode stage close identifies proposed drops, remaining checklist
+items and any required top-level `revisionReason`. The caller decides whether
+to submit the changes again. A rejected close saves no draft.
+
 ### Architecture
 
 ![Ludens L0-L5 architecture: Web Console and Control Plane (L5), Application Composition Kernel (L4), Mind Runtime (L3), Domain Foundation packages (L2), Game Adapters (L1), and External Game Worlds (L0)](assets/images/architecture.svg)

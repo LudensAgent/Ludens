@@ -95,10 +95,10 @@ const STAGE_BOUNDARY_REPEAT_DEFER_MESSAGE =
 const FAST_UNFINISHED_STAGE_CLOSE_DEFER_MESSAGE =
   "This stage still has unfinished checklist items in fast mode. End this turn without closing so the next turn automatically opens in deliberate mode with the full project ledger to decide whether to continue, adjust the method, suspend, or close.";
 
-function isStageUnfinishedAfterClose(
+function unfinishedStageItems(
   previous: WorkingContext | null,
   checklistOps: readonly WorkingContextChecklistOp[] | undefined
-): boolean {
+) {
   if (
     previous === null ||
     previous.horizon !== "stage" ||
@@ -106,11 +106,11 @@ function isStageUnfinishedAfterClose(
     previous.checklist === undefined ||
     previous.checklist.length === 0
   ) {
-    return false;
+    return;
   }
   const statuses = new Map(previous.checklist.map((item) => [item.id, item.status]));
   let addedPending = 0;
-  let droppedOpen = 0;
+  const dropped: string[] = [];
   for (const op of checklistOps ?? []) {
     if (op.op === "add") {
       addedPending += 1;
@@ -123,17 +123,14 @@ function isStageUnfinishedAfterClose(
     else if (op.op === "mark_blocked") statuses.set(op.id, "blocked");
     else if (op.op === "reopen") statuses.set(op.id, "pending");
     else if (op.op === "drop") {
-      if (existing !== "dropped" && existing !== "done") droppedOpen += 1;
+      if (existing !== "dropped" && existing !== "done") dropped.push(op.id);
       statuses.set(op.id, "dropped");
     }
   }
-  if (addedPending > 0 || droppedOpen > 0) return true;
-  for (const status of statuses.values()) {
-    if (status === "pending" || status === "active" || status === "blocked") {
-      return true;
-    }
-  }
-  return false;
+  const open = Array.from(statuses)
+    .filter(([, status]) => status === "pending" || status === "active" || status === "blocked")
+    .map(([id]) => id);
+  if (addedPending || dropped.length || open.length) return { dropped, open, addedPending };
 }
 
 function invalid(
@@ -1050,17 +1047,19 @@ export function createWorkspaceTools(
     context: ToolCallContext,
     previous: WorkingContext | null,
     checklistOps: readonly WorkingContextChecklistOp[] | undefined,
-    switchKind: WorkingContextSwitchKind | undefined
+    switchKind: WorkingContextSwitchKind | undefined,
+    revisionReason: string | undefined
   ): void => {
     if (
       switchKind === "survival_urgent" ||
       options.currentFacts?.(context)?.reasoningMode !== "fast" ||
       options.deferFastUnfinishedStageClose?.(context) !== true ||
-      !isStageUnfinishedAfterClose(previous, checklistOps) ||
       previous === null
     ) {
       return;
     }
+    const remaining = unfinishedStageItems(previous, checklistOps);
+    if (!remaining) return;
     const alreadyDeferredPriorRun =
       lastDeferredClose !== undefined &&
       lastDeferredClose.workspaceId === previous.workspaceId &&
@@ -1073,7 +1072,15 @@ export function createWorkspaceTools(
       runId: context.runId,
     };
     options.onFastStageBoundaryDeferred?.(context, "close", previous.workspaceId);
-    throw invalid(FAST_UNFINISHED_STAGE_CLOSE_DEFER_MESSAGE);
+    const { dropped, open, addedPending } = remaining;
+    const details = [
+      dropped.length && `Requested drop ${dropped.join(", ")}${revisionReason?.trim() ? "" : " requires top-level revisionReason"}.`,
+      open.length && `Still open after proposed changes: ${open.join(", ")}.`,
+      addedPending && `New pending items: ${addedPending}.`,
+      "No changes saved. Include checklistOps again if resubmitting.",
+      FAST_UNFINISHED_STAGE_CLOSE_DEFER_MESSAGE,
+    ];
+    throw invalid(details.filter(Boolean).join(" "));
   };
   return [
     {
@@ -1441,7 +1448,7 @@ export function createWorkspaceTools(
                   ? await store.get(context.sessionId, workspaceId)
                   : null;
               if (lifecycle === "closed") {
-                checkFastUnfinishedStageClose(context, previousForClose, checklistOps, switchKind);
+                checkFastUnfinishedStageClose(context, previousForClose, checklistOps, switchKind, revisionReason);
               }
               const workspace = await store.update({
                 sessionId: context.sessionId,
@@ -1559,7 +1566,7 @@ export function createWorkspaceTools(
                   ? await store.get(context.sessionId, workspaceId)
                   : null;
               if (operation === "close") {
-                checkFastUnfinishedStageClose(context, previousForClose, checklistOps, switchKind);
+                checkFastUnfinishedStageClose(context, previousForClose, checklistOps, switchKind, revisionReason);
               }
               const parent = operation === "close" ? await reconcileCloseParent(options, close, args) : undefined;
               const workspace = summary !== undefined || checklistOps !== undefined

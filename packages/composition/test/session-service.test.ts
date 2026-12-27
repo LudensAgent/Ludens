@@ -6170,6 +6170,87 @@ describe("SessionService", () => {
     });
   });
 
+  it("reports a rejected step in the current run context before the sequence settles", async (t) => {
+    const move = { skill: "grid.move_step", inputs: { target: "east" } };
+    const calls: ModelResponse["toolCalls"] = [
+      { id: "seq", name: "skill__sequence", arguments: {
+        onError: "continue", steps: [{ id: "try", ...move }, { id: "hold", ...move }],
+      } },
+      { id: "next", name: "skill__queue_next", arguments: { skill: move.skill, inputs: { target: "west" } } },
+    ];
+    const contexts: string[] = [];
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    let invoked = 0;
+    const fx = await fixture({
+      stripEventSource: true,
+      modelFor: () => ({
+        id: "probe",
+        async generate(request: ModelRequest) {
+          contexts.push(request.messages.filter((message) => message.role === "user")
+            .map((message) => message.content).join("\n"));
+          return contexts.length === 1
+            ? { ...stopResponse(), finishReason: "tool_calls", toolCalls: calls }
+            : stopResponse();
+        },
+      }),
+      wrapL4: (runtime) => ({
+        ...runtime,
+        start(request, signal) {
+          const { adapter } = request;
+          return runtime.start({ ...request, adapter: {
+            ...adapter,
+            async getBaseImplementation(ref) {
+              const implementation = await adapter.getBaseImplementation(ref);
+              if (!implementation) return null;
+              return { ...implementation, async invoke(op) {
+                if (++invoked === 1) return {
+                  operationId: op.operationId, status: "rejected", summary: "not admitted",
+                  observedAt: 1_000, evidence: [], consumedEffects: [], effectsKnown: true,
+                  error: { code: "blocked", message: "destination occupied" },
+                };
+                await hold;
+                return implementation.invoke(op);
+              } };
+            },
+          } }, signal);
+        },
+      }),
+    });
+    t.after(() => fx.cleanup());
+    await seedProfile(fx);
+    await fx.service.createSession(spec({ driver: { shortActionWaitMs: 500 } }));
+    await fx.service.start("session-1");
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+    try {
+      await port.runtime.run({ trigger: { type: "user_input", content: "start moving" } });
+      assert.equal(invoked, 2);
+      await port.runtime.run({ trigger: { type: "user_input", content: "check the progress" } });
+      const live = contexts.at(-1)?.split("\n").find((line) => line.includes("Mutating skill__execute"));
+      assert.match(live ?? "", /try.*rejected.*blocked.*destination occupied/);
+    } finally {
+      release();
+    }
+    // The terminal event starts its own notification run.
+    const beforeNotification = contexts.length;
+    let notice: string | undefined;
+    const deadline = Date.now() + 5_000;
+    while ((!notice || contexts.length === beforeNotification) && Date.now() < deadline) {
+      notice ??= fx.service.drainSignals("session-1").find((signal) =>
+        signal.summary.includes("queued_continuation_cleared"))?.summary;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(notice, "the dependent action should be cleared after a failed sequence");
+    const cleared = JSON.parse(notice);
+    assert.equal(cleared.reason, "prior_execution_failed");
+    assert.match(cleared.priorSummary, /blocked.*destination occupied/);
+    assert.match(cleared.note, /not dispatched.*"target":"west"/i);
+    assert.equal(invoked, 2, "the cleared request must not run");
+    assert.ok(contexts.length > beforeNotification, "missing terminal notification");
+    assert.doesNotMatch(contexts.at(-1) ?? "", /is running\..*destination occupied.*Mutating skill__execute/);
+  });
+
   it("coordinates active standing orders with skill__execute, skill__queue_next, replaceActive, and settles preempted L4 executions before launch", async () => {
     const skill = GRIDWORLD_BASE_SKILLS.find(
       (entry) => entry.skillId === "grid.move_step"

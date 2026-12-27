@@ -3123,7 +3123,9 @@ export function createWorkingContextStore(
               if (target.status !== "done" && target.status !== "dropped") {
                 if (!hasReason) {
                   throw invalidRequest(
-                    `dropping an unfinished checklist item requires revisionReason as a top-level field on ${CONTEXT_STATE_TOOL_NAMES.workspace}, not inside checklistOps[${index}].`
+                    input.lifecycle === "closed"
+                      ? `Dropping ${op.id} requires top-level revisionReason. Include the drop in checklistOps when resubmitting the close. No changes saved.`
+                      : `dropping an unfinished checklist item requires revisionReason as a top-level field on ${CONTEXT_STATE_TOOL_NAMES.workspace}, not inside checklistOps[${index}].`
                   );
                 }
                 workspace.unfinishedRevisions =

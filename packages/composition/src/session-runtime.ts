@@ -82,7 +82,7 @@ import type {
   ExecutionBindingRef,
   SkillGrantAuthority,
 } from "@ludensagent/execution";
-import type { ExecutionRuntime } from "@ludensagent/core/execution";
+import { trimRedundantExecutionPrefix, type ExecutionRuntime } from "@ludensagent/core/execution";
 import {
   createExecutionMaterial,
   deriveMaterialRef,
@@ -2174,6 +2174,7 @@ export async function createSessionRuntime(
   let runtime: MindRuntimeInst | undefined;
   interface ActiveExecutionMeta {
     readonly skillId: string;
+    readonly receiptSummary?: string;
     readonly targetKey?: string;
     readonly includesChatSend?: boolean;
     readonly readOnlyOnly?: boolean;
@@ -4006,6 +4007,15 @@ export async function createSessionRuntime(
     typeof event === "string" && event.toLowerCase().includes("explosion");
   stopExecution = input.stores.l4.subscribe((event) => {
     invalidateAdapterRunObservations();
+    // Material progress contains direct step receipts. Operation pulses can
+    // describe nested calls and must not overwrite this session's receipts.
+    if (event.type === "progress" && event.status === "running" && event.progress === undefined) {
+      const meta = activeExecMeta.get(event.executionId);
+      if (meta) {
+        const receiptSummary = trimRedundantExecutionPrefix(event.executionId, event.status, event.summary);
+        if (receiptSummary) activeExecMeta.set(event.executionId, { ...meta, receiptSummary });
+      }
+    }
     if (
       event.type === "completed" ||
       event.type === "failed" ||
@@ -4690,6 +4700,7 @@ export async function createSessionRuntime(
         const inFlight = activeContinuation ??
           (input.getActiveExecution === undefined ? undefined : runningSkill);
         if (inFlight !== undefined) {
+          const receipts = activeExecMeta.get(inFlight.executionId)?.receiptSummary;
           const isStandingOrder = activeContinuation?.kind === "standing_order";
           const prefix = isStandingOrder ? "Standing reflex execution" : "Execution";
           const replaceHint = isStandingOrder
@@ -4699,7 +4710,7 @@ export async function createSessionRuntime(
             id: "session.in-flight-execution",
             kind: "observation",
             source: "execution",
-            summary: `${prefix} ${inFlight.executionId} (${inFlight.skillLabel}) is running. Mutating skill__execute and skill__sequence calls are busy until completion. Read-only Skills remain available. You can end the turn for automatic notification.${replaceHint}${hasQueueNext ? " skill__queue_next can stage a follow-up." : ""}`,
+            summary: `${prefix} ${inFlight.executionId} (${inFlight.skillLabel}) is running.${receipts ? ` ${receipts}` : ""} Mutating skill__execute and skill__sequence calls are busy until completion. Read-only Skills remain available. You can end the turn for automatic notification.${replaceHint}${hasQueueNext ? " skill__queue_next can stage a follow-up." : ""}`,
             createdAt: clock(),
           });
         }

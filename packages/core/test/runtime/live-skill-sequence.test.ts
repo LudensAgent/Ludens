@@ -104,6 +104,56 @@ test("a one-shot sequence dispatches steps without another model call", async ()
   }
 });
 
+test("a running sequence reports finished step status and cause before the last step returns", async () => {
+  const catalog = await createLiveSkillCatalog();
+  const provider = createQueuedProvider();
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => { release = resolve; });
+  provider.push(toolResponse([toolCall("running_steps", "skill__sequence", {
+    onError: "continue",
+    steps: ["observed", "attempt", "alpha", "beta", "gamma", "delta", "epsilon", "pending"].map((id) => ({
+      id, skill: catalog.baseRef, inputs: { target: id },
+    })),
+  })]), textResponse("done"));
+  const composition = await createLiveComposition({
+    catalog, provider, shortActionWaitMs: 500,
+    adapter: createControlledAdapter({
+      invoke: async ({ inputs, operationId }) => {
+        if (inputs.target === "pending") await wait;
+        const result = { operationId, observedAt: 1_000, evidence: [], consumedEffects: [], effectsKnown: true };
+        return inputs.target === "attempt"
+          ? { ...result, status: "rejected", summary: "not admitted", error: { code: "denied", message: "required 3, available 2" } }
+          : { ...result, status: "completed", summary: "checked ".repeat(40), output: { result: "detail-only" } };
+      },
+    }),
+  });
+  try {
+    const session = await composition.runtime.createSession({ worldSessionId: "running-steps" });
+    await runWhenIdle(composition, { trigger: { type: "user_input", content: "check the sequence" } });
+    const result = await toolResult(composition, session.id, "running_steps");
+    assert.equal(result.metadata?.toolResultStatus, "running", result.content ?? "");
+    const content = result.content ?? "";
+    assert.match(content, /attempt.*rejected.*denied.*required 3, available 2/);
+    assert.match(content, /observed completed.*checked/);
+    assert.match(content, /epsilon completed.*checked/);
+    assert.ok(content.length < 1_200, "live receipts should stay compact");
+    assert.doesNotMatch(content, /detail-only|pending.*completed/);
+    const id = metadataValue(result, "externalExecutionId");
+    assert.equal(typeof id, "string");
+    provider.push(toolResponse([toolCall("partial", "skill__result", { executionId: id })]), textResponse("done"));
+    await runWhenIdle(composition, { trigger: { type: "user_input", content: "read the receipts" } });
+    const page = await toolResult(composition, session.id, "partial");
+    assert.match(page.content ?? "", /attempt.*rejected.*denied.*required 3, available 2/);
+    assert.doesNotMatch(page.content ?? "", /detail-only|pending.*completed|budgetGranted/);
+    release();
+    await waitForTerminal(composition, id as string);
+    assert.equal(composition.adapter.invocations.length, 8);
+  } finally {
+    release();
+    await composition.shutdown();
+  }
+});
+
 test("large step outputs keep both identifiers and small numeric facts in the model receipt", async () => {
   const catalog = await createLiveSkillCatalog();
   const provider = createQueuedProvider();

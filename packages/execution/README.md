@@ -40,6 +40,12 @@ mode. Unknown stops in stop mode or fails the step in continue mode.
 Earlier failures survive a later guard stop. The report records untried
 paths. Result reads do not replay actions.
 
+While the sequence runs, the status summary includes direct call IDs,
+statuses, bounded reasons and any unconfirmed effects. Nested calls and
+raw outputs stay out of this summary. A progress receipt is provisional.
+Only the final report settles the sequence. Existing continuation, budget
+and cancellation checks apply throughout.
+
 ## Status: L4-I (L6.4 complete; coverage and result-read consistency closed)
 
 L4-G adds cross-layer recovery acceptance: completed and unknown executions

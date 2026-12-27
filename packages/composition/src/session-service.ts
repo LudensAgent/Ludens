@@ -4628,10 +4628,15 @@ export function createSessionService(
       };
       const clearQueuedOnNonCompletion = (
         priorExecutionId: string,
-        status: string
+        status: string,
+        priorSummary: string
       ): void => {
         const cleared = continuationQueue.clear(record.sessionKey);
         if (cleared !== null) {
+          // The cleared entry is no longer available through queue_next read.
+          // Echo only the Agent's own request in this session's notice.
+          const inputs = JSON.stringify(cleared.inputs);
+          const preview = inputs.length > 600 ? `${inputs.slice(0, 600)}… (truncated)` : inputs;
           signals.push({
             id: `continuation:cleared:${cleared.id}:${clock()}`,
             kind: "event",
@@ -4640,6 +4645,8 @@ export function createSessionService(
               fact: "queued_continuation_cleared",
               reason: `prior_execution_${status}`,
               priorExecutionId,
+              priorSummary: priorSummary.slice(0, 400),
+              note: `Not dispatched. A new request is needed to run it. Original inputs: ${preview}`,
               skill: `${cleared.skill.namespace}/${cleared.skill.skillId}@${cleared.skill.version}`,
             }),
             createdAt: clock(),
@@ -4669,7 +4676,7 @@ export function createSessionService(
             true
           ).catch(reportLearningError);
         } else {
-          clearQueuedOnNonCompletion(event.executionId, event.status);
+          clearQueuedOnNonCompletion(event.executionId, event.status, event.summary);
           notifyContinuation();
         }
       });
@@ -4804,7 +4811,8 @@ export function createSessionService(
             } else {
               clearQueuedOnNonCompletion(
                 execId,
-                event.kind === "execution:failed" ? "failed" : "cancelled"
+                event.kind === "execution:failed" ? "failed" : "cancelled",
+                typeof payload?.summary === "string" ? payload.summary : ""
               );
             }
           }

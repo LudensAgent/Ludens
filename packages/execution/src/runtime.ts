@@ -907,7 +907,22 @@ function summaryFor(material: ExecutionMaterial): string {
     const outcome = verifiedOutcomeDetail(material, base);
     return outcome.length === 0 ? base : `${base} ${outcome}`;
   }
-  return `Skill execution ${material.executionId ?? ""} is ${report.status}.`;
+  const running = `Skill execution ${material.executionId ?? ""} is ${report.status}.`;
+  const steps = sequenceSteps(material);
+  if (!steps?.length) return running;
+  // Leave room for every direct step's id and status even when individual
+  // summaries are long. Do not expose nested calls or raw output payloads.
+  const share = Math.floor(900 / steps.length);
+  const entries = steps.map((step) => {
+    const status = step.effectsKnown === false
+      ? `${step.status} (effects unconfirmed)`
+      : step.status;
+    const label = `${step.callId} ${status}: `;
+    const detail = step.error ? `${step.error.code}: ${step.error.message}` : step.summary;
+    const limit = Math.min(180, Math.max(32, share - label.length - 3));
+    return label + boundedText(detail, limit);
+  });
+  return `${running} Step receipts so far: ${entries.join(" | ")}`;
 }
 
 function eventTypeFor(

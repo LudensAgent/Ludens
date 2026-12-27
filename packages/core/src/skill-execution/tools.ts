@@ -19,7 +19,10 @@ import {
 import { ExecutionError } from "@ludensagent/core/execution/errors.ts";
 import { isRecord } from "@ludensagent/core/protocol/guards.ts";
 import { deriveIdempotencyKey } from "@ludensagent/core/execution/journal.ts";
-import { createLongRunningToolHandler } from "@ludensagent/core/execution/tool-handler.ts";
+import {
+  createLongRunningToolHandler,
+  trimRedundantExecutionPrefix,
+} from "@ludensagent/core/execution/tool-handler.ts";
 import {
   isExecutionTerminalStatus,
   type ExecutionAccessContext,
@@ -1297,10 +1300,16 @@ export function createSkillExecutionTools(
           if (turnId !== null) {
             runningResultPolledInTurn.add(executionId);
           }
+          // readResult has checked session and binding. Only show the bounded
+          // live summary, never an unfinished report or nested call outputs.
+          const current = await options.runtime.getStatus?.(executionId);
+          const detail = current?.status === page.status
+            ? trimRedundantExecutionPrefix(executionId, page.status, current.summary)
+            : "";
           return {
             status: "completed",
             content: bounded(
-              `Execution ${executionId} is still ${page.status}; no final report is available yet. Do not poll ${SKILL_RESULT_TOOL_NAME} or ${SKILL_STATUS_TOOL_NAME} — end your turn with plain text and wait for the automatic completion event.`,
+              `Execution ${executionId} is still ${page.status}; no final report is available yet.${detail ? ` ${detail}` : ""} Do not poll ${SKILL_RESULT_TOOL_NAME} or ${SKILL_STATUS_TOOL_NAME} — end your turn with plain text and wait for the automatic completion event.`,
             ),
             externalExecutionId: executionId,
             metadata: {
