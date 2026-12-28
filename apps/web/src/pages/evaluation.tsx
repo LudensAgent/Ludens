@@ -771,6 +771,13 @@ function DimensionCard({
         ? formatStatusLabel(m.status)
         : undefined;
 
+  const hasBenchmarkedMeter = benchmarkedMetrics.some(
+    (m) => m.percentile !== undefined && m.percentile !== null
+  );
+  const hasBenchmarkedBadge = benchmarkedMetrics.some(
+    (m) => metricBadgeText(m) !== undefined
+  );
+
   return (
     <article className={styles.dimensionCard}>
       <div className={styles.dimensionHead}>
@@ -890,7 +897,13 @@ function DimensionCard({
           )}
 
           {benchmarkedMetrics.length > 0 && (
-            <div className={styles.metricList} role="list" aria-label={dimLabel}>
+            <div
+              className={styles.metricList}
+              data-has-meter={hasBenchmarkedMeter || undefined}
+              data-has-badge={hasBenchmarkedBadge || undefined}
+              role="list"
+              aria-label={dimLabel}
+            >
               {benchmarkedMetrics.map((m) => {
                 const metricOverlay = overlay?.metrics?.[m.id];
                 const metricLabel = metricOverlay?.label ?? m.label;
@@ -910,27 +923,36 @@ function DimensionCard({
                       )}
                     </div>
 
-                    {metricPct !== null && (
-                      <div className={styles.metricMeter}>
-                        <span className={styles.pctBar}>
-                          <span
-                            className={styles.pctFill}
-                            style={{
-                              width: `${metricPct}%`,
-                              background: statusColor(m.status, metricPct),
-                            }}
-                          />
-                        </span>
-                        <span className={styles.pctLabel}>P{Math.round(metricPct)}</span>
+                    {hasBenchmarkedMeter &&
+                      (metricPct !== null ? (
+                        <div className={styles.metricMeter}>
+                          <span className={styles.pctBar}>
+                            <span
+                              className={styles.pctFill}
+                              style={{
+                                width: `${metricPct}%`,
+                                background: statusColor(m.status, metricPct),
+                              }}
+                            />
+                          </span>
+                          <span className={styles.pctLabel}>P{Math.round(metricPct)}</span>
+                        </div>
+                      ) : (
+                        <span className={styles.metricCellEmpty} aria-hidden="true" />
+                      ))}
+
+                    <span className={styles.metricValue}>{metricValue}</span>
+
+                    {hasBenchmarkedBadge && (
+                      <div
+                        className={styles.metricBadge}
+                        aria-hidden={badgeText === undefined || undefined}
+                      >
+                        {badgeText !== undefined && (
+                          <Badge tone={statusTone(m.status)}>{badgeText}</Badge>
+                        )}
                       </div>
                     )}
-
-                    <div className={styles.metricRight}>
-                      <span className={styles.metricValue}>{metricValue}</span>
-                      {badgeText !== undefined && (
-                        <Badge tone={statusTone(m.status)}>{badgeText}</Badge>
-                      )}
-                    </div>
                   </div>
                 );
               })}

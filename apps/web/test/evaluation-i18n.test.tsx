@@ -264,4 +264,202 @@ describe("Score Analyzer bilingual rendering", () => {
     expect(enText).not.toContain("游戏难度");
     expect(evalFetches).toBe(fetchesBeforeToggle);
   });
+
+  it("aligns benchmarked metric list columns consistently across optional meter and badge combinations", async () => {
+    const columnSample: SessionEvaluationView = {
+      ...sessionEvaluationSample,
+      latest: {
+        ...sessionEvaluationSample.latest!,
+        locales: undefined,
+        dimensions: [
+          {
+            id: "peer_standing",
+            label: "Peer Standing",
+            score: 31.3,
+            maxScore: 100,
+            grade: "C",
+            status: "warn",
+            metrics: [
+              { id: "econ", label: "Economy", value: 1646, formattedValue: "1,646", percentile: 25, targetLabel: "Rank 7/9", status: "warn" },
+              { id: "sci", label: "Science", value: 358.5, formattedValue: "+358.5/mo", percentile: 75, targetLabel: "Rank 3/9", status: "ok" },
+              { id: "fleet", label: "Fleet", value: 4459, formattedValue: "4,459", percentile: 0, targetLabel: "Rank 9/9", status: "bottleneck" },
+              { id: "alloy", label: "Alloys", value: 29.8, formattedValue: "+29.8/mo", percentile: 50, targetLabel: "Rank 5/9", status: "ok" },
+              { id: "col", label: "Colonies", value: 3, formattedValue: "3", percentile: 0, targetLabel: "Rank 9/9", status: "bottleneck" },
+            ],
+          },
+          {
+            id: "mixed_cols",
+            label: "Mixed Columns",
+            score: 64,
+            maxScore: 100,
+            status: "ok",
+            metrics: [
+              { id: "x1", label: "With Both", value: 10, formattedValue: "10", percentile: 60, targetLabel: "med 8", status: "ok" },
+              { id: "x2", label: "Target Only", value: 20, formattedValue: "20", targetLabel: "target 20" },
+              { id: "x3", label: "Meter Only", value: 30, formattedValue: "30", percentile: 40 },
+              { id: "x4", label: "Badge Only", value: 40, formattedValue: "40", targetLabel: "target 40", status: "warn" },
+              { id: "x5", label: "Tier Badge", value: 50, formattedValue: "50", targetLabel: "target 50", tier: "strong" },
+            ],
+          },
+          {
+            id: "targets_with_badges",
+            label: "Targets With Badges",
+            score: 80,
+            maxScore: 100,
+            status: "ok",
+            metrics: [
+              { id: "t1", label: "T1", value: 1, formattedValue: "1", targetLabel: ">= 1", status: "ok" },
+              { id: "t2", label: "T2", value: 2, formattedValue: "2", targetLabel: ">= 2", status: "warn" },
+              { id: "t3", label: "T3", value: 3, formattedValue: "3", targetLabel: ">= 3", status: "bottleneck" },
+              { id: "t4", label: "T4", value: 4, formattedValue: "4", targetLabel: ">= 4" },
+              { id: "t5", label: "T5", value: 5, formattedValue: "5", targetLabel: ">= 5", status: "ok" },
+            ],
+          },
+          {
+            id: "targets_plain",
+            label: "Targets Plain",
+            score: 75,
+            maxScore: 100,
+            status: "ok",
+            metrics: [
+              { id: "p1", label: "P1", value: 1, formattedValue: "1", targetLabel: "ref 1" },
+              { id: "p2", label: "P2", value: 2, formattedValue: "2", targetLabel: "ref 2" },
+              { id: "p3", label: "P3", value: 3, formattedValue: "3", targetLabel: "ref 3" },
+              { id: "p4", label: "P4", value: 4, formattedValue: "4", targetLabel: "ref 4" },
+              { id: "p5", label: "P5", value: 5, formattedValue: "5", targetLabel: "ref 5" },
+            ],
+          },
+        ],
+      },
+    };
+
+    const auth = createAuthStore();
+    const api = createApiClient({
+      fetch: (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes("/stream-ticket")) {
+          return json({ ticket: "t1", expiresAt: 1, sessions: [] });
+        }
+        if (url.includes("/evaluation")) return json(columnSample);
+        if (url.includes("/sessions")) {
+          return json({
+            items: [{ ...sessionStateSample, sessionKey: "alpha", supportsEvaluation: true }],
+          });
+        }
+        return json({}, 404);
+      }) as typeof fetch,
+      onUnauthorized: () => auth.signOut(),
+    });
+    const stream = createStreamStore({
+      issueTicket: (sessions) => api.issueStreamTicket(sessions),
+      createEventSource: () => new NoopEventSource(),
+      baseRetryMs: 1,
+      maxRetryMs: 1,
+    });
+
+    await act(async () => {
+      root.render(
+        <ConsoleProvider
+          services={{
+            api,
+            auth,
+            stream,
+            setStreamSession: () => {},
+          }}
+        >
+          <EvaluationPage sessionKey="alpha" />
+        </ConsoleProvider>
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const cases: readonly {
+      readonly label: string;
+      readonly hasMeter: string | null;
+      readonly hasBadge: string | null;
+      readonly expectedCells: number;
+      readonly valueIndex: number;
+      readonly sampleValues: readonly string[];
+      readonly emptyMeterRows: readonly number[];
+      readonly emptyBadgeRows: readonly number[];
+    }[] = [
+      {
+        label: "Peer Standing",
+        hasMeter: "true",
+        hasBadge: "true",
+        expectedCells: 4,
+        valueIndex: 2,
+        sampleValues: ["1,646", "+358.5/mo", "4,459", "+29.8/mo", "3"],
+        emptyMeterRows: [],
+        emptyBadgeRows: [],
+      },
+      {
+        label: "Mixed Columns",
+        hasMeter: "true",
+        hasBadge: "true",
+        expectedCells: 4,
+        valueIndex: 2,
+        sampleValues: ["10", "20", "30", "40", "50"],
+        emptyMeterRows: [1, 3, 4],
+        emptyBadgeRows: [1, 2],
+      },
+      {
+        label: "Targets With Badges",
+        hasMeter: null,
+        hasBadge: "true",
+        expectedCells: 3,
+        valueIndex: 1,
+        sampleValues: ["1", "2", "3", "4", "5"],
+        emptyMeterRows: [],
+        emptyBadgeRows: [3],
+      },
+      {
+        label: "Targets Plain",
+        hasMeter: null,
+        hasBadge: null,
+        expectedCells: 2,
+        valueIndex: 1,
+        sampleValues: ["1", "2", "3", "4", "5"],
+        emptyMeterRows: [],
+        emptyBadgeRows: [],
+      },
+    ];
+
+    for (const c of cases) {
+      const list = container.querySelector(`[role="list"][aria-label="${c.label}"]`);
+      expect(list, `${c.label}: list rendered`).not.toBeNull();
+      expect(list?.getAttribute("data-has-meter"), `${c.label}: data-has-meter`).toBe(c.hasMeter);
+      expect(list?.getAttribute("data-has-badge"), `${c.label}: data-has-badge`).toBe(c.hasBadge);
+
+      const rows = Array.from(list!.querySelectorAll(':scope > [role="listitem"]'));
+      expect(rows.length, `${c.label}: row count`).toBe(c.sampleValues.length);
+
+      rows.forEach((row, idx) => {
+        const cells = Array.from(row.children);
+        expect(cells.length, `${c.label} row ${idx}: direct cell count`).toBe(c.expectedCells);
+        expect(cells[c.valueIndex]?.textContent, `${c.label} row ${idx}: value cell`).toBe(
+          c.sampleValues[idx]
+        );
+        if (c.hasMeter === "true") {
+          const meterCell = cells[1]!;
+          const expectEmptyMeter = c.emptyMeterRows.includes(idx);
+          expect(meterCell.getAttribute("aria-hidden"), `${c.label} row ${idx}: meter aria-hidden`).toBe(
+            expectEmptyMeter ? "true" : null
+          );
+        }
+        if (c.hasBadge === "true") {
+          const badgeCell = cells[c.expectedCells - 1]!;
+          const expectEmptyBadge = c.emptyBadgeRows.includes(idx);
+          expect(badgeCell.getAttribute("aria-hidden"), `${c.label} row ${idx}: badge aria-hidden`).toBe(
+            expectEmptyBadge ? "true" : null
+          );
+          expect(badgeCell.querySelector(".badge") !== null, `${c.label} row ${idx}: badge present`).toBe(
+            !expectEmptyBadge
+          );
+        }
+      });
+    }
+  });
 });
