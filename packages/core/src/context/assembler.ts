@@ -501,11 +501,19 @@ export function assembleContext(
   return assembleContextForBuild(input, signal);
 }
 
+export interface RunObservationPin {
+  readonly runId: string;
+  readonly splitHistoryAt: number;
+  readonly afterMessageId?: string;
+  readonly content: string;
+}
+
 export function assembleContextForBuild(
   input: ContextAssemblyRequest,
   signal?: AbortSignal,
-  historicalViews?: WeakMap<MindMessage, MindMessage>
-): ContextAssemblyResult {
+  historicalViews?: WeakMap<MindMessage, MindMessage>,
+  previousRunPin?: RunObservationPin
+): ContextAssemblyResult & { runPin?: RunObservationPin } {
   validateInput(input);
   if (signal !== undefined && !isAbortSignal(signal)) {
     throw invalidRequest("signal must be an AbortSignal");
@@ -607,9 +615,13 @@ export function assembleContextForBuild(
   const anchorableById = new Map<string, ContextRunTailEntrySnapshot>();
   const anchorableSnapshots: ContextRunTailEntrySnapshot[] = [];
   const volatileSnapshots: ContextRunTailEntrySnapshot[] = [];
+  const runSnapshots: ContextRunTailEntrySnapshot[] = [];
   const orderedSnapshots = dynamicEntries.map((entry) => {
     const snap = snapshotEntry(entry);
-    const volatile = input.splitVolatileTail === true && isVolatileAnchorExcluded(entry);
+    const scope = input.splitVolatileTail && isVolatileAnchorExcluded(entry)
+      ? "volatile"
+      : entry.anchorScope ?? "epoch";
+    const volatile = scope !== "epoch";
     const anchored = runAnchor?.entriesById.get(entry.id);
     // Replace the anchor when a pinned id changes section or becomes volatile.
     if (
@@ -625,7 +637,9 @@ export function assembleContextForBuild(
         captureSnapshot = runAnchor?.captureSnapshotOnFallback ?? true;
       }
     }
-    if (volatile) {
+    if (scope === "run") {
+      runSnapshots.push(snap);
+    } else if (volatile) {
       volatileSnapshots.push(snap);
     } else {
       anchorableById.set(entry.id, snap);
@@ -634,31 +648,70 @@ export function assembleContextForBuild(
     return snap;
   });
 
+  // Only the preceding request can lend its Run position. A fresh sample
+  // belongs after the actions that produced it, even within the same Run.
+  const runContent = renderTailFromSnapshots(runSnapshots, TAIL_OPENING);
+  const reuseRunPin = previousRunPin?.runId === input.runId &&
+    previousRunPin.content === runContent &&
+    previousRunPin.splitHistoryAt <= input.history.length &&
+    previousRunPin.afterMessageId === input.history[previousRunPin.splitHistoryAt - 1]?.id;
+  const runPin = runContent.length === 0 ? undefined : reuseRunPin ? previousRunPin : {
+    runId: input.runId,
+    splitHistoryAt: input.history.length,
+    afterMessageId: input.history.at(-1)?.id,
+    content: runContent,
+  };
+
+  const activeThinkingGuidance = resolveActiveThinkingGuidance(
+    input.reasoning,
+    input.thinkingGuidance
+  );
+  const renderLiveTail = (snapshots: ContextRunTailEntrySnapshot[], opening: string) =>
+    renderTailFromSnapshots(snapshots, opening, activeThinkingGuidance);
+  const hasVolatileTail = volatileSnapshots.length > 0 || activeThinkingGuidance !== undefined;
+
   const splitWithinBudget = (
     anchorContent: string,
-    tailContent: string,
+    tailEntries: ContextRunTailEntrySnapshot[],
     splitAt: number,
     overlayPins: ReadonlyArray<{
       readonly splitHistoryAt: number;
       readonly content: string;
     }> = []
   ) => {
-    const anchor = syntheticMessage(anchorContent, "user");
+    const anchor = anchorContent.length === 0 ? undefined : syntheticMessage(anchorContent, "user");
     const pins = overlayPins.map((pin) => ({
       splitHistoryAt: pin.splitHistoryAt,
       message: syntheticMessage(pin.content, "user"),
     }));
+    const opening = splitAt === input.history.length ? TAIL_OPENING : DELTA_TAIL_OPENING;
+    const tailContent = renderLiveTail(tailEntries, opening);
     const tail = tailContent.length === 0 ? undefined : syntheticMessage(tailContent, "user");
-    const anchorTokens = input.estimator.estimateMessage(anchor);
+    const anchorTokens = anchor === undefined ? 0 : input.estimator.estimateMessage(anchor);
     const pinTokens = pins.reduce(
       (total, pin) => total + input.estimator.estimateMessage(pin.message),
       0
     );
     const tailTokens = tail === undefined ? 0 : input.estimator.estimateMessage(tail);
-    if (nonDynamicTokens + anchorTokens + pinTokens + tailTokens <= maxInputTokens) {
+    const remaining = maxInputTokens - nonDynamicTokens - anchorTokens - pinTokens;
+    if (runPin !== undefined) {
+      const message = syntheticMessage(runPin.content, "user");
+      if (input.estimator.estimateMessage(message) + tailTokens <= remaining) {
+        const splitHistoryAt = anchor === undefined ? runPin.splitHistoryAt : Math.max(splitAt, runPin.splitHistoryAt);
+        pins.push({ splitHistoryAt, message });
+        return { anchor, pins, tail, splitAt, runPin };
+      }
+      // Prefer keeping the Epoch to paying for an extra message wrapper.
+      seenIds.delete(message.id);
+      const merged = syntheticMessage(renderLiveTail([...runSnapshots, ...tailEntries], opening), "user");
+      if (input.estimator.estimateMessage(merged) <= remaining) {
+        return { anchor, pins, tail: merged, splitAt };
+      }
+      seenIds.delete(merged.id);
+    } else if (tailTokens <= remaining) {
       return { anchor, pins, tail, splitAt };
     }
-    seenIds.delete(anchor.id);
+    if (anchor !== undefined) seenIds.delete(anchor.id);
     for (const pin of pins) {
       seenIds.delete(pin.message.id);
     }
@@ -670,15 +723,6 @@ export function assembleContextForBuild(
   let anchorableContent: string | undefined;
   const getAnchorableContent = () =>
     anchorableContent ??= renderTailFromSnapshots(anchorableSnapshots, TAIL_OPENING);
-
-  const activeThinkingGuidance = resolveActiveThinkingGuidance(
-    input.reasoning,
-    input.thinkingGuidance
-  );
-  const renderLiveTail = (snapshots: ContextRunTailEntrySnapshot[], opening: string) =>
-    renderTailFromSnapshots(snapshots, opening, activeThinkingGuidance);
-  const hasVolatileTail =
-    volatileSnapshots.length > 0 || activeThinkingGuidance !== undefined;
 
   let split: ReturnType<typeof splitWithinBudget>;
   let reusedAnchorDeltaById: ContextAssemblyResult["reusedAnchorDeltaById"];
@@ -860,10 +904,6 @@ export function assembleContextForBuild(
       let tailDelta = pendingPin === undefined
         ? anchorableDelta
         : anchorableDelta.filter(({ id }) => !persistentIds.has(id));
-      const renderReusedTail = (delta: typeof anchorableDelta) =>
-        hasVolatileTail
-          ? renderLiveTail([...delta, ...volatileSnapshots], DELTA_TAIL_OPENING)
-          : renderTailFromSnapshots(delta, DELTA_TAIL_OPENING);
       const candidatePins = pendingPin === undefined
         ? existingOverlayPins
         : [
@@ -872,7 +912,7 @@ export function assembleContextForBuild(
           ];
       split = splitWithinBudget(
         runAnchor.content,
-        renderReusedTail(tailDelta),
+        [...tailDelta, ...volatileSnapshots],
         runAnchor.splitHistoryAt,
         candidatePins
       );
@@ -883,7 +923,7 @@ export function assembleContextForBuild(
         tailDelta = anchorableDelta;
         split = splitWithinBudget(
           runAnchor.content,
-          renderReusedTail(tailDelta),
+          [...tailDelta, ...volatileSnapshots],
           runAnchor.splitHistoryAt,
           existingOverlayPins
         );
@@ -900,24 +940,23 @@ export function assembleContextForBuild(
   if (split === undefined && (orderedSnapshots.length > 0 || activeThinkingGuidance !== undefined)) {
     if (
       input.splitVolatileTail === true &&
-      anchorableSnapshots.length > 0 &&
-      hasVolatileTail
+      (runPin !== undefined || (anchorableSnapshots.length > 0 && hasVolatileTail))
     ) {
       split = splitWithinBudget(
         getAnchorableContent(),
-        renderLiveTail(volatileSnapshots, TAIL_OPENING),
+        volatileSnapshots,
         input.history.length
       );
     }
     if (split === undefined) {
-      const tailContent = !hasVolatileTail
+      const tailContent = !hasVolatileTail && runPin === undefined
         ? getAnchorableContent()
         : renderLiveTail(orderedSnapshots, TAIL_OPENING);
       mergedTail = syntheticMessage(tailContent, "user");
     }
     if (
       anchorableSnapshots.length > 0 &&
-      (split !== undefined || !hasVolatileTail) &&
+      (split !== undefined || (!hasVolatileTail && runPin === undefined)) &&
       captureSnapshot
     ) {
       tailSnapshot = { content: getAnchorableContent(), entriesById: anchorableById };
@@ -948,7 +987,7 @@ export function assembleContextForBuild(
       historyIndex <= input.history.length;
       historyIndex += 1
     ) {
-      if (historyIndex === split.splitAt) {
+      if (split.anchor !== undefined && historyIndex === split.splitAt) {
         layout.runAnchor = messages.length;
         messages.push(split.anchor);
       }
@@ -1004,7 +1043,7 @@ export function assembleContextForBuild(
   const dynamicTokens =
     (split === undefined
       ? 0
-      : input.estimator.estimateMessage(split.anchor) +
+      : (split.anchor === undefined ? 0 : input.estimator.estimateMessage(split.anchor)) +
         split.pins.reduce(
           (total, pin) => total + input.estimator.estimateMessage(pin.message),
           0
@@ -1032,6 +1071,7 @@ export function assembleContextForBuild(
     request,
     breakdown,
     layout,
+    ...(split?.runPin === undefined ? {} : { runPin: split.runPin }),
     ...(tailSnapshot === undefined ? {} : { tailSnapshot }),
     ...(reusedAnchorDeltaById === undefined ? {} : { reusedAnchorDeltaById }),
     ...(appendedOverlayPin === undefined ? {} : { appendedOverlayPin }),

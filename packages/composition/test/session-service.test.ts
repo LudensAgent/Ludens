@@ -6170,8 +6170,112 @@ describe("SessionService", () => {
     });
   });
 
+  const move = { skill: "grid.move_step", inputs: { target: "east" } };
+
+  it("settles the staged follow-up against direct step receipts at queue time", async (t) => {
+    for (const [label, policy, outcomes, expected, times] of [
+      ["prior failure, clean tail", "continue", ["failed", "completed"], "dispatched"],
+      ["prior rejection, clean tail", "continue", ["rejected", "completed"], "dispatched"],
+      ["failure at staging", "continue", ["failed", "completed"], "cleared", [2_000, 3_000]],
+      ["completion at staging", "continue", ["failed", "completed"], "dispatched", [1_000, 2_000]],
+      ["no post-staging step", "continue", ["failed", "completed"], "cleared", [1_000, 1_500]],
+      ["undated failure", "continue", ["failed", "completed"], "cleared", [Number.NaN, 3_000]],
+      ["late failure", "continue", ["completed", "failed"], "cleared"],
+      ["both failures", "continue", ["failed", "failed"], "cleared"],
+      ["late failure before clean tail", "continue", ["failed", "failed", "completed"], "cleared"],
+      ["stop on failure", "stop", ["completed", "failed"], "cleared"],
+      ["single failure", "single", ["failed"], "cleared"],
+      ["cancelled", "continue", ["failed", "cancelled"], "cleared"],
+      ["unknown", "continue", ["completed", "unknown"], "cleared"],
+    ] as const) await t.test(label, async (t) => {
+      let release!: () => void;
+      const hold = new Promise<void>(resolve => { release = resolve; });
+      const operations = new EventEmitter();
+      const entered = once(operations, "held", { signal: AbortSignal.timeout(10_000) });
+      const actions: string[] = [];
+      const primary = policy === "single"
+        ? { id: "one", name: "skill__execute", arguments: move }
+        : { id: "seq", name: "skill__sequence", arguments: {
+            onError: policy, steps: outcomes.map((_, index) => ({ id: `step${index}`, ...move })),
+          } };
+      const pending = [primary, {
+        id: "next", name: "skill__queue_next", arguments: { skill: move.skill, inputs: { target: "west" } },
+      }];
+      const fx = await fixture({
+        stripEventSource: true,
+        modelFor: () => ({
+          id: "probe",
+          async generate() {
+            const call = pending.shift();
+            return call ? { ...stopResponse(), finishReason: "tool_calls", toolCalls: [call] } : stopResponse();
+          },
+        }),
+        wrapL4: runtime => ({
+          ...runtime,
+          start(request, signal) {
+            const { adapter } = request;
+            return runtime.start({ ...request, adapter: {
+              ...adapter,
+              async getBaseImplementation(ref) {
+                const implementation = await adapter.getBaseImplementation(ref);
+                if (!implementation) return null;
+                return { ...implementation, async invoke(op) {
+                  const index = actions.push(String(op.inputs.target)) - 1;
+                  if (index === (policy === "single" ? 0 : 1)) {
+                    operations.emit("held");
+                    await hold;
+                  }
+                  const status = outcomes[index] ?? "completed";
+                  return {
+                    operationId: op.operationId, status, observedAt: times?.[index] ?? fx.now.value,
+                    evidence: [], consumedEffects: [], effectsKnown: status !== "unknown",
+                    summary: `receipt ${index} ${status}`,
+                    ...(status === "completed" ? {} : { error: { code: "blocked", message: `blocked ${index}` } }),
+                  };
+                } };
+              },
+            } }, signal);
+          },
+        }),
+      });
+      t.after(() => fx.cleanup());
+      await seedProfile(fx);
+      await fx.service.createSession(spec({ driver: { shortActionWaitMs: 50 } }));
+      await fx.service.start("session-1");
+      const port = await fx.service.driverPort("session-1");
+      assert.ok(port);
+      try {
+        await port.runtime.run({ trigger: { type: "user_input", content: "begin" } });
+        await entered;
+        fx.now.value = 2_000;
+        await port.runtime.run({ trigger: { type: "user_input", content: "stage next" } });
+        assert.equal(fx.service.continuationState?.("session-1")?.queued?.queuedAt, 2_000);
+        fx.now.value = 3_000;
+      } finally {
+        release();
+      }
+      let notice: string | undefined;
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline && (!notice || (notice.includes("queued_continuation_dispatched") && !actions.includes("west")))) {
+        notice ??= fx.service.drainSignals("session-1").find(signal =>
+          /queued_continuation_(dispatched|cleared|dispatch_failed)/.test(signal.summary))?.summary;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.ok(notice, `missing continuation result for ${label}`);
+      const result = JSON.parse(notice);
+      assert.equal(result.fact, `queued_continuation_${expected}`, notice);
+      assert.equal(fx.service.continuationState?.("session-1")?.queued, null);
+      assert.deepEqual(actions.filter(target => target === "west"), expected === "dispatched" ? ["west"] : []);
+      if (expected === "dispatched") {
+        assert.match(result.priorSummary, /failed.*final step completed/i);
+        assert.match(result.priorSummary, /blocked/);
+      } else {
+        assert.equal(result.reason, `prior_execution_${["cancelled", "unknown"].includes(outcomes.at(-1)!) ? outcomes.at(-1) : "failed"}`);
+      }
+    });
+  });
+
   it("reports a rejected step in the current run context before the sequence settles", async (t) => {
-    const move = { skill: "grid.move_step", inputs: { target: "east" } };
     const calls: ModelResponse["toolCalls"] = [
       { id: "seq", name: "skill__sequence", arguments: {
         onError: "continue", steps: [{ id: "try", ...move }, { id: "hold", ...move }],

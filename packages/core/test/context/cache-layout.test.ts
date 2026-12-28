@@ -814,6 +814,69 @@ test("history window advances in blocks and holds its start between blocks", asy
   }
 });
 
+test("a Run sample does not require an Epoch or carry over to a different Run", async (t) => {
+  const harness = await createHarness(undefined, []);
+  t.after(harness.cleanup);
+  const sample = { id: "sample", kind: "observation", anchorScope: "run", summary: "Latest measurement", createdAt: 1 } as const;
+  const first = await harness.build({ signals: [sample] });
+  assert.match(first.request.messages.at(-2)!.content!, /Latest measurement/);
+  await appendEpochPair(harness, "run_1");
+  const second = await harness.build({ signals: [sample] });
+  assert.equal(second.trace.cache!.cacheablePrefixTokens, tokensBeforeTail(first));
+  const next = await harness.build({ runId: "run_2" });
+  assert.doesNotMatch(next.request.messages.map(message => message.content).join(""), /Latest measurement|\(cleared/);
+});
+
+test("run observations reuse the current Run prefix without rotating or pinning across 20 Runs", async (t) => {
+  const harness = await createHarness(undefined, [user()]);
+  t.after(harness.cleanup);
+  let previous: ContextBuildResult | undefined;
+  let epoch: string | undefined;
+  for (let index = 0; index < 20; index++) {
+    const runId = `sample_${index}`;
+    const summary = `reading #${index} ${"x".repeat(8_000)}`;
+    const build = (reading = summary) => harness.build({
+      runId,
+      profile: { ...profile, maxHistoryMessages: 160, budget: { ...profile.budget, maxInputTokens: 60_000 } },
+      focus: { stateBody: "Stable project" },
+      signals: [
+        { id: "adapter:test:initial_context", kind: "observation", summary: "Stable reference", createdAt: 1 },
+        { id: "sample", kind: "observation", anchorScope: "run", summary: reading, createdAt: index + 1 },
+        { id: "meter", kind: "observation", anchorScope: "volatile", summary: "Live counter", createdAt: index + 1 },
+      ],
+    });
+    const first = await build();
+    const messages = first.request.messages;
+    epoch ??= messages[3]!.content;
+    assert.match(epoch!, /Stable reference/);
+    assert.match(epoch!, /Stable project/);
+    assert.doesNotMatch(epoch!, /reading #|Live counter/);
+    assert.equal(messages[3]?.content, epoch, runId);
+    assert.equal(messages.length, 6 + index * 2, `${runId} accumulated an overlay`);
+    assert.ok(messages.at(-2)?.content?.includes(summary), runId);
+    assert.match(messages.at(-1)!.content!, /Live counter/);
+    if (previous) {
+      assert.deepEqual(allSegmentHashes(first).slice(0, -2), allSegmentHashes(previous).slice(0, -4)
+        .concat(allSegmentHashes(previous).slice(-3, -1)), runId);
+      assert.equal(first.trace.cache!.previous!.firstDivergentHistoryIndex, index * 2, runId);
+      assert.doesNotMatch(messages.map(message => message.content).join(""), /\(cleared —/);
+    }
+    await appendEpochPair(harness, runId);
+    const second = await build();
+    assert.equal(second.trace.cache!.cacheablePrefixTokens, tokensBeforeTail(first), runId);
+    assert.equal(second.request.messages.at(-4)?.content, messages.at(-2)?.content, runId);
+    assert.equal(second.request.messages.length, messages.length + 2, runId);
+    assert.doesNotMatch(second.request.messages.at(-1)!.content!, /reading #/);
+    previous = second;
+    if (index === 19) {
+      await appendEpochPair(harness, runId, "last");
+      const refreshed = await build("updated after tool");
+      assert.match(refreshed.request.messages.at(-2)!.content!, /updated after tool/);
+      assert.doesNotMatch(refreshed.request.messages.map(message => message.content).join(""), /reading #/);
+    }
+  }
+});
+
 test("a slid-history excerpt stays in the epoch anchor as history appends", async (t) => {
   const harness = await createHarness(undefined, [
     user("old_1"), assistant("old_2", "I checked the index."), user("old_3"),

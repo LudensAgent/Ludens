@@ -669,6 +669,7 @@ function signalEntry(
     type,
     source,
     sourceId: signal.id,
+    ...(signal.anchorScope === undefined ? {} : { anchorScope: signal.anchorScope }),
     ...(title === "" ? {} : { title }),
     content: continuationWakeup
       ? `[Initial turn-start wakeup note — same turn continuing, not a new wakeup] ${signal.summary}`

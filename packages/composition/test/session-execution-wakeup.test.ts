@@ -98,7 +98,7 @@ function stopModel(
 }
 
 describe("Session survives an execution-completion wakeup", () => {
-  it("keeps the Session loaded after the notice wakeup Run", async () => {
+  for (const readOnly of [false, true]) it(`drains routine events and keeps the Session loaded (readOnly=${readOnly})`, { timeout: 15_000 }, async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "ludens-debug-"));
     const validatorHolder: {
       validator?: ReturnType<typeof createSkillLockedClosureValidator>;
@@ -192,10 +192,13 @@ describe("Session survives an execution-completion wakeup", () => {
     });
     const leaseManager = createLeaseManager(host);
     assert.ok(host instanceof GridworldHost);
+    let markStarted!: () => void;
+    const startedOperation = new Promise<void>(resolve => { markStarted = resolve; });
     let finishOperation!: () => void;
     const operation = new Promise<void>((resolve) => { finishOperation = resolve; });
     const invoke = host.invoke.bind(host);
     host.invoke = async (...args) => {
+      markStarted();
       await operation;
       return invoke(...args);
     };
@@ -239,7 +242,7 @@ describe("Session survives an execution-completion wakeup", () => {
         baseImplementations: {
           entries: createGridworldImplementations(
             (bindingKey) => identities.get(bindingKey)!
-          ),
+          ).map(entry => ({ ...entry, readOnly })),
         },
         contracts: GRIDWORLD_CONTRACTS,
         resourceScope: { type: "agent", agentId: "agent-1" },
@@ -262,6 +265,12 @@ describe("Session survives an execution-completion wakeup", () => {
           models: { fast: "fast-model", deliberate: "deliberate-model" },
           fast: {
             ...DEFAULT_FAST_REASONING_TEMPLATE,
+            // Leave room for both the world snapshot and the optional live
+            // execution signal regardless of generated id lengths.
+            context: {
+              ...DEFAULT_FAST_REASONING_TEMPLATE.context,
+              budget: { ...DEFAULT_FAST_REASONING_TEMPLATE.context.budget, maxInputTokens: 32_000 },
+            },
             maxModelCalls: 4,
             maxToolCalls: 8,
           },
@@ -280,23 +289,31 @@ describe("Session survives an execution-completion wakeup", () => {
         trigger: { type: "user_input", content: "hello" },
       });
       assert.equal(run.status, "completed", JSON.stringify(run));
-      await handle.runtime.run({ trigger: { type: "user_input", content: "observe current execution" } });
+      await startedOperation;
+      const probe = await handle.runtime.run({ trigger: { type: "user_input", content: "observe current execution" } });
+      assert.equal(probe.status, "completed", JSON.stringify(probe));
       const active = await handle.runtime.getSessionStatus(handle.sessionId);
       const executionId = active.runningExecutionIds?.at(-1);
       assert.ok(executionId);
-      assert.ok(tails.at(-1)?.includes(`Execution ${executionId} (grid.move_step) is running`));
-      finishOperation();
-      const started = Date.now();
-      while (
-        !handle.observer
-          .history()
-          .some((event) => event.kind === "wakeup_run_finished")
-      ) {
-        if (Date.now() - started > 5_000) {
-          throw new Error("timed out waiting for the wakeup Run");
+      assert.ok(tails.at(-1)?.includes(`Execution ${executionId} (${moveRef.skillId}) is running`), executionId);
+      const routine = await handle.runtime.publishEvent({ signal: {
+        id: "routine", sessionId: handle.sessionId, gameId: environment.gameId, source: "samples",
+        type: "sample_changed", category: "world", urgency: "normal", handlingHint: "fast_wakeup",
+        timestamp: Date.now(), summary: "Routine sample arrived", payload: {},
+      } });
+      assert.equal(routine.decision?.deferred, !readOnly);
+      assert.equal(routine.wakeup?.started, readOnly ? true : undefined);
+      assert.equal(await handle.runtime.getPendingEventCount(handle.sessionId), readOnly ? 0 : 1);
+      const waitForWakeups = async (count: number) => {
+        const deadline = Date.now() + 5_000;
+        while (handle!.observer.history().filter(event => event.kind === "wakeup_run_finished").length < count) {
+          if (Date.now() > deadline) assert.fail(`timed out waiting for wakeup ${count}`);
+          await new Promise(resolve => setTimeout(resolve, 10));
         }
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
+      };
+      if (readOnly) await waitForWakeups(1);
+      finishOperation();
+      await waitForWakeups(readOnly ? 2 : 1);
       const second = await handle.runtime.run({
         sessionId: handle.sessionId,
         trigger: { type: "user_input", content: "again" },
@@ -308,6 +325,8 @@ describe("Session survives an execution-completion wakeup", () => {
       const transcript = await stores.sessionStorage.read((sessionStores) =>
         sessionStores.transcript.read(handle!.sessionId)
       );
+      assert.equal(await handle.runtime.getPendingEventCount(handle.sessionId), 0);
+      assert.equal(transcript.filter(entry => entry.message.content?.includes("Routine sample arrived")).length, 1);
       const rejected = transcript.find(
         (entry) =>
           entry.message.metadata?.toolName === "skill__execute" &&

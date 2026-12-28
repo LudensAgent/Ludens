@@ -257,11 +257,33 @@ import {
   type ReasoningProfile,
   type ReasoningProfileTemplate,
 } from "@ludensagent/core/reasoning";
-import type { ExecutionBindingRef } from "@ludensagent/execution";
+import type { ExecutionBindingRef, ExecutionMaterial } from "@ludensagent/execution";
+import { sameSkillRef } from "@ludensagent/execution/description";
+import { sequenceSteps } from "@ludensagent/execution/material-store";
 import type { L3SpatialEnvironmentIdentity } from "@ludensagent/core/extensions";
 import type { SessionId } from "@ludensagent/core/protocol";
 
 export type SessionAffectStatus = AffectStatusSnapshot;
+
+// Only direct, timestamped receipts can establish what happened before staging.
+// A missing call (including an unevaluated guard) leaves the outcome ambiguous.
+function canContinueAfterSequenceFailure(material: ExecutionMaterial | null, queuedAt: number) {
+  if (material?.report.status !== "failed") return false;
+  const steps = sequenceSteps(material);
+  if (!steps) return false;
+  const root = material.description.nodes.find(node => sameSkillRef(node.ref, material.description.root));
+  const sequence = root?.kind === "derived" && root.derived.kind !== "js" ? root.derived.ir.root : undefined;
+  if (sequence?.type !== "sequence" || sequence.onError !== "continue" || steps.length !== sequence.steps.length) {
+    return false;
+  }
+  const last = steps.at(-1);
+  return last?.status === "completed" && last.observedAt !== undefined && last.observedAt >= queuedAt &&
+    steps.some(step => step.status !== "completed") &&
+    steps.every(step => step.observedAt !== undefined && Number.isFinite(step.observedAt) && (
+      step.status === "completed" ||
+      ((step.status === "failed" || step.status === "rejected") && step.observedAt < queuedAt)
+    ));
+}
 
 export class SessionServiceError extends Error {
   readonly code:
@@ -4444,14 +4466,13 @@ export function createSessionService(
         skill: Promise<SkillRef | undefined>;
       }[] = [];
       const attributionWindowMs = 15_000;
-      const emitExecutionFact = async (payload: unknown): Promise<void> => {
-        if (!isRecord(payload) || typeof payload.executionId !== "string") {
-          return;
-        }
-        const executionId = payload.executionId;
+      const emitExecutionFact = async (
+        executionId: string,
+        status: "completed" | "failed" | "cancelled",
+        lookup: Promise<ExecutionMaterial | null>
+      ): Promise<void> => {
         const completedAt = clock();
-        const lookup = options.stores.materialStore.findByExecutionId(executionId);
-        if (payload.type === "completed") {
+        if (status === "completed") {
           recentCompletions = recentCompletions.filter(entry =>
             completedAt - entry.completedAt <= attributionWindowMs
           ).slice(0, 15);
@@ -4469,12 +4490,6 @@ export function createSessionService(
           .catch(() => null);
         const start = learning.executionWorldStart.get(executionId);
         learning.executionWorldStart.delete(executionId);
-        const status =
-          payload.type === "completed"
-            ? "completed"
-            : payload.type === "failed"
-              ? "failed"
-              : "cancelled";
         const now = clock();
         const offline = offlineIntervalsRef.current;
         const paused = pausedIntervalsRef.current;
@@ -4786,35 +4801,40 @@ export function createSessionService(
         if (
           event.kind === "execution:completed" ||
           event.kind === "execution:failed" ||
-          event.kind === "execution:cancelled"
+          event.kind === "execution:cancelled" ||
+          event.kind === "execution:important_event"
         ) {
-          void emitExecutionFact(event.payload).catch(reportLearningError);
-          const payload = event.payload as {
-            readonly executionId?: unknown;
-            readonly summary?: unknown;
-          };
-          const execId =
-            typeof payload?.executionId === "string"
-              ? payload.executionId
-              : "";
+          const payload = event.payload;
+          if (!isRecord(payload) || typeof payload.executionId !== "string" || !payload.executionId) return;
+          if (event.kind === "execution:important_event" && payload.status !== "unknown") return;
+          const execId = payload.executionId;
+          const summary = typeof payload.summary === "string" ? payload.summary : "";
+          const status = event.kind === "execution:completed" ? "completed"
+            : event.kind === "execution:failed" ? "failed"
+            : event.kind === "execution:cancelled" ? "cancelled" : "unknown";
+          const lookup = status === "unknown" ? undefined : options.stores.materialStore.findByExecutionId(execId);
+          if (status !== "unknown" && lookup) {
+            void emitExecutionFact(execId, status, lookup).catch(reportLearningError);
+          }
           if (
-            execId.length > 0 &&
-            !execId.startsWith(`standing_${handle?.sessionId ?? ""}_`) &&
-            !execId.startsWith(`queued_${handle?.sessionId ?? ""}_`)
-          ) {
-            if (event.kind === "execution:completed") {
-              void tryDispatchQueuedOnComplete(
-                execId,
-                typeof payload?.summary === "string" ? payload.summary : "",
-                false
-              ).catch(reportLearningError);
-            } else {
-              clearQueuedOnNonCompletion(
-                execId,
-                event.kind === "execution:failed" ? "failed" : "cancelled",
-                typeof payload?.summary === "string" ? payload.summary : ""
-              );
-            }
+            execId.startsWith(`standing_${handle?.sessionId ?? ""}_`) ||
+            execId.startsWith(`queued_${handle?.sessionId ?? ""}_`)
+          ) return;
+          if (status === "completed") {
+            void tryDispatchQueuedOnComplete(execId, summary, false).catch(reportLearningError);
+          } else if (status === "failed" && lookup) {
+            const staged = continuationQueue.peek(record.sessionKey);
+            if (!staged) return;
+            void lookup.catch(() => null).then(material => {
+              if (continuationQueue.peek(record.sessionKey) !== staged) return;
+              if (canContinueAfterSequenceFailure(material, staged.queuedAt)) {
+                const prior = `Sequence failed only in steps before staging. Final step completed. ${summary}`;
+                return tryDispatchQueuedOnComplete(execId, prior, false);
+              }
+              clearQueuedOnNonCompletion(execId, status, summary);
+            }).catch(reportLearningError);
+          } else {
+            clearQueuedOnNonCompletion(execId, status, summary);
           }
         }
       });

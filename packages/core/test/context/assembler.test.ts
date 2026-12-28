@@ -361,10 +361,16 @@ test("opening an epoch splits only anchorable entries within the exact input bud
     entry("execution:scan", { type: "execution" }),
   ];
   const mixed = [volatile[0]!, anchorable[0]!, ...volatile.slice(1), ...anchorable.slice(1)];
+  const sample = entry("signal:sample", { origin: "signal", anchorScope: "run" });
+  assert.throws(() => assembleContext(assemblyRequest({
+    dynamicEntries: [{ ...sample, anchorScope: "invalid" } as unknown as ContextEntry],
+  })), /invalid anchorScope/);
   const anchorIds = anchorable.map((entry) => entry.id);
   // Two system messages, one history message, and a tool cost 35 tokens.
   // Each additional message costs 10, including its role and framing.
   for (const { name, entries, budget, splitAt, snapshotIds, tailEntries } of [
+    { name: "Run wrapper too large", entries: [sample, ...mixed], budget: 55, splitAt: 3, snapshotIds: anchorIds, tailEntries: [sample, ...volatile] },
+    { name: "only merged Run sample fits", entries: [sample, ...mixed], budget: 45, tailEntries: [sample, ...mixed] },
     { name: "both fit exactly", entries: mixed, budget: 55, splitAt: 3, snapshotIds: anchorIds, tailEntries: volatile },
     { name: "one token short of a split", entries: mixed, budget: 54, tailEntries: mixed },
     { name: "merged fits exactly", entries: mixed, budget: 45, tailEntries: mixed },

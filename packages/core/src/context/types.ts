@@ -114,8 +114,13 @@ export interface ContextFocus {
   importantDecisions?: ContextDecision[];
 }
 
+/** Upper bound on reuse. Omission preserves the existing epoch eligibility rules. */
+export type ContextAnchorScope = "epoch" | "run" | "volatile";
+
 export interface ContextSignal {
   id: string;
+  /** Run samples can be reused only while unchanged. Volatile facts stay in the live tail. */
+  anchorScope?: ContextAnchorScope;
   kind: "event" | "observation" | "execution" | "external";
   summary: string;
   source?: string;
@@ -212,6 +217,7 @@ export type ContextFreshness =
  */
 export interface ContextEntry {
   id: string;
+  anchorScope?: ContextAnchorScope;
   type: ContextEntryType;
   source: ContextSourceKind;
 

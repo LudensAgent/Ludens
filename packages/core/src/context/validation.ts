@@ -165,6 +165,14 @@ function optionalString(
   return value;
 }
 
+function parseAnchorScope(scope: unknown, label: string) {
+  if (scope === undefined) return {};
+  if (scope !== "epoch" && scope !== "run" && scope !== "volatile") {
+    throw invalid(label, "has an invalid anchorScope");
+  }
+  return { anchorScope: scope } as const;
+}
+
 /**
  * Validates one externally supplied context entry.
  *
@@ -265,6 +273,7 @@ export function parseContextEntry(
 
   return {
     id: value.id,
+    ...parseAnchorScope(value.anchorScope, label),
     type: value.type as ContextEntryType,
     source: value.source as ContextSourceKind,
     content: value.content,
@@ -335,6 +344,7 @@ export function parseContextSignal(
   }
   return {
     id: value.id,
+    ...parseAnchorScope(value.anchorScope, label),
     kind: value.kind,
     summary: value.summary,
     createdAt: value.createdAt,

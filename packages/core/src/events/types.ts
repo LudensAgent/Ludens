@@ -151,7 +151,7 @@ export interface MindEventContext {
   activeTurnId?: TurnId;
   activeRunId?: RunId;
   activeRunStatus?: RunStatus;
-  /** Open, non-unknown game execution ids currently running or queued in this Session. */
+  /** Open, non-unknown mutating game executions currently running or queued. */
   runningExecutionIds?: readonly string[];
 
   currentMode?: ReasoningMode;
@@ -161,10 +161,8 @@ export interface MindEventContext {
   lastWakeupAt?: number;
 
   /**
-   * True when a higher-priority scheduled strategic turn (such as a pending
-   * macro retrospective) is ready to run while the Session is idle. Causes
-   * non-urgent (low/normal) event wakeups to defer in the queue without
-   * dropping them; high and critical events still wake immediately.
+   * Defer routine wakeups for a mutating execution or a pending scheduled
+   * turn. Urgent events bypass deferral, as do execution notices while busy.
    */
   deferNonUrgentWakeup?: boolean;
 

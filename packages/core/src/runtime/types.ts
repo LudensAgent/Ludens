@@ -343,8 +343,8 @@ export interface MindRuntimeReasoningOptions {
   onModeChange?: (record: ModeChangeRecord) => void;
 
   /**
-   * Optional classifier identifying completed read-only observation executions
-   * that should not reset the consecutive operational failure streak.
+   * Read-only executions do not occupy the mutating slot for event wakeups
+   * or reset the consecutive operational failure streak upon completion.
    */
   isReadOnlyExecution?: (executionId: string) => boolean;
 }
@@ -409,13 +409,13 @@ export interface MindRuntimeEventOptions {
   ) => readonly string[] | Promise<readonly string[]>;
 
   /**
-   * Optional composition hook returning true when a scheduled strategic turn
-   * (such as a pending macro retrospective) is ready to run while idle.
-   * While true, non-urgent (low/normal) event wakeups defer in the P5 queue
-   * instead of preempting the scheduled turn; high/critical events still wake.
+   * Returns true to defer routine wakeups during mutating executions or
+   * while an idle Session has a scheduled strategic turn pending. The ids
+   * include composition-owned continuations and exclude read-only executions.
    */
   shouldDeferNonUrgentWakeup?: (
-    sessionId: SessionId
+    sessionId: SessionId,
+    mutatingExecutionIds: readonly string[]
   ) => boolean | Promise<boolean>;
   /**
    * Borrowed explicit ingresses in addition to the active adapter's source.

@@ -4,12 +4,13 @@
  * Allows the Agent to stage at most one follow-up Skill while an execution is
  * in flight (think-while-acting). The framework validates the Skill and inputs
  * against the contract at stage time, verifies that the environment scope has
- * not changed and that the prior execution completed successfully, and then
- * dispatches the Agent's chosen Skill immediately without an extra round-trip.
+ * not changed and that the prior execution completed successfully. A continue
+ * sequence can also qualify when every failure predates staging and its final
+ * step completed at or after staging.
  *
  * Autonomy boundary: the framework never invents, modifies, or chooses a
- * follow-up Skill. Any failure, cancellation, or scope change invalidates the
- * staged item and reports the fact back to the Agent.
+ * follow-up Skill. Other failures, cancellation, unknown outcomes and scope
+ * changes invalidate the staged item and report the fact back to the Agent.
  */
 
 import { randomUUID } from "node:crypto";
@@ -189,7 +190,7 @@ export function createQueueNextTool(
   return {
     name: SKILL_QUEUE_NEXT_TOOL_NAME,
     description:
-      "Stage one single next Skill (not a multi-step skill__sequence) to run immediately when the current execution completes (think-while-acting), or read/clear the staged next Skill. Automatically cleared if the running execution fails, is cancelled, or the scope changes.",
+      "Stage, read or clear one follow-up Skill. Runs on success. For onError='continue', a failed sequence qualifies only if all failures predate staging and its final step completes at or after staging. Other failures, cancellation, unknown results and scope changes clear it.",
     parameters: {
       type: "object",
       properties: {
@@ -395,7 +396,7 @@ export function createQueueNextTool(
       return {
         status: "completed",
         content:
-          `Staged next skill ${label} (${item.id}). It will start immediately when the active execution completes successfully` +
+          `Staged next skill ${label} (${item.id}). It will start immediately when the active execution succeeds or a continue sequence finishes cleanly after only pre-staging failures` +
           (replaced === null
             ? "."
             : ` (replaced prior staged ${replaced.skill.skillId}).`) +

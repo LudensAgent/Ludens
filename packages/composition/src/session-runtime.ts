@@ -2189,8 +2189,7 @@ export async function createSessionRuntime(
     };
   }
   const activeExecMeta = new Map<string, ActiveExecutionMeta>();
-  // Bounded history of read-only execution IDs consulted by core's consecutive
-  // failure counter so read-only probes never mask a mutating failure streak.
+  // Shared by event wakeups and the consecutive operational failure counter.
   const readOnlyExecutionIds = new Set<string>();
   // The L4 observer consumes repetition metadata independently of P6 completion delivery.
   const trialRoots = new Map<string, SkillRef>();
@@ -3480,6 +3479,12 @@ export async function createSessionRuntime(
       activeRunModelCalls = 0;
     }
   };
+  const hasReadOnlyBindings = (description: FixedExecutionDescription) => {
+    const baseNodes = description.nodes.filter(node => node.kind === "base");
+    return baseNodes.length > 0 && baseNodes.every(node => executionBindings.some(binding =>
+      binding.bindingKey === node.base.implementation.bindingKey && binding.readOnly === true
+    ));
+  };
   const registerActiveExecMeta = (
     executionId: string,
     meta: ActiveExecutionMeta
@@ -3748,7 +3753,7 @@ export async function createSessionRuntime(
               skillId: sequenceStepSignature(material.description),
               ...(targetKey === undefined ? {} : { targetKey }),
               ...(includesChatSend ? { includesChatSend: true } : {}),
-              ...(readOnlyOnly ? { readOnlyOnly: true } : {}),
+              ...(readOnlyOnly || hasReadOnlyBindings(material.description) ? { readOnlyOnly: true } : {}),
               ...(originRunId !== undefined && originRunId.length > 0
                 ? { originRunId }
                 : {}),
@@ -4269,6 +4274,7 @@ export async function createSessionRuntime(
       return {
         id: "adapter:progression",
         kind: "observation",
+        anchorScope: "run",
         summary: progression.presentation === "counts"
           ? `Observed counts${partialTag}: ${trackParts}${recent}`
           : `Game progression (observed milestones${partialTag}, reference facts only — not mandatory goals): ${progression.reached}/${progression.total} reached${trackParts.length > 0 ? ` | ${trackParts}` : ""}${recent}`,
@@ -4683,6 +4689,7 @@ export async function createSessionRuntime(
             (observation) => ({
               id: observation.id,
               kind: "observation",
+              anchorScope: "run",
               summary: observation.summary,
               source: observation.source ?? input.module.descriptor.adapterId,
               createdAt: observation.observedAt,
@@ -5184,9 +5191,8 @@ export async function createSessionRuntime(
         }
         return ids;
       },
-      ...(input.shouldDeferNonUrgentWakeup === undefined
-        ? {}
-        : { shouldDeferNonUrgentWakeup: input.shouldDeferNonUrgentWakeup }),
+      shouldDeferNonUrgentWakeup: (_sessionId, mutatingIds) =>
+        mutatingIds.length > 0 || (input.shouldDeferNonUrgentWakeup?.() ?? false),
       onWakeupRunAccepted: async (observation) => {
         activeWakeupSignals = { runId: observation.runId };
         const { trigger } = observation;
@@ -5811,7 +5817,9 @@ export async function createSessionRuntime(
         };
       }
       const executionId = `standing_${sessionId}_${request.orderId}_${request.triggerIndex}`;
-      registerActiveExecMeta(executionId, { skillId: metricSkillId, standingOrder: true });
+      registerActiveExecMeta(executionId, {
+        skillId: metricSkillId, standingOrder: true, readOnlyOnly: hasReadOnlyBindings(material.description),
+      });
       const outcome = await input.stores.l4.start({
         executionId,
         materialRef,
@@ -6052,6 +6060,7 @@ export async function createSessionRuntime(
       const queuedTargetKey = extractGenericTargetKey(request.inputs);
       registerActiveExecMeta(executionId, {
         skillId: request.skill.skillId,
+        readOnlyOnly: hasReadOnlyBindings(material.description),
         ...(queuedTargetKey === undefined ? {} : { targetKey: queuedTargetKey }),
         ...(isChatSendSkillId(request.skill.skillId)
           ? { includesChatSend: true }

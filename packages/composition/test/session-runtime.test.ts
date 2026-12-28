@@ -1419,6 +1419,80 @@ describe("createSessionRuntime", () => {
     });
   });
 
+  it("keeps routine wakeups queued only during mutating continuations", async (t) => {
+    const cases = [
+      ["urgent", [
+        ["high_event", "queued-write", "high"],
+        ["critical_event", "queued-write", "critical"],
+        ["execution_important_event", "queued-write", "normal", true],
+      ]],
+      ["terminal", [
+        ["execution_completed", "queued-write", "normal", true],
+        ["execution_failed", "queued-write", "normal", true],
+        ["execution_cancelled", "queued-write", "normal", true],
+      ]],
+      ["available", [
+        ["read_event", "queued-read", "normal"],
+        ["idle_event", undefined, "normal"],
+      ]],
+    ] as const;
+    for (const [label, immediate] of cases) await t.test(label, () => withRuntime(async (input) => {
+      let active: string | undefined = "queued-write";
+      const prompts: string[] = [];
+      const events = new EventEmitter();
+      const handle = await createSessionRuntime({
+        ...input,
+        wakeupRateLimit: { windowMs: 60_000, maxWakeups: label === "available" ? 3 : 1 },
+        getActiveContinuation: () => active ? { executionId: active, skillLabel: "sample" } : null,
+        reasoning: { ...input.reasoning, isReadOnlyExecution: id => id === "queued-read" },
+        model: {
+          id: "fake",
+          async generate(request) {
+            prompts.push(request.messages.map(m => m.content).join("\n"));
+            return { finishReason: "stop", content: "done", metadata: { providerId: "fake", model: request.model } };
+          },
+        },
+      });
+      const unsubscribe = handle.observer.subscribe(({ kind }) => {
+        if (kind === "wakeup_run_finished") events.emit("finished");
+      });
+      const publish = (id: string, urgency: "low" | "normal" | "high" | "critical", notice = false) =>
+        handle.runtime.publishEvent({ signal: {
+          id, sessionId: handle.sessionId, gameId: input.environment.gameId,
+          source: notice ? "execution" : "samples", category: notice ? "execution" : "world",
+          type: id, urgency, handlingHint: "fast_wakeup", summary: `received ${id}`,
+          timestamp: 1_000, payload: notice ? { executionId: active } : {},
+        } });
+      try {
+        for (const urgency of ["normal", "low"] as const) {
+          const result = await publish(`routine_${urgency}`, urgency);
+          assert.equal(result.decision?.deferred, true, urgency);
+          assert.equal(result.wakeup, undefined);
+        }
+        assert.equal(await handle.runtime.getPendingEventCount(handle.sessionId), 2);
+        assert.equal(prompts.length, 0);
+        active = undefined;
+        const drained = once(events, "finished", { signal: AbortSignal.timeout(5_000) });
+        assert.equal((await handle.runtime.processPendingEvents(handle.sessionId)).wakeup?.started, true);
+        await drained;
+        assert.match(prompts[0]!, /received routine_normal/);
+        assert.match(prompts[0]!, /received routine_low/);
+        assert.equal(await handle.runtime.getPendingEventCount(handle.sessionId), 0);
+        for (const [id, execution, urgency, notice] of immediate) {
+          active = execution;
+          const finished = once(events, "finished", { signal: AbortSignal.timeout(5_000) });
+          const result = await publish(id, urgency, notice);
+          assert.equal(result.wakeup?.started, true, `${id}: ${result.decision?.reason}`);
+          await finished;
+          assert.ok(prompts.at(-1)?.includes(`received ${id}`), id);
+        }
+      } finally {
+        unsubscribe();
+        await handle.close();
+      }
+    }));
+  });
+
   it("shows an in-flight continuation only while it is active", async () => {
     await withRuntime(async (input) => {
       const tails: string[] = [];
@@ -6501,7 +6575,8 @@ describe("createSessionRuntime", () => {
           assert.deepEqual([observations, progression], [revisions[2], revisions[2]], change);
           revisions.forEach((revision, index) => {
             const label = `${change}, step ${index + 1}`;
-            assert.ok(requests[index]!.includes(`Marker revision ${revision}`), label);
+            assert.deepEqual(requests[index]!.match(/Marker revision \d+/g), [`Marker revision ${revision}`], label);
+            assert.deepEqual(requests[index]!.match(/\d+\/5 reached/g), [`${revision}/5 reached`], label);
             assert.ok(requests[index]!.includes(`${revision}/5 reached | Marks 1/2 | recent: First`), label);
           });
         } finally {

@@ -22,7 +22,7 @@ import type {
   TranscriptEntry,
 } from "@ludensagent/core/session/types.ts";
 import { isCancelled } from "@ludensagent/core/context/abort.ts";
-import { assembleContextForBuild } from "@ludensagent/core/context/assembler.ts";
+import { assembleContextForBuild, type RunObservationPin } from "@ludensagent/core/context/assembler.ts";
 import { createCacheTrace, type FingerprintMemo } from "@ludensagent/core/context/cache-fingerprint.ts";
 import {
   createContextCompactor,
@@ -400,7 +400,11 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
   }
   const retrievalSnapshots = new Map<string, RetrievalSnapshot>();
   const epochAnchors = new Map<SessionId, Map<string, EpochAnchorSnapshot>>();
-  const cacheFingerprints = new Map<string, { segments: ContextCacheSegments; memo: FingerprintMemo }>();
+  const cacheFingerprints = new Map<string, {
+    segments: ContextCacheSegments;
+    memo: FingerprintMemo;
+    runPin?: RunObservationPin;
+  }>();
   const historyStarts = new Map<string, string>();
 
   return {
@@ -836,6 +840,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       // The protocol validator is read-only. A host validator receives a mutable
       // request, so its post-validation estimates need fresh message and tool views.
       const shareAssemblySizing = deps.validateModelRequest === validateModelRequest;
+      const previousCache = cacheFingerprints.get(sessionId);
       const assembled = assembleContextForBuild(
         {
           sessionId,
@@ -882,11 +887,11 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           now,
         },
         signal,
-        shareAssemblySizing ? sizing.historicalViews : undefined
+        shareAssemblySizing ? sizing.historicalViews : undefined,
+        previousCache?.runPin
       );
 
       const sizedMessages = messagesForContextSizing(assembled.request.messages, sizing.historicalViews);
-      const previousCache = cacheFingerprints.get(sessionId);
       const memo = previousCache?.memo ?? {};
       const cache = createCacheTrace({
         request: assembled.request,
@@ -909,7 +914,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       rememberBounded(
         cacheFingerprints,
         sessionId,
-        { segments: cache.segments, memo },
+        { segments: cache.segments, memo, runPin: assembled.runPin },
         MAX_TRACKED_CACHE_SESSIONS
       );
 

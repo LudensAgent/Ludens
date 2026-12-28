@@ -4209,14 +4209,12 @@ export function createMindRuntimeInst(
         runningSet.add(id);
       }
     }
-    // Only an idle Session can hand the next thinking opportunity to a
-    // scheduled strategic turn. While a Run or execution is in flight the
-    // usual active-run / in-flight execution rules keep deciding.
+    const mutatingExecutionIds = [...runningSet].filter(
+      id => options.reasoning?.isReadOnlyExecution?.(id) !== true
+    );
     const deferNonUrgentWakeup =
-      activeRun === null &&
-      runningSet.size === 0 &&
-      options.events?.shouldDeferNonUrgentWakeup !== undefined
-        ? (await options.events.shouldDeferNonUrgentWakeup(sessionId)) === true
+      activeRun === null && options.events?.shouldDeferNonUrgentWakeup !== undefined
+        ? (await options.events.shouldDeferNonUrgentWakeup(sessionId, mutatingExecutionIds)) === true
         : false;
     return {
       sessionId,
@@ -4229,9 +4227,9 @@ export function createMindRuntimeInst(
             activeRunId: activeRun.runId,
             activeRunStatus: "running",
           }),
-      ...(runningSet.size === 0
+      ...(mutatingExecutionIds.length === 0
         ? {}
-        : { runningExecutionIds: [...runningSet] }),
+        : { runningExecutionIds: mutatingExecutionIds }),
       ...(deferNonUrgentWakeup ? { deferNonUrgentWakeup: true } : {}),
       currentMode: mode,
     };

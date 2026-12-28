@@ -359,6 +359,16 @@ export function createDefaultEventPolicy(
       validatedContext.runningExecutionIds ?? []
     ).some((activeId) => !terminalIdsInBatch.has(activeId));
 
+    const deferDuringExecution = validatedContext.deferNonUrgentWakeup === true &&
+      (validatedContext.runningExecutionIds?.length ?? 0) > 0;
+    const urgent = urgency === "high" || urgency === "critical";
+    // During a mutation, urgent facts and execution notices must still reach
+    // the Agent even if routine wakeups consumed the current window.
+    const bypassRoutineLimits = deferDuringExecution && (
+      urgent || terminalIdsInBatch.size > 0 || participants.some(event =>
+        event.source === "execution" && event.category === "execution" && event.type === "execution_important_event"
+      )
+    );
     let handling: EventHandling = "passive";
     let winningHint: EventHandling | undefined;
     let anyDeferredByExecution = false;
@@ -367,6 +377,7 @@ export function createDefaultEventPolicy(
       const deferForExecution =
         !activeRun &&
         hasOtherRunningExecution &&
+        !bypassRoutineLimits &&
         rawHandling !== "passive" &&
         defersWhileOtherExecutionRunning(event);
       if (deferForExecution) {
@@ -417,6 +428,7 @@ export function createDefaultEventPolicy(
       inFlightWakeupCooldownMs > 0 &&
       !activeRun &&
       hasOtherRunningExecution &&
+      !bypassRoutineLimits &&
       urgency !== "critical" &&
       lastWakeupAt !== undefined &&
       now >= lastWakeupAt &&
@@ -438,6 +450,7 @@ export function createDefaultEventPolicy(
     if (
       !interruptAuthorized &&
       rateLimited &&
+      !bypassRoutineLimits &&
       urgency !== "critical"
     ) {
       return passiveDecision({
@@ -465,24 +478,24 @@ export function createDefaultEventPolicy(
       });
     }
 
-    // A higher-priority scheduled strategic turn (such as a pending macro
-    // retrospective) owns the next idle thinking opportunity. Non-urgent
-    // wakeups stay queued here without being consumed or counted as a retry;
-    // high and critical urgency batches still wake immediately.
+    // Keep routine events queued without consuming a retry. An execution
+    // notice can drain them in the same wakeup, even before ids are retired.
     if (
       !activeRun &&
       !interruptAuthorized &&
       validatedContext.deferNonUrgentWakeup === true &&
+      !bypassRoutineLimits &&
       handling !== "passive" &&
-      urgency !== "high" &&
-      urgency !== "critical"
+      !urgent
     ) {
       return passiveDecision({
         urgency,
         deferred: true,
         contextRequirements,
         eventIds,
-        reason: "deferred for pending scheduled turn",
+        reason: deferDuringExecution
+          ? "deferred during mutating execution"
+          : "deferred for pending scheduled turn",
       });
     }
 
