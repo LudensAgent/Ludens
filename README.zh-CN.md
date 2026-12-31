@@ -24,6 +24,7 @@
 
   <p>
     <a href="#快速开始">快速开始</a> ·
+    <a href="#游戏适配器">游戏适配器</a> ·
     <a href="#架构概览">架构概览</a> ·
     <a href="#论文">论文</a> ·
     <a href="#文档索引">文档索引</a> ·
@@ -37,6 +38,7 @@
 - [快速开始](#快速开始)
   - [方式一：通过 npm 直接安装（推荐）](#方式一通过-npm-直接安装推荐)
   - [方式二：通过 Git 源码安装](#方式二通过-git-源码安装)
+- [游戏适配器](#游戏适配器)
 - [关于 Ludens](#关于-ludens)
   - [架构概览](#架构概览)
   - [仓库结构](#仓库结构)
@@ -89,6 +91,16 @@ npm start
 首次交互式启动时会提示确认一次数据存储目录（默认 `~/.ludens`，与安装目录解耦）并自动记住选择；后续可随时通过 `--data <目录>` 或环境变量 `LUDENS_DATA_DIR` 覆盖。
 
 > `@ludensagent/web` 依赖公开包 `@ludensagent/minecraft-3d-memory@0.12.5` 以提供 Voxel Atlas 离线寻路预览。如需接入真实的 Minecraft Java 1.20.1 服务器，可通过内置安装向导或 [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts) 安装 `@ludensagent/minecraft-adapter`。
+
+## 游戏适配器
+
+游戏适配器（L1）负责将 Ludens 接入具体外部游戏，同时保持核心运行时的游戏无关性。
+
+| 兼容游戏 | 仓库链接 | 包名 | 版本号 |
+|---|---|---|---|
+| Minecraft Java 1.20.1 | [LudensAgent/curio-minecraft-adapter](https://github.com/LudensAgent/curio-minecraft-adapter) | [`@ludensagent/minecraft-adapter`](https://www.npmjs.com/package/@ludensagent/minecraft-adapter) | `v0.1.1` |
+
+如需在不启动外部游戏客户端的情况下进行离线冒烟验证，Ludens 还内置了参考适配器 [`@ludensagent/gridworld-adapter`](packages/testing/gridworld-adapter)。将适配器接入自定义静态目录的方式见[接入游戏适配器](#接入游戏适配器)。
 
 ## 关于 Ludens
 

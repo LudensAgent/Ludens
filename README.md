@@ -24,6 +24,7 @@
 
   <p>
     <a href="#quick-start">Quick Start</a> ·
+    <a href="#game-adapters">Adapters</a> ·
     <a href="#architecture">Architecture</a> ·
     <a href="#paper">Paper</a> ·
     <a href="#documentation">Documentation</a> ·
@@ -37,6 +38,7 @@
 - [Quick start](#quick-start)
   - [Option 1: Install via npm (Recommended)](#option-1-install-via-npm-recommended)
   - [Option 2: Install from Git source](#option-2-install-from-git-source)
+- [Game adapters](#game-adapters)
 - [About Ludens](#about-ludens)
   - [Architecture](#architecture)
   - [Repository layout](#repository-layout)
@@ -89,6 +91,16 @@ npm start
 On first interactive launch, Ludens prompts once for a data directory (default `~/.ludens`, decoupled from the install folder) and remembers your choice; override anytime with `--data <dir>` or `LUDENS_DATA_DIR`.
 
 > `@ludensagent/web` depends on the published `@ludensagent/minecraft-3d-memory@0.12.5` package for offline Voxel Atlas pathfinding preview. To connect a live Minecraft Java 1.20.1 server, install `@ludensagent/minecraft-adapter` via the built-in Setup Wizard or [`examples/control-plane/adapters.catalog.minecraft.ts`](examples/control-plane/adapters.catalog.minecraft.ts).
+
+## Game adapters
+
+Game adapters (L1) connect Ludens to specific external games while keeping the core runtime game-agnostic.
+
+| Compatible game | Repository | Package | Version |
+|---|---|---|---|
+| Minecraft Java 1.20.1 | [LudensAgent/curio-minecraft-adapter](https://github.com/LudensAgent/curio-minecraft-adapter) | [`@ludensagent/minecraft-adapter`](https://www.npmjs.com/package/@ludensagent/minecraft-adapter) | `v0.1.1` |
+
+For offline smoke testing without an external game client, Ludens also includes the built-in reference adapter [`@ludensagent/gridworld-adapter`](packages/testing/gridworld-adapter). To link an adapter into a custom static catalog, see [Integrating a game adapter](#integrating-a-game-adapter).
 
 ## About Ludens
 
